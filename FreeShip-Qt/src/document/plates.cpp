@@ -447,7 +447,8 @@ QJsonObject developPlates(const Fbm &source,const QJsonObject &bindings,const QJ
             Patch patch(mesh,groups[i],meshEdges,job);patch.unroll(layer.symmetric,job);
             const int partNumber=groups.size()==1?0:int(i+1);
             const auto name=base+(partNumber?" "+style.part.toLower()+" "+QString::number(partNumber):QString());
-            QJsonObject nameFields{{"layer",base},{"part",partNumber}};
+            QJsonObject nameFields{{"layer",base},{"part",partNumber},
+                                   {"layer_id",layerKeys.at(qsizetype(l)).toInteger()}};
             const auto color=style.rgb(layer.color),dxf=style.dxf(layer.color);
             if(layer.symmetric && !patch.joined) {
                 nameFields["side"]=" (SB)";

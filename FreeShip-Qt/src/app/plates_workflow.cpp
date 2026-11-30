@@ -3,6 +3,7 @@
 #include "main_window.h"
 #include "plates_dialog.h"
 #include "pdf_preview_probe.h"
+#include "studio_automatic_number.h"
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QMenu>
@@ -17,11 +18,13 @@
 #include <QSlider>
 #include <QMouseEvent>
 #include <QPushButton>
-#include <QListWidget>
+#include <QTreeWidget>
+#include <QStyleOptionViewItem>
 #include <QGraphicsView>
 #include <QGraphicsSimpleTextItem>
 #include <QFile>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QLayout>
@@ -47,7 +50,19 @@ void MainWindow::platesStep(const QString& operation){
     captureWorkflow("original");workflowArtifacts_["before_revision"]=double(session_.model()->revision);
     if(platesRequest_.contains("render_fixture")){
         QFile fixture(platesRequest_["render_fixture"].toString());if(!fixture.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read private plate fixture");return;}
-        PlatesDialog dialog(session_,true,this);dialog.resize(1500,1000);dialog.show();dialog.receive(QJsonDocument::fromJson(fixture.readAll()).object());
+        PlatesDialog dialog(session_,true,this);dialog.resize(1500,1000);dialog.show();
+        auto input=QJsonDocument::fromJson(fixture.readAll()).object();
+        const auto id=session_.model()->layers.front().id;
+        auto rows=input["plates"].toArray();
+        for(qsizetype i=0;i<rows.size();++i){
+            auto row=rows[i].toObject();
+            row["name_fields"]=QJsonObject{{"layer_id",qint64(id)}};
+            rows[i]=row;
+        }
+        input["plates"]=rows;
+        dialog.layerOverrides_.insert(id,true);
+        dialog.rebuildLayerTree();
+        dialog.receive(input);
         if(!dialog.hasResult()){finishWorkflow(dialog.failure());return;}
         workflowArtifacts_["drag_measurement"]=dialog.measureDrag();
         for(auto* canvas:dialog.findChildren<QGraphicsView*>()){
@@ -84,6 +99,88 @@ void MainWindow::platesStep(const QString& operation){
         }
         if(!platesDialog_->hasResult())return;
         workflowCase("plates.generated-on-open",task&&platesDialog_->hasResult());
+        if(platesRequest_["layer_tree"].toBool()){
+            timer->stop();
+            auto* dialog=platesDialog_;
+            auto* tree=dialog->layerTree_;
+            auto* first=tree->topLevelItem(0);
+            auto* second=tree->topLevelItem(1);
+            auto* empty=tree->topLevelItem(2);
+            const int initialCount=dialog->plateRows_.size();
+            const bool initial=first&&second&&empty&&first->childCount()>=2&&second->childCount()==0&&
+                empty->childCount()==0&&first->checkState(0)==Qt::Checked&&second->checkState(0)==Qt::Unchecked;
+            workflowCase("plates.layer-tree-uses-initial-scope-and-all-roots",initial);
+            if(!initial){end();return;}
+            bool captionsOnly=first->toolTip(0).isEmpty()&&second->toolTip(0).isEmpty();
+            for(int i=0;i<first->childCount();++i)captionsOnly&=first->child(i)->toolTip(0).isEmpty();
+            workflowCase("plates.layer-tree-omits-repeated-name-tooltips",
+                captionsOnly&&empty->toolTip(0)==uiText("无控制面"));
+            auto* viewport=tree->viewport();
+            const auto point=[&](QTreeWidgetItem* row,bool check){
+                tree->scrollToItem(row);
+                QStyleOptionViewItem option;
+                option.initFrom(tree);option.widget=tree;option.rect=tree->visualItemRect(row);
+                option.features=QStyleOptionViewItem::HasCheckIndicator;
+                const auto rect=tree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,tree);
+                return check?rect.center():QPoint(rect.right()+12,rect.center().y());
+            };
+            const auto mouse=[viewport](QEvent::Type type,QPoint at){
+                QMouseEvent event(type,at,viewport->mapToGlobal(at),
+                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(viewport,&event);
+            };
+            const auto click=[&](QTreeWidgetItem* item,bool check){
+                const auto at=point(item,check);
+                mouse(QEvent::MouseButtonPress,at);
+                mouse(QEvent::MouseButtonRelease,at);
+            };
+            const int initialPlate=dialog->currentPlate();
+            click(first,false);
+            const bool collapsed=!first->isExpanded();
+            click(first,false);
+            workflowCase("plates.layer-name-toggles-branch-only",collapsed&&first->isExpanded()&&
+                first->checkState(0)==Qt::Checked&&dialog->currentPlate()==initialPlate);
+            workflowCase("plates.layer-tree-has-more-vertical-space",tree->isVisible()&&tree->height()>300,QString::number(tree->height()));
+            auto* child=first->child(0);
+            auto* sibling=first->child(1);
+            const auto start=point(child,true),stop=point(sibling,true);
+            mouse(QEvent::MouseButtonPress,start);
+            mouse(QEvent::MouseMove,stop);
+            mouse(QEvent::MouseMove,start);
+            mouse(QEvent::MouseButtonRelease,stop);
+            workflowCase("plates.tree-child-checkboxes-support-sweep",child->checkState(0)==Qt::Unchecked&&
+                sibling->checkState(0)==Qt::Unchecked&&first->isExpanded());
+            click(sibling,true);
+            const auto shown=dialog->plateIndex(sibling);
+            dialog->data_->plates[shown].rotation=12;
+            dialog->placePlate(shown);
+            const auto before=dialog->result()["layout"].toArray();
+            click(first,true);
+            click(child,true);
+            workflowCase("plates.unchecked-layer-disables-and-hides-children",first->checkState(0)==Qt::Unchecked&&
+                first->isExpanded()&&child->isDisabled()&&sibling->isDisabled()&&child->checkState(0)==Qt::Unchecked&&
+                !dialog->items_[shown]->isVisible()&&!dialog->result()["layout"].toArray()[shown].toObject()["visible"].toBool());
+            dialog->grab().save(workflowOutput_+"/views/plate-layer-tree-disabled.png");
+            click(first,true);
+            workflowCase("plates.reenabled-layer-restores-layout-and-individual-checks",!child->isDisabled()&&
+                child->checkState(0)==Qt::Unchecked&&sibling->checkState(0)==Qt::Checked&&
+                dialog->result()["layout"].toArray()==before);
+            const auto secondId=second->data(0,Qt::UserRole).toULongLong();
+            click(second,true);
+            QElapsedTimer elapsed;elapsed.start();
+            while(dialog->plateRows_.size()==initialCount&&dialog->failure().isEmpty()&&elapsed.elapsed()<45000){
+                QEventLoop turn;QTimer::singleShot(10,&turn,&QEventLoop::quit);turn.exec();
+            }
+            auto* loaded=dialog->layerRows_.value(secondId);
+            const auto after=dialog->result()["layout"].toArray();
+            bool preserved=after.size()>before.size();
+            for(qsizetype i=0;i<before.size();++i)preserved&=after[i]==before[i];
+            workflowCase("plates.lazy-layer-load-preserves-existing-plates",loaded&&loaded->childCount()>0&&
+                loaded->isExpanded()&&preserved&&dialog->failure().isEmpty(),dialog->failure());
+            dialog->grab().save(workflowOutput_+"/views/plate-layer-tree.png");
+            end();return;
+        }
         if(platesRequest_["assembly"].toBool()){
             timer->stop();
             const auto before=platesDialog_->result();
@@ -211,8 +308,8 @@ void MainWindow::platesStep(const QString& operation){
                     sendMouse(QEvent::MouseButtonPress,pos,Qt::LeftButton);
                     sendMouse(QEvent::MouseButtonRelease,pos,Qt::NoButton);
                 };
-                auto* layers=platesDialog_->list_;
-                auto cleared=[&]{return layers->currentRow()<0&&sheet->scene()->selectedItems().isEmpty();};
+                auto* layers=platesDialog_->layerTree_;
+                auto cleared=[&]{return platesDialog_->currentPlate()<0&&sheet->scene()->selectedItems().isEmpty();};
                 auto locatePair=[&]{
                     for(int y=2;y<sheet->viewport()->height()&&!hasPair();y+=2)tap({sheet->viewport()->width()/2,y});
                 };
@@ -265,7 +362,7 @@ void MainWindow::platesStep(const QString& operation){
                         if(!within&&!foundOut){outside=pos;foundOut=true;}
                     }
                     if(foundBody)tap(body);
-                    workflowCase("assembly.body-selects-only-plate",foundBody&&layers->currentRow()==pair.left&&
+                    workflowCase("assembly.body-selects-only-plate",foundBody&&platesDialog_->currentPlate()==pair.left&&
                         item->isSelected()&&platesDialog_->seam_<0);
                     if(foundIn)tap(inside);
                     workflowCase("assembly.inside-rim-exclusive",foundIn&&cleared()&&hasPair());
@@ -279,10 +376,10 @@ void MainWindow::platesStep(const QString& operation){
                     sendMouse(QEvent::MouseButtonRelease,displaced,Qt::NoButton);
                     workflowCase("assembly.edge-drag-never-moves-plate",cleared()&&platesDialog_->seam_<0&&item->pos()==original);
                 }
-                const auto bottoms=layers->findItems("Bottom (SB)",Qt::MatchExactly);
+                const auto bottoms=layers->findItems("Bottom (SB)",Qt::MatchExactly|Qt::MatchRecursive);
                 if(!bottoms.isEmpty()){
                     layers->setCurrentItem(bottoms.front());
-                    const int row=layers->currentRow();
+                    const int row=platesDialog_->currentPlate();
                     auto* item=platesDialog_->items_[row];
                     auto& plate=platesDialog_->data_->plates[row];
                     const double angle=plate.rotation;const bool flipped=plate.mirrored;
@@ -356,10 +453,10 @@ void MainWindow::platesStep(const QString& operation){
                         for(int x=area.left();x<=area.right();x+=3)
                             if(platesDialog_->plateAt({x,y})==row&&item->contains(item->mapFromScene(sheet->mapToScene(QPoint(x,y))))){mirrorPoint={x,y};break;}
                     const bool directMenu=mirrorPoint.x()>=0&&flipAt(mirrorPoint,true);
-                    const bool directFlip=unselected&&directMenu&&plate.mirrored!=flipped&&layers->currentRow()==row;
+                    const bool directFlip=unselected&&directMenu&&plate.mirrored!=flipped&&platesDialog_->currentPlate()==row;
                     workflowCase("assembly.mirror-direct-hit",restored&&directFlip,
                         QStringLiteral("restored=%1 unselected=%2 point=(%3,%4) menu=%5 row=%6 target=%7")
-                            .arg(restored).arg(unselected).arg(mirrorPoint.x()).arg(mirrorPoint.y()).arg(directMenu).arg(layers->currentRow()).arg(row));
+                            .arg(restored).arg(unselected).arg(mirrorPoint.x()).arg(mirrorPoint.y()).arg(directMenu).arg(platesDialog_->currentPlate()).arg(row));
                     const auto cameraOrigin=sheet->mapToScene(QPoint());
                     const bool mirrorBeforePan=plate.mirrored;
                     rightMouse(QEvent::MouseButtonPress,{2,2},Qt::RightButton);
@@ -413,8 +510,7 @@ void MainWindow::platesStep(const QString& operation){
             for(const auto& language:QStringList{"en","zh","ru","ja","de","fr","es"}){
                 if(!setUiLanguage(language).isEmpty()){finishWorkflow("Plate language catalog unavailable");return;}
                 QJsonArray rows,canvas;
-                if(auto* list=platesDialog_->findChild<QListWidget*>())
-                    for(int i=0;i<list->count();++i)rows.append(list->item(i)->text());
+                for(const auto* row:platesDialog_->plateRows_)if(row)rows.append(row->text(0));
                 if(auto* view=platesDialog_->findChild<QGraphicsView*>())
                     for(auto* item:view->scene()->items())
                         if(auto* label=dynamic_cast<QGraphicsSimpleTextItem*>(item);label&&label->isVisible())canvas.append(label->text());
@@ -431,7 +527,7 @@ void MainWindow::platesStep(const QString& operation){
             workflowArtifacts_["plate_message_styles"]=QJsonObject{{"messages",messages},{"metrics",cells}};
             workflowCase("plates.success-feedback-style",status&&status->property("studio_message_role")=="feedback");
             workflowCase("plates.metrics-are-result-table",table&&table->columnCount()==3&&table->property("studio_content_role")=="result_data");
-            const auto& metric=platesDialog_->data_->plates[platesDialog_->list_->currentRow()].metrics;
+            const auto& metric=platesDialog_->data_->plates[platesDialog_->currentPlate()].metrics;
             const double expected=100*metric["signed_area_error"].toDouble()/metric["reference_area"].toDouble();
             bool percentMatches=false;
             if(table)for(int row=0;row<table->rowCount();++row)if(table->item(row,2)->text()=="%"){
@@ -460,6 +556,50 @@ void MainWindow::platesStep(const QString& operation){
         auto before=platesDialog_->result();for(auto*v:platesDialog_->findChildren<QGraphicsView*>()){v->scale(15,15);v->translate(350,-450);}
         workflowCase("plates.camera-readonly",platesDialog_->result()==before);
         platesDialog_->fit();platesDialog_->grab().save(workflowOutput_+"/views/plates.png");
+        if (platesRequest_["check_grid_input"].toBool()) {
+            auto* input = platesDialog_->gridInputs_[0];
+            for (auto* scroll : platesDialog_->findChildren<QScrollArea*>())
+                if (scroll->widget() && scroll->widget()->isAncestorOf(input)) scroll->ensureWidgetVisible(input);
+            auto* value = input->value;
+            // Render a strip above the plates in fixed scene coordinates so
+            // sidebar reflow and viewport focus cannot affect the comparison.
+            auto* scene = platesDialog_->view_->scene();
+            const auto bounds = scene->itemsBoundingRect();
+            const QRectF sample(bounds.left(), bounds.top() - bounds.height() * .12,
+                                bounds.width(), bounds.height() * .06);
+            const auto gridPixels = [scene, sample] {
+                QImage image(600, 36, QImage::Format_ARGB32_Premultiplied);
+                image.fill(Qt::transparent);
+                QPainter painter(&image);
+                scene->render(&painter, QRectF(image.rect()), sample, Qt::IgnoreAspectRatio);
+                painter.end();
+                return image;
+            };
+            const auto baseline = gridPixels();
+            const auto point = value->rect().center();
+            QMouseEvent press(QEvent::MouseButtonPress, point, value->mapToGlobal(point),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(value, &press);
+            value->selectAll();
+            for (const QChar digit : QStringLiteral("0.5")) {
+                QKeyEvent key(QEvent::KeyPress, 0, Qt::NoModifier, QString(digit));
+                QApplication::sendEvent(value, &key);
+            }
+            workflowCase("plates.manual-grid-visible", !input->isAutomatic() && value->text()=="0.5" &&
+                         gridPixels()!=baseline);
+            workflowCase("plates.grid-field-fits-text", value->height()>=value->fontMetrics().height()+6 &&
+                         input->automatic->height()>=input->automatic->fontMetrics().height()+6);
+            QEventLoop animation;
+            QTimer::singleShot(220, &animation, &QEventLoop::quit);
+            animation.exec(QEventLoop::ExcludeUserInputEvents);
+            platesDialog_->grab().save(workflowOutput_+"/views/plate-grid-number.png");
+            input->automatic->click();
+            workflowCase("plates.grid-off-hides-lines", input->isAutomatic() && value->text().isEmpty() &&
+                         gridPixels()==baseline);
+            QApplication::sendEvent(value, &press);
+            workflowCase("plates.grid-retains-spacing", value->text()=="0.5");
+            input->automatic->click();
+        }
         // Show the result/notice area, not just the controls at the top of the
         // sidebar. Only this private dialog's scroll position is changed.
         if(auto* table=platesDialog_->findChild<QTableWidget*>("PlateMetrics"))for(auto* scroll:platesDialog_->findChildren<QScrollArea*>())
@@ -542,11 +682,11 @@ void MainWindow::platesStep(const QString& operation){
         workflowCase("plates.excess-pages-preserve-file",!oversizeError.isEmpty()&&keep.readAll()=="previous");
         keep.close();
         platesDialog_->pdfNumerator_=1;platesDialog_->pdfDenominator_=0;
-        auto lists=platesDialog_->findChildren<QListWidget*>();if(lists.size()==1){
-            auto*list=lists[0];list->item(0)->setCheckState(Qt::Unchecked);workflowArtifacts_["hidden_plate_data"]=platesDialog_->result();
+        if(auto* row=platesDialog_->plateRows_.value(0)){
+            row->setCheckState(0,Qt::Unchecked);workflowArtifacts_["hidden_plate_data"]=platesDialog_->result();
             const auto error=platesDialog_->exportFile(workflowOutput_+"/hidden.dxf","dxf");
-            workflowCase("plates.hidden-export",list->count()==1?!error.isEmpty():error.isEmpty());
-            list->item(0)->setCheckState(Qt::Checked);
+            workflowCase("plates.hidden-export",platesDialog_->plateRows_.size()==1?!error.isEmpty():error.isEmpty());
+            row->setCheckState(0,Qt::Checked);
         }
         auto protectedPath=workflowOutput_+"/protected.txt";QFile f(protectedPath);f.open(QIODevice::WriteOnly);f.write("keep");f.close();auto error=platesDialog_->exportFile(protectedPath,"bad");f.open(QIODevice::ReadOnly);workflowCase("plates.failed-export-preserves-file",!error.isEmpty()&&f.readAll()=="keep");f.close();
         if(platesRequest_["cancel"].toBool()){

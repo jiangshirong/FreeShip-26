@@ -46,6 +46,7 @@ struct Document {
     void validate() const;
     QJsonObject bridgeData() const;
 };
+int surfaceFileColumns(const QString& path);
 Document read(const QString& path,const QString& format,const Options& options={},
               const std::atomic_bool* cancel=nullptr);
 double objAutomaticToleranceMm(const QString& path,Options options,const std::atomic_bool* cancel=nullptr);

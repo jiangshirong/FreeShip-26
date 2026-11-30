@@ -2,6 +2,7 @@
 #pragma once
 #include "ui_language.h"
 #include "document/fbm_text.h"
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 
@@ -10,6 +11,25 @@ inline QString uiDiagnosticText(const QString& source){
     const QLatin1String prefix(fs::document::FbmTextDiagnosticPrefix);
     if(source.startsWith(prefix))
         return QString(uiText("无法按 %1 编码无损转换 FBM 中的文字。")).arg(source.mid(prefix.size()));
+    const QString curveImport=QStringLiteral("曲线导入：");
+    if(source.startsWith(curveImport)){
+        const auto caption=uiText(curveImport);
+        return caption+(caption==curveImport||caption.endsWith(' ')?QString{}:QStringLiteral(" "))
+            +uiDiagnosticText(source.mid(curveImport.size()));
+    }
+    static const QRegularExpression fixedCurve(QStringLiteral("^无法固定((曲线|约束曲线|折角线) ([0-9]+))。(.+)$"));
+    if(const auto match=fixedCurve.match(source);match.hasMatch()){
+        const auto label=QString(uiText(match.captured(2)+QStringLiteral(" %1"))).arg(match.captured(3));
+        return QString(uiText("无法固定%1。%2")).arg(label,uiDiagnosticText(match.captured(4)));
+    }
+    static const QRegularExpression verifyCurve(QStringLiteral("^第 ([0-9]+) 条曲线未能固定。(.+)$"));
+    if(const auto match=verifyCurve.match(source);match.hasMatch())
+        return QString(uiText("第 %1 条曲线未能固定。%2")).arg(match.captured(1),uiDiagnosticText(match.captured(2)));
+    static const QRegularExpression stationConflict(QStringLiteral("^与(曲线|约束曲线|折角线) ([0-9]+)在同一站位的坐标不一致。$"));
+    if(const auto match=stationConflict.match(source);match.hasMatch()){
+        const auto label=QString(uiText(match.captured(1)+QStringLiteral(" %1"))).arg(match.captured(2));
+        return QString(uiText("与%1在同一站位的坐标不一致。")).arg(label);
+    }
     return uiText(source);
 }
 

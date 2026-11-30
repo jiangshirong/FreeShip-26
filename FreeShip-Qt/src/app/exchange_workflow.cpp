@@ -3,8 +3,10 @@
 #include "document_workspace.h"
 #include "ui_language.h"
 #include "exchange_dialog.h"
+#include "curve_import_panel.h"
 #include "obj_import_layer_tree.h"
 #include "studio_ui.h"
+#include "studio_automatic_number.h"
 #include "exchange_save_probe.h"
 #include <QApplication>
 #include "grid_preview_panel.h"
@@ -20,6 +22,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QLayout>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -32,6 +35,71 @@
 #include <QThread>
 #include <QToolButton>
 
+namespace {
+QJsonArray observeCurveNavigation(CurveImportPanel& panel,bool dense){
+    auto* canvas=dynamic_cast<CurveImportCanvas*>(panel.findChild<QWidget*>("CurveImportCanvas"));
+    if(!canvas)return {};
+    const auto mouse=[canvas](QEvent::Type type,QPoint p,Qt::MouseButton button,Qt::MouseButtons buttons){
+        QMouseEvent event(type,p,canvas->mapToGlobal(p),button,buttons,Qt::NoModifier);
+        QApplication::sendEvent(canvas,&event);
+    };
+    QJsonArray evidence;
+    const auto buttons=panel.findChildren<QToolButton*>();
+    QToolButton* initial=nullptr;
+    for(auto* button:buttons)if(button->property("curvePreviewProjection").isValid()&&button->isChecked())initial=button;
+    for(auto* button:buttons){
+        const auto projection=button->property("curvePreviewProjection");
+        if(!projection.isValid())continue;
+        button->click();
+        const auto before=canvas->grab().toImage();
+        const auto start=canvas->rect().center();
+        const auto baseline=canvas->navigationEvidence();
+        mouse(QEvent::MouseButtonPress,start,Qt::RightButton,Qt::RightButton);
+        canvas->grab(); // Prime the moving layer as a press paint would.
+        QJsonArray frames;
+        const int moves=dense?24:1;
+        for(int i=1;i<=moves;++i){
+            QElapsedTimer timer;timer.start();
+            mouse(QEvent::MouseMove,start+QPoint(i*3,i*2),Qt::NoButton,Qt::RightButton);
+            canvas->grab();
+            frames.append(timer.nsecsElapsed()/1e6);
+        }
+        const auto during=canvas->navigationEvidence();
+        mouse(QEvent::MouseButtonRelease,start+QPoint(moves*3,moves*2),Qt::RightButton,Qt::NoButton);
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(canvas,&leave);
+        const auto afterPan=canvas->grab().toImage();
+        const auto anchor=start+QPoint(24,-28);
+        QWheelEvent wheel(anchor,canvas->mapToGlobal(anchor),{},QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(canvas,&wheel);
+        const auto afterZoom=canvas->grab().toImage();
+        const auto zoomed=canvas->navigationEvidence();
+        for(const QPoint corner:{QPoint(4,4),QPoint(canvas->width()-5,4),QPoint(4,canvas->height()-5),
+                                 QPoint(canvas->width()-5,canvas->height()-5)}){
+            mouse(QEvent::MouseMove,corner,Qt::NoButton,Qt::NoButton);
+            if(canvas->cursor().shape()!=Qt::ArrowCursor)continue;
+            mouse(QEvent::MouseButtonDblClick,corner,Qt::LeftButton,Qt::LeftButton);
+            break;
+        }
+        const auto reset=canvas->navigationEvidence();
+        evidence.append(QJsonObject{{"view",projection.toString()},{"moved",before!=afterPan},{"enlarged",afterPan!=afterZoom},
+            {"base",baseline},{"pan",during},{"zoom",zoomed},{"reset",reset},{"frame_ms",frames}});
+        if(dense)break;
+    }
+    if(initial)initial->click();
+    return evidence;
+}
+
+void clickNumberInput(QLineEdit* value) {
+    const auto point = value->rect().center();
+    for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        QMouseEvent mouse(type, point, value->mapToGlobal(point), Qt::LeftButton,
+            type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(value, &mouse);
+    }
+}
+}
+
 void MainWindow::openExchange(bool importing,const QString& format){
     if(exchangeDialog_){exchangeDialog_->raise();exchangeDialog_->activateWindow();return;}
     if(session_.busy()||(!importing&&!session_.ready()))return;
@@ -39,7 +107,8 @@ void MainWindow::openExchange(bool importing,const QString& format){
     ExchangeDialog dialog(session_,importing,format,this);exchangeDialog_=&dialog;
     MainWindow* result=this;
     QString importedPath;
-    if(importing&&workspace_&&(format=="stl"||format=="obj")){
+    const bool append=importing&&dialog.appendsToCurrentDocument();
+    if(importing&&workspace_&&!append){
         dialog.importInNewTab=[this,&dialog,&pending,&importedPath](const QJsonObject& data,const QString& path){
             importedPath=QFileInfo(path).absoluteFilePath();
             if(!session_.model()&&!session_.busy())return session_.importModel(data,false);
@@ -50,7 +119,7 @@ void MainWindow::openExchange(bool importing,const QString& format){
             return pending->session_.importModel(data,false);
         };
     }
-    const bool checkTabs=exchangeWorkflow_&&workspace_&&dialog.importInNewTab;
+    const bool checkTabs=exchangeWorkflow_&&workspace_&&importing;
     const auto original=checkTabs?session_.model():nullptr;
     const auto originalPath=checkTabs?session_.sourcePath():QString{};
     const bool originalDirty=checkTabs&&session_.modified(),originalUndo=checkTabs&&session_.canUndo();
@@ -70,7 +139,8 @@ void MainWindow::openExchange(bool importing,const QString& format){
     if(exchangeWorkflow_){
         const auto command=exchangeRequest_["commands"].toArray()[exchangeIndex_].toObject();const auto key=command["name"].toString();bool expectFailure=command["expect_failure"].toBool();
         const bool declined=(command.contains("confirm_zero_faces")&&!command["confirm_zero_faces"].toBool())||
-                            (command.contains("confirm_obj_fit")&&!command["confirm_obj_fit"].toBool());
+                            (command.contains("confirm_obj_fit")&&!command["confirm_obj_fit"].toBool())||
+                            command["expect_curve_conflict"].toBool();
         const bool keptFile=command.contains("confirm_overwrite")&&!command["confirm_overwrite"].toBool();
         if(command["cancel"].toBool()||command["cancel_save"].toBool()||declined||keptFile)workflowCase(key+".cancelled",!dialog.succeeded()&&dialog.failure().isEmpty(),dialog.failure());
         else workflowCase(key+".completed",expectFailure?!dialog.failure().isEmpty():dialog.succeeded(),dialog.failure());
@@ -79,10 +149,15 @@ void MainWindow::openExchange(bool importing,const QString& format){
         const auto& imported=result->session_;
         if(imported.ready())captureWorkflow(key,result);
         workflowArtifacts_[key+"_error"]=dialog.failure();
-        if(importing&&dialog.succeeded()&&format!="part"&&format!="waves")workflowCase(key+".new-unsaved-document",imported.modified()&&!imported.canUndo()&&imported.sourcePath().isEmpty());
+        if(importing&&dialog.succeeded()&&!append)workflowCase(key+".new-unsaved-document",imported.modified()&&!imported.canUndo()&&imported.sourcePath().isEmpty());
         if(checkTabs){
             const auto tabs=workspace_->documents();
-            if(dialog.succeeded()){
+            if(dialog.succeeded()&&append){
+                workflowCase(key+".appended-in-current-tab",tabs==originalTabs&&workspace_->active()==this&&original&&
+                    imported.model()&&imported.model()->documentId==original->documentId&&
+                    imported.model()->revision>original->revision&&imported.sourcePath()==originalPath&&
+                    imported.modified()&&imported.canUndo());
+            }else if(dialog.succeeded()){
                 workflowCase(key+".new-tab-active",tabs.size()==originalTabs.size()+(original?1:0)&&workspace_->active()==result&&
                     (original?result!=this:result==this));
                 workflowCase(key+".tab-uses-source-filename",workspace_->tabBar()->tabText(workspace_->tabBar()->currentIndex())==
@@ -90,7 +165,7 @@ void MainWindow::openExchange(bool importing,const QString& format){
             }else{
                 workflowCase(key+".no-tab-on-failure-or-cancel",tabs==originalTabs&&workspace_->active()==this);
             }
-            if(original){
+            if(original&&(!append||!dialog.succeeded())){
                 activateDocument();
                 workflowCase(key+".original-tab-and-edits-retained",workspace_->active()==this&&isVisible()&&
                     tabs.mid(0,originalTabs.size())==originalTabs&&session_.model()==original&&session_.sourcePath()==originalPath&&
@@ -169,6 +244,7 @@ void MainWindow::exchangeStep(const QString& method){
         }
         if(*submitted){timer->stop();timer->deleteLater();exchangeDialog_->reject();return;}
         const auto options=c["options"].toObject();
+        std::function<void(const QString&)> observeStatusLayout;
         if(*previewStage==1||*previewStage==2){auto* preview=d->gridPreview();if(preview->pending())return;
             if(*previewStage==1&&c["preview_changes"].isObject()){
                 workflowArtifacts_[key+"_preview_before"]=preview->evidence();workflowCase(key+".first-preview-current",preview->current());
@@ -177,6 +253,29 @@ void MainWindow::exchangeStep(const QString& method){
             }
             workflowArtifacts_[key+"_preview"]=preview->evidence();workflowCase(key+".preview-current",(c["preview_cancel"].toBool()||c["expect_failure"].toBool())?!preview->current():preview->current(),preview->evidence()["error"].toString());
             d->grab().save(workflowOutput_+"/views/"+key+"-preview.png");*previewStage=3;
+            if (c["check_wave_switch"].isDouble()) {
+                QLineEdit* field = nullptr;
+                for (auto* edit : d->findChildren<QLineEdit*>())
+                    if (edit->property("exchange_number") == "wave_x0") field = edit;
+                auto* input = field ? dynamic_cast<StudioAutomaticNumber*>(field->parentWidget()) : nullptr;
+                if (input) {
+                    for (auto* tabs : d->findChildren<QTabWidget*>())
+                        for (int page = 0; page < tabs->count(); ++page)
+                            if (tabs->widget(page)->isAncestorOf(input)) tabs->setCurrentIndex(page);
+                    const double expected = c["check_wave_switch"].toDouble();
+                    workflowCase(key+".wave-default-shown", input->isAutomatic() && field->isVisible() &&
+                                 field->text().toDouble()==expected);
+                    clickNumberInput(field);
+                    field->setText("0");
+                    workflowCase(key+".wave-zero-is-manual", !field->isReadOnly() && field->text()=="0");
+                    input->automatic->click();
+                    workflowCase(key+".wave-default-restored", input->isAutomatic() && field->text().toDouble()==expected);
+                    clickNumberInput(field);
+                    workflowCase(key+".wave-manual-retained", field->text()=="0");
+                } else {
+                    workflowCases_.append(QJsonObject{{"name",key+".wave-switch-entry"},{"status","not_run"}});
+                }
+            }
         }
         if(*previewStage==0){
         connect(d,&QDialog::finished,timer,[timer]{timer->stop();timer->deleteLater();});
@@ -186,7 +285,13 @@ void MainWindow::exchangeStep(const QString& method){
         const bool layersBeforeSelection=layers&&layers->topLevelItemCount()>0;
         for(auto*w:d->findChildren<QLineEdit*>())if(w->property("exchange_field")=="path"){hasPath=true;w->setText(c["path"].toString());}
         workflowCase(key+".path-field-only-on-import",hasPath==(c["method"]=="import"));
-        for(auto*w:d->findChildren<QLineEdit*>()){auto key=w->property("exchange_number").toString();auto refs=options["references"].toObject();if(refs.contains(key))w->setText(refs[key].isString()?refs[key].toString():QString::number(refs[key].toDouble(),'g',17));}
+        for(auto*w:d->findChildren<QLineEdit*>()){
+            auto field=w->property("exchange_number").toString();
+            auto refs=options["references"].toObject();
+            if(!refs.contains(field)) continue;
+            if(auto* input=dynamic_cast<StudioAutomaticNumber*>(w->parentWidget())) input->setAutomatic(false);
+            w->setText(refs[field].isString()?refs[field].toString():QString::number(refs[field].toDouble(),'g',17));
+        }
         for(auto*w:d->findChildren<QCheckBox*>()){auto field=w->property("exchange_field").toString();if(options.contains(field))w->setChecked(options[field].toBool());}
         for(auto*w:d->findChildren<QComboBox*>()){auto field=w->property("exchange_field").toString();if(options.contains(field))w->setCurrentIndex(w->findData(options[field].toString()));}
         QStringList modes;
@@ -248,14 +353,6 @@ void MainWindow::exchangeStep(const QString& method){
             auto* relative=d->findChild<QToolButton*>("ObjToleranceAuto");
             auto* value=d->findChild<QLineEdit*>("ObjToleranceValue");
             if(relative&&value){
-                const auto selectManual=[value]{
-                    const auto point=value->rect().center();
-                    for(const auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
-                        QMouseEvent mouse(type,point,value->mapToGlobal(point),Qt::LeftButton,
-                            type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
-                        QApplication::sendEvent(value,&mouse);
-                    }
-                };
                 const auto tolerance=options["references"].toObject().value("obj_tolerance_mm");
                 if(c["check_obj_tolerance_toggle"].toBool()){
                     QElapsedTimer wait;wait.start();
@@ -266,7 +363,7 @@ void MainWindow::exchangeStep(const QString& method){
                     workflowArtifacts_[key+"_displayed_tolerance"]=displayed.toDouble();
                     workflowCase(key+".relative-default",relative->isChecked()&&value->isVisible()&&value->isReadOnly()&&displayed.toDouble()>0);
                     d->grab().save(workflowOutput_+"/views/"+key+"-automatic.png");
-                    selectManual();
+                    clickNumberInput(value);
                     workflowCase(key+".manual-enables-input",!relative->isChecked()&&value->isVisible()&&value->isEnabled()&&
                                  !value->isReadOnly()&&value->text()==displayed);
                     value->setText("2.5");
@@ -278,7 +375,7 @@ void MainWindow::exchangeStep(const QString& method){
                 }
                 const auto fallback=tolerance.isUndefined()?"relative":"manual";
                 if(options["obj_tolerance_mode"].toString(fallback)=="manual"){
-                    selectManual();
+                    clickNumberInput(value);
                     value->setText(tolerance.isUndefined()?QString{}:tolerance.isString()?tolerance.toString():QString::number(tolerance.toDouble(),'g',17));
                 }
             }else if(c["check_obj_tolerance_toggle"].toBool()){
@@ -287,6 +384,214 @@ void MainWindow::exchangeStep(const QString& method){
         }
         for(auto*w:d->findChildren<QComboBox*>()){auto key=w->property("exchange_parameter").toString();auto refs=options["references"].toObject();if(refs.contains(key))w->setCurrentIndex(w->findData(refs[key].toVariant()));}
         for(auto*w:d->findChildren<QSpinBox*>()){auto field=w->property("exchange_count").toString();if(options.contains(field))w->setValue(options[field].toInt());}
+        if (c["format"] == "surface") {
+            auto* automatic = d->findChild<QToolButton*>("SurfaceColumnsAuto");
+            auto* value = d->findChild<QLineEdit*>("SurfaceColumnsValue");
+            if (automatic && value) {
+                const int expected = c["check_surface_columns"].toInt();
+                if (expected) {
+                    QElapsedTimer wait;
+                    wait.start();
+                    while (value->text().isEmpty() && wait.elapsed() < 3000) {
+                        QEventLoop loop;
+                        QTimer::singleShot(15, &loop, &QEventLoop::quit);
+                        loop.exec(QEventLoop::ExcludeUserInputEvents);
+                    }
+                    const auto computed = QString::number(expected);
+                    workflowCase(key+".column-count-computed", automatic->isChecked() && value->isReadOnly() &&
+                                 value->text() == computed, value->text());
+                    d->grab().save(workflowOutput_+"/views/"+key+"-automatic.png");
+                    clickNumberInput(value);
+                    workflowCase(key+".click-enables-column-editor", !automatic->isChecked() &&
+                                 !value->isReadOnly() && value->text() == computed);
+                    value->setText("5");
+                    workflowCase(key+".manual-column-valid", value->hasAcceptableInput());
+                    automatic->click();
+                    workflowCase(key+".back-to-curve-count", value->isReadOnly() && value->text() == computed);
+                    clickNumberInput(value);
+                    workflowCase(key+".manual-column-retained", value->text() == "5");
+                    automatic->click();
+                }
+                if (const int columns = options["columns"].toInt()) {
+                    clickNumberInput(value);
+                    value->setText(QString::number(columns));
+                    QEventLoop animation;
+                    QTimer::singleShot(220, &animation, &QEventLoop::quit);
+                    animation.exec(QEventLoop::ExcludeUserInputEvents);
+                }
+            } else if (c.contains("check_surface_columns")) {
+                workflowCases_.append(QJsonObject{{"name",key+".surface-number-entry"},{"status","not_run"}});
+            }
+        }
+        if(c["fixed_curves"].isArray()){
+            auto* panel=dynamic_cast<CurveImportPanel*>(d->findChild<QWidget*>("CurveImportPanel"));
+            auto* table=d->findChild<QTableWidget*>("CurveFitTable");
+            auto* status=d->findChild<QLabel*>("CurveFitStatus");
+            if(!panel||!table||!status){finishWorkflow("Curve preview unavailable");d->reject();return;}
+            observeStatusLayout=[&,panel,table,status](const QString& stage){
+                if(!c["observe_curve_status_layout"].toBool()||exchangeDialog_!=d||!d->isVisible())return;
+                QCoreApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
+                const auto rect=[d](QWidget* widget)->QJsonArray{
+                    if(!widget||!widget->isVisible())return {};
+                    const auto pos=widget->mapTo(d,QPoint{});
+                    return {pos.x(),pos.y(),widget->width(),widget->height()};
+                };
+                QPushButton* import=nullptr;
+                for(auto* button:d->findChildren<QPushButton*>())
+                    if(button->property("exchange_action")=="import"){import=button;break;}
+                QString importMessage;
+                for(auto* label:d->findChildren<QLabel*>())
+                    if(label->isVisible()&&label->property("exchange_status").toBool()){importMessage=label->text();break;}
+                workflowArtifacts_[key+"_status_"+stage]=QJsonObject{
+                    {"canvas",rect(panel->findChild<QWidget*>("CurveImportCanvas"))},{"table",rect(table)},
+                    {"notice",rect(d->findChild<QWidget*>("ExchangeNotice"))},{"import",rect(import)},
+                    {"visible",status->isVisible()},{"text",status->text()},{"import_message",importMessage},
+                    {"role",status->property("studio_message_role").toString()}};
+                d->grab().save(workflowOutput_+"/views/"+key+"-status-"+stage+".png");
+            };
+            const auto error=[status]{
+                return status->property("studio_message_role")=="warning"?status->text():QString{};
+            };
+            const auto waitForPreview=[&]{
+                QElapsedTimer elapsed;elapsed.start();
+                while(!panel->ready()&&error().isEmpty()&&elapsed.elapsed()<12000){
+                    QEventLoop loop;QTimer::singleShot(15,&loop,&QEventLoop::quit);
+                    loop.exec(QEventLoop::ExcludeUserInputEvents);
+                }
+                return panel->ready();
+            };
+            if(!c["guide_path"].toString().isEmpty())panel->setGuide(c["guide_path"].toString());
+            if(!waitForPreview()){finishWorkflow("Original curve preview did not complete");d->reject();return;}
+            observeStatusLayout("before");
+            QJsonArray before,after;
+            for(int i=0;i<table->rowCount();++i)before.append(table->item(i,2)->text());
+            bool selected=true;
+            for(auto value:c["fixed_curves"].toArray()){
+                auto* item=table->item(value.toInt(-1),0);
+                if(!item){selected=false;continue;}
+                item->setCheckState(Qt::Checked);
+                selected &= item->checkState()==Qt::Checked;
+            }
+            observeStatusLayout("pending");
+            const bool ready=waitForPreview();
+            observeStatusLayout("after");
+            if(c["expect_curve_conflict"].toBool()){
+                const auto buttons=d->findChildren<QPushButton*>();
+                const auto button=std::find_if(buttons.cbegin(),buttons.cend(),[](auto* b){return b->property("exchange_action")=="import";});
+                workflowArtifacts_[key+"_constraint_error"]=error();
+                workflowCase(key+".cannot-import-conflicting-curves",!ready&&!error().isEmpty()&&button!=buttons.cend()&&!(*button)->isEnabled(),error());
+                d->grab().save(workflowOutput_+"/views/"+key+".png");
+                *submitted=true;d->reject();return;
+            }
+            if(!ready){finishWorkflow(QString("Fixed curve preview failed: %1").arg(error()));d->reject();return;}
+            for(int i=0;i<table->rowCount();++i)after.append(table->item(i,2)->text());
+            workflowCase(key+".fixed-curves-selected",selected);
+            workflowArtifacts_[key+"_deviation_before"]=before;
+            workflowArtifacts_[key+"_deviation_after"]=after;
+            if(c["observe_curve_navigation"].toBool())
+                workflowArtifacts_[key+"_navigation"]=observeCurveNavigation(*panel,c["dense_curve_navigation"].toBool());
+            if(c["observe_curve_layout"].toBool()){
+                auto* canvas=panel->findChild<QWidget*>("CurveImportCanvas");
+                const auto visibleRows=[table]{
+                    int count=0;
+                    for(int row=0;row<table->rowCount();++row){
+                        const int y=table->rowViewportPosition(row);
+                        if(y>=0&&y+table->rowHeight(row)<=table->viewport()->height())++count;
+                    }
+                    return count;
+                };
+                const auto size=d->size();
+                const int initial=visibleRows();
+                d->resize(size+QSize(0,104));
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                const int expanded=visibleRows();
+                d->resize(size);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                QJsonArray projections;
+                QList<QImage> renderedViews;
+                QJsonObject orbit;
+                if(canvas){
+                    const auto perspective=canvas->grab().toImage();
+                    QToolButton* initialView=nullptr;
+                    QToolButton* planView=nullptr;
+                    for(auto* button:panel->findChildren<QToolButton*>()){
+                        if(!button->property("curvePreviewProjection").isValid())continue;
+                        if(button->property("curvePreviewProjection")=="ViewPlan")planView=button;
+                        if(!initialView&&button->isChecked()&&renderedViews.isEmpty())initialView=button;
+                        button->click();
+                        renderedViews.append(canvas->grab().toImage());
+                        projections.append(QJsonObject{{"name",button->accessibleName()},{"icon",!button->icon().isNull()},
+                            {"selected",button->isChecked()},{"matches_initial",renderedViews.back()==perspective}});
+                        if(!workflowOutput_.isEmpty())
+                            d->grab().save(workflowOutput_+"/views/"+key+"-"+button->property("curvePreviewProjection").toString()+".png");
+                    }
+                    if(initialView&&planView){
+                        initialView->click();
+                        const auto mouse=[canvas](QEvent::Type type,QPoint point,Qt::MouseButton button,
+                                                Qt::MouseButtons buttons,Qt::KeyboardModifiers modifiers){
+                            QMouseEvent event(type,point,canvas->mapToGlobal(point),button,buttons,modifiers);
+                            QApplication::sendEvent(canvas,&event);
+                        };
+                        const auto frame=[canvas]{
+                            QEvent leave(QEvent::Leave);
+                            QApplication::sendEvent(canvas,&leave);
+                            return canvas->grab().toImage();
+                        };
+                        const auto fixedState=[table]{
+                            QList<Qt::CheckState> states;
+                            for(int row=0;row<table->rowCount();++row)states.append(table->item(row,0)->checkState());
+                            return states;
+                        };
+                        const auto drag=[&](QPoint delta){
+                            const auto start=canvas->rect().center();
+                            const auto end=start+delta;
+                            mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
+                            mouse(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton,Qt::ControlModifier);
+                            const auto during=frame();
+                            mouse(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            return during;
+                        };
+                        const auto original=frame();
+                        const auto fixed=fixedState();
+                        const auto turned=drag({88,0});
+                        const auto tilted=drag({0,64});
+                        orbit["yaw_changed"]=original!=turned;
+                        orbit["pitch_changed"]=tilted!=turned;
+                        orbit["perspective_retained_on_release"]=frame()==tilted;
+                        orbit["geometry_selection_unchanged"]=fixedState()==fixed&&panel->ready();
+                        planView->click();
+                        const auto plan=frame();
+                        orbit["orthographic_view_stable"]=drag({88,64})==plan&&frame()==plan;
+                        initialView->click();
+                        orbit["perspective_retained_on_switch"]=frame()==tilted;
+                        if(!workflowOutput_.isEmpty())
+                            d->grab().save(workflowOutput_+"/views/"+key+"-rotated.png");
+                        std::optional<QPoint> target;
+                        for(int y=12;y<canvas->height()&&!target;y+=8)
+                            for(int x=12;x<canvas->width()&&!target;x+=8){
+                                mouse(QEvent::MouseMove,{x,y},Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+                                if(canvas->cursor().shape()==Qt::PointingHandCursor)target=QPoint(x,y);
+                            }
+                        if(target){
+                            mouse(QEvent::MouseButtonPress,*target,Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
+                            mouse(QEvent::MouseButtonRelease,*target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            orbit["control_click_preserves_selection"]=fixedState()==fixed;
+                            mouse(QEvent::MouseButtonPress,*target,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                            mouse(QEvent::MouseButtonRelease,*target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            orbit["click_changes_selection"]=fixedState()!=fixed;
+                            for(int row=0;row<table->rowCount();++row)table->item(row,0)->setCheckState(fixed[row]);
+                            if(!waitForPreview()){finishWorkflow("Restored curve preview did not complete");d->reject();return;}
+                        }
+                    }
+                }
+                bool distinct=renderedViews.size()==4;
+                for(qsizetype i=0;i<renderedViews.size();++i)
+                    for(qsizetype j=0;j<i;++j)distinct&=renderedViews[i]!=renderedViews[j];
+                workflowArtifacts_[key+"_layout"]=QJsonObject{{"rows",table->rowCount()},
+                    {"visible_rows",initial},{"expanded_rows",expanded},{"projections",projections},
+                    {"distinct_projections",distinct},{"orbit",orbit}};
+            }
+        }
         if(options["print_shell"].toBool() && d->printHull()){
             for(auto*w:d->findChildren<QDoubleSpinBox*>()){auto field=w->property("print_value").toString();if(options.contains(field))w->setValue(options[field].toDouble());}
             for(auto*w:d->findChildren<QListWidget*>())if(w->property("print_layers").toBool()&&options.contains("layers")){
@@ -303,7 +608,18 @@ void MainWindow::exchangeStep(const QString& method){
             for(auto* tabs:d->findChildren<QTabWidget*>())if(tabs->indexOf(preview)>=0)tabs->setCurrentWidget(preview);
             preview->requestNow();if(c["preview_cancel"].toBool())preview->cancel();*previewStage=1;return;
         }
-        if(c["method"]=="import"&&c["format"]=="fef")for(auto*w:d->findChildren<QComboBox*>())if(w->property("exchange_field")=="units")workflowCase(key+".file-owned-units",!w->isEnabled()&&!w->currentData().isValid());
+        if (c["format"]=="fef" || c["format"]=="part" ||
+            (c["method"]=="import" && (c["format"]=="surface" || c["format"]=="chines" ||
+                                       c["format"]=="hull" || c["format"]=="waves")) ||
+            c["format"]=="michlet" || c["format"]=="addmass" || c["format"]=="arch_hll" ||
+            c["format"]=="arch_app" || c["format"]=="pam") {
+            bool label = false, choice = false;
+            for (auto* field : d->findChildren<QLabel*>())
+                label |= field->isVisible() && field->property("exchange_fixed_units").toBool() && !field->text().isEmpty();
+            for (auto* combo : d->findChildren<QComboBox*>())
+                choice |= combo->isVisible() && combo->property("exchange_field")=="units";
+            workflowCase(key+".file-owned-units", label && !choice);
+        }
         QList<QPushButton*> buttons;for(auto*b:d->findChildren<QPushButton*>())if(b->property("exchange_action")==c["method"].toString())buttons.append(b);
         if(buttons.size()!=1){workflowCases_.append(QJsonObject{{"name",key+".submit-entry"},{"status","not_run"}});timer->stop();timer->deleteLater();d->reject();return;}
         *submitted=true;d->grab().save(workflowOutput_+"/views/"+key+".png");
@@ -328,6 +644,7 @@ void MainWindow::exchangeStep(const QString& method){
         if(c["method"]=="export")answerExchangeSaveDialog(d,c["path"].toString(),c["cancel_save"].toBool(),
             [this,key](const QString& suggested){workflowArtifacts_[key+"_suggested_file"]=suggested;});
         buttons[0]->click();
+        if(observeStatusLayout)observeStatusLayout("submitted");
         if(c["late_cancel"].toBool()) {
             // Diagnostic only: delay UI dispatch until the production worker
             // commits a result, then cancel before receiveCad can write it.

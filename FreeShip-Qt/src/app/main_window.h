@@ -177,9 +177,11 @@ private:
     void advancedStep(const QString& method);
     QSet<fs::EntityId> transformPoints()const;
     void advancedDialog(const QString& operation);
-    void buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QList<QAction*>& transforms,QMenu* checks);
+    void buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks);
     void updateModelingActions();
     void modelingAction(const QString& operation);
+    void selectGeneratedAppendage(const fs::ModelSnapshot& model);
+    std::shared_ptr<const fs::ModelSnapshot> appendageSource_;
     void modelingDialog(const QString& operation,const QJsonObject& initial={});
     void modelCheckDialog();
     void faceOrientationDialog();

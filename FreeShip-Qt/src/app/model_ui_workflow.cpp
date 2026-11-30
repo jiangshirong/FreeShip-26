@@ -262,6 +262,41 @@ void MainWindow::modelUiStep(){
             if(!add||!add->isEnabled())throw std::runtime_error("Layer add button unavailable");
             workflowCase("plus-follows-last-layer",list->count()==m->layers.size()+1&&add->geometry().left()==0&&add->icon().name()=="studio-add-one");
             if(m->layers.size()==1)workflowCase("last-layer-not-removable",!layerButton("delete",m->layers.front().id)->isEnabled());
+            // Replay the drag below the rows, including a release back over a layer.
+            auto* viewport=list->viewport();
+            auto* explanation=layers_->findChild<QLabel*>("LayerNoDocument");
+            if(!explanation)for(auto* label:layers_->findChildren<QLabel*>())
+                if(label->text()==uiText("未打开船模")){explanation=label;break;}
+            const auto selected=layers_->selectedLayerId();
+            auto* color=layers_->fieldEditor("color");
+            const auto value=color->property("colorValue");
+            const auto geometry=viewport->geometry();
+            const auto footerRect=list->visualItemRect(list->item(list->count()-1));
+            const auto footerBottom=footerRect.bottom();
+            const QPoint from(viewport->width()/3,footerBottom+20);
+            const QPoint finish(viewport->width()/2,footerBottom+55);
+            bool stable=explanation && selected && viewport->rect().contains(finish) && !list->itemAt(from);
+            const auto send=[&](QEvent::Type type,QPoint point){
+                QMouseEvent event(type,point,viewport->mapToGlobal(point),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(viewport,&event);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                const auto* current=list->currentItem();
+                stable&=explanation&&explanation->isHidden()&&layers_->selectedLayerId()==selected&&
+                    current&&current->data(Qt::UserRole).toULongLong()==selected&&
+                    color->isEnabled()&&color->property("colorValue")==value&&viewport->geometry()==geometry;
+            };
+            for(int i=0;i<3;++i){
+                send(QEvent::MouseButtonPress,from);
+                send(QEvent::MouseMove,i==1?QPoint(from.x(),footerRect.center().y()):finish);
+                send(QEvent::MouseMove,from);
+                send(QEvent::MouseButtonRelease,i==2?list->visualItemRect(list->item(0)).center():finish);
+            }
+            const QPoint footerBlank(from.x(),footerRect.center().y());
+            send(QEvent::MouseButtonPress,footerBlank);
+            send(QEvent::MouseMove,finish);
+            send(QEvent::MouseButtonRelease,finish);
+            workflowCase("blank-layer-drag-keeps-selection-and-properties-stable",stable&&!session_.busy()&&session_.model().get()==m);
             workflowStage_=2;QApplication::setActiveWindow(layerDialog_);add->setFocus();add->click();return;
         }
         case 2:{
@@ -338,8 +373,21 @@ void MainWindow::modelUiStep(){
             workflowStage_=24;eye->click();
             workflowCase("other-eye-remains-interactive-during-update",session_.busy()&&otherEye->isEnabled()&&otherEye->isChecked()==otherVisible);
             otherEye->setDisabled(true);workflowCase("disabled-eye-still-paints-only-gray-icon",eyePaint(otherEye,true));otherEye->setEnabled(true);
-            otherEye->click();workflowCase("second-layer-eye-responds-before-first-commit",otherEye->isChecked()!=otherVisible&&!eye->isChecked());
-            otherEye->click();workflowArtifacts_["eye_burst_expected_revision"]=double(m->revision+3);
+            const auto start=eye->mapToGlobal(eye->rect().center()),end=otherEye->mapToGlobal(otherEye->rect().center());
+            const auto mouse=[eye](QEvent::Type type,QPoint at){
+                QMouseEvent event(type,eye->mapFromGlobal(at),at,
+                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(eye,&event);
+            };
+            mouse(QEvent::MouseButtonPress,start);
+            mouse(QEvent::MouseMove,end);
+            mouse(QEvent::MouseMove,start);
+            mouse(QEvent::MouseButtonRelease,end);
+            workflowCase("layer-eye-sweep-inverts-both-states-once-before-commit",
+                session_.busy()&&otherEye->isChecked()!=otherVisible&&eye->isChecked());
+            eye->click();otherEye->click();
+            workflowArtifacts_["eye_burst_expected_revision"]=double(m->revision+5);
             workflowArtifacts_["other_layer_visibility"]=otherVisible;
             layerDialog_->grab().save(workflowOutput_+"/layer-busy-eyes.png");
             return;

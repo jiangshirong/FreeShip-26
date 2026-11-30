@@ -318,6 +318,8 @@ void MainWindow::preferencesStep(const QString& operation){
                 QTimer::singleShot(0,this,[this,before]{
                     auto* dialog=frontStudioDialog();
                     if(!dialog||dialog->objectName()!="ShortcutGuide")return;
+                    if(auto* tabs=dialog->findChild<QTabWidget*>("ShortcutGuideTabs"))
+                        tabs->setCurrentIndex(1);
                     QApplication::setActiveWindow(dialog);
                     QKeyEvent press(QEvent::KeyPress,Qt::Key_L,Qt::ControlModifier|Qt::ShiftModifier,"l");
                     QApplication::sendEvent(dialog,&press);
@@ -325,10 +327,12 @@ void MainWindow::preferencesStep(const QString& operation){
                     if(uiLanguage()==before)return;
                     QTimer::singleShot(0,this,[this]{
                         auto* translated=frontStudioDialog();
-                        auto* table=translated?translated->findChild<QTableWidget*>("ShortcutGuideTable"):nullptr;
+                        auto* tabs=translated?translated->findChild<QTabWidget*>("ShortcutGuideTabs"):nullptr;
+                        auto* table=tabs?qobject_cast<QTableWidget*>(tabs->currentWidget()):nullptr;
                         workflowCase("language.guide-reopened-with-translated-table",table&&
-                            table->horizontalHeader()->isHidden()&&table->item(0,0)&&
-                            table->item(0,0)->text()==uiText("船模文件"));
+                            tabs->currentIndex()==1&&tabs->tabText(1)==uiText("选取与变换")&&
+                            table->horizontalHeader()->isVisible()&&
+                            table->horizontalHeaderItem(1)->text()==uiText("按键或手势"));
                         if(translated)translated->close();
                     });
                 });

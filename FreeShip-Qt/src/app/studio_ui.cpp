@@ -17,6 +17,7 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QCoreApplication>
 #include <QComboBox>
 #include <QCloseEvent>
@@ -40,6 +41,7 @@
 #include <QMouseEvent>
 #include <QToolTip>
 #include <QPointer>
+#include <QPersistentModelIndex>
 #include <QPainter>
 #include <QPainterPath>
 #include <QProxyStyle>
@@ -69,6 +71,149 @@ quint64 dialogShowOrder=0;
 constexpr auto waitingDialogCount="studio_waiting_dialogs";
 constexpr auto deferredDialogDelete="studio_deferred_dialog_delete";
 constexpr auto nativeFileDialog="studio_native_file_dialog";
+
+class CheckSweep final : public QObject {
+public:
+    using QObject::QObject;
+private:
+    struct Target {
+        QPointer<QAbstractButton> button;
+        QPersistentModelIndex item;
+        bool operator==(const Target& other) const {
+            return button==other.button && item==other.item;
+        }
+        explicit operator bool() const { return button || item.isValid(); }
+        void toggle() const {
+            if(button)button->click();
+            else if(item.isValid() && item.flags().testFlag(Qt::ItemIsEnabled)){
+                const auto state=item.data(Qt::CheckStateRole).toInt();
+                const_cast<QAbstractItemModel*>(item.model())->setData(
+                    item,state==Qt::Checked?Qt::Unchecked:Qt::Checked,Qt::CheckStateRole);
+            }
+        }
+    };
+    struct Hit {
+        Target target;
+        QWidget* scope=nullptr;
+        enum Kind { CheckBox, Icon, Item } kind=CheckBox;
+    };
+
+    static Hit hit(QWidget* widget,QPoint global) {
+        if(!widget || !widget->isEnabled())return {};
+        const auto at=widget->mapFromGlobal(global);
+        if(auto* check=qobject_cast<QCheckBox*>(widget)){
+            QStyleOptionButton option;
+            option.initFrom(check);
+            option.text=check->text();
+            option.icon=check->icon();
+            option.iconSize=check->iconSize();
+            if(check->style()->subElementRect(QStyle::SE_CheckBoxIndicator,&option,check).contains(at))
+                return {{check,{}},check->window(),Hit::CheckBox};
+        }
+        if(auto* icon=qobject_cast<QAbstractButton*>(widget);
+           icon&&icon->isCheckable()&&icon->property("studio_sweep_toggle").toBool()&&icon->rect().contains(at)){
+            for(auto* parent=icon->parentWidget();parent;parent=parent->parentWidget())
+                if(auto* view=qobject_cast<QAbstractItemView*>(parent))
+                    return {{icon,{}},view->viewport(),Hit::Icon};
+        }
+        auto* view=qobject_cast<QAbstractItemView*>(widget->parentWidget());
+        if(!view || view->viewport()!=widget || !widget->rect().contains(at))return {};
+        const auto index=view->indexAt(at);
+        if(!index.flags().testFlag(Qt::ItemIsUserCheckable)||
+           !index.flags().testFlag(Qt::ItemIsEnabled)||!index.data(Qt::CheckStateRole).isValid())return {};
+        QStyleOptionViewItem option;
+        option.initFrom(view);
+        option.widget=view;
+        option.rect=view->visualRect(index);
+        option.features=QStyleOptionViewItem::HasCheckIndicator;
+        option.checkState=Qt::CheckState(index.data(Qt::CheckStateRole).toInt());
+        if(!view->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,view).contains(at))return {};
+        return {{{},index},widget,Hit::Item};
+    }
+
+    void reset() {
+        scope_.clear();
+        window_.clear();
+        receiver_.clear();
+        visited_.clear();
+        first_={};
+        sweeping_=false;
+    }
+
+    void pass(const Target& target) {
+        if(!target||visited_.contains(target))return;
+        visited_.append(target);
+        target.toggle();
+    }
+
+    void sweepTo(QPoint finish) {
+        if(!sweeping_){
+            if((finish-start_).manhattanLength()<QApplication::startDragDistance())return;
+            sweeping_=true;
+            const auto target=first_;
+            if(target.button)target.button->setDown(false);
+            pass(target);
+        }
+        if(!window_||!scope_)return;
+        const QPoint from=last_,delta=finish-from;
+        last_=finish;
+        // Mouse moves may coalesce. Follow the entire segment between samples.
+        const int steps=std::max(std::abs(delta.x()),std::abs(delta.y()));
+        for(int i=1;i<=steps&&window_&&scope_;++i){
+            const auto point=(QPointF(from)+QPointF(delta)*(double(i)/steps)).toPoint();
+            const auto target=hit(window_->childAt(window_->mapFromGlobal(point)),point);
+            if(target.kind==kind_&&target.scope==scope_)pass(target.target);
+        }
+    }
+
+    bool eventFilter(QObject* watched,QEvent* event) override {
+        const auto type=event->type();
+        if(type==QEvent::MouseButtonPress||type==QEvent::MouseButtonDblClick){
+            auto* mouse=static_cast<QMouseEvent*>(event);
+            if(mouse->button()!=Qt::LeftButton)return false;
+            reset();
+            auto* widget=qobject_cast<QWidget*>(watched);
+            const auto point=mouse->globalPosition().toPoint();
+            const auto found=hit(widget,point);
+            if(found.target){
+                receiver_=widget;
+                window_=widget->window();
+                scope_=found.scope;
+                kind_=found.kind;
+                first_=found.target;
+                start_=last_=point;
+            }
+            return false;
+        }
+        if(!scope_)return false;
+        if((type==QEvent::WindowDeactivate&&watched==window_)||
+           (type==QEvent::UngrabMouse&&watched==receiver_)||
+           (type==QEvent::Hide&&(watched==scope_||watched==window_))){
+            reset();
+            return false;
+        }
+        if(type!=QEvent::MouseMove&&type!=QEvent::MouseButtonRelease)return false;
+        auto* mouse=static_cast<QMouseEvent*>(event);
+        if(type==QEvent::MouseMove){
+            if(mouse->buttons().testFlag(Qt::LeftButton))
+                sweepTo(mouse->globalPosition().toPoint());
+            else reset();
+            return sweeping_;
+        }
+        if(mouse->button()!=Qt::LeftButton)return false;
+        sweepTo(mouse->globalPosition().toPoint());
+        const bool consumed=sweeping_;
+        reset();
+        return consumed;
+    }
+
+    QPointer<QWidget> scope_,window_,receiver_;
+    Hit::Kind kind_=Hit::CheckBox;
+    Target first_;
+    QList<Target> visited_;
+    QPoint start_,last_;
+    bool sweeping_=false;
+};
 
 // Small input forms still return a result to their caller. Closing an owner
 // first ends that form and unwinds its caller before the owner can be deleted.
@@ -926,6 +1071,7 @@ void applyStudioTheme() {
     QApplication::setEffectEnabled(Qt::UI_AnimateMenu,false);
     QApplication::setEffectEnabled(Qt::UI_FadeMenu,false);
     installStudioCaptionEvents();
+    qApp->installEventFilter(new CheckSweep(qApp));
     const QIcon brand(":/brand/freeship26.png");if(!brand.isNull())QApplication::setWindowIcon(brand);
     QFont face("Microsoft YaHei UI");face.setPointSizeF(10.5);
     face.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias|QFont::PreferQuality));

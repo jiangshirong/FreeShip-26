@@ -496,6 +496,38 @@ QByteArray exchangeBytes(const QString& path){
     QFile file(path);if(!file.open(QIODevice::ReadOnly)||file.size()<1||file.size()>maxBytes)bad("无法读取文件，或文件大于 128 MiB。");auto bytes=file.readAll();if(file.error()!=QFile::NoError)bad("文件读取不完整。");return bytes;
 }
 }
+int surfaceFileColumns(const QString& path) {
+    return defaultSurfaceColumns(exchangeBytes(path));
+}
+TextCurveSource readTextCurveSource(const QString& path) {
+    return textCurveSource(exchangeBytes(path));
+}
+TextCurvePreview previewTextCurves(const QString& path,const QString& format,const Options& options,
+                                  const TextCurveSource& source,const TextCurveSource& guides,
+                                  const QSet<int>& fixed,const std::atomic_bool* cancel) {
+    const auto bytes=exchangeBytes(path);
+    const auto current=textCurveSource(bytes);
+    const auto samePoint=[](Vec3 a,Vec3 b){return a.x==b.x&&a.y==b.y&&a.z==b.z;};
+    const auto sameCurve=[&](const auto& a,const auto& b){
+        return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),samePoint);
+    };
+    if(current.units!=source.units||current.curves.size()!=source.curves.size()||
+       !std::equal(current.curves.begin(),current.curves.end(),source.curves.begin(),sameCurve))
+        bad("预览后文件已改变，请重新选择文件。");
+    auto curves=source.curves;
+    const double factor=guides.units==source.units||guides.curves.isEmpty()?1.:guides.units=="ft"?.3048:1./.3048;
+    for(auto guide:guides.curves){
+        for(auto& p:guide)p={p.x*factor,p.y*factor,p.z*factor};
+        curves.append(std::move(guide));
+    }
+    const bool chines=format=="chines";
+    QHash<int,int> attached;
+    auto document=fixed.isEmpty()?readCurveFile(bytes,format,options):
+        buildFixedCurveHull(source,curves,chines,options,fixed,attached,cancel);
+    if(fixed.isEmpty())for(qsizetype i=source.curves.size();i<curves.size();++i)document.markers.append(curves[i]);
+    auto comparisons=compareCurveSamples(document,curves,chines,attached,cancel);
+    return {std::move(document),std::move(comparisons)};
+}
 QStringList objLayerSources(const QString& path,const std::atomic_bool* cancel){
     const QString input=decodeExchangeText(exchangeBytes(path));
     ObjSourceGroup sourceGroup{input.startsWith("# FreeShip 26 units="),{},{}};

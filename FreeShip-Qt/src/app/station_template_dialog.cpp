@@ -449,7 +449,7 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     }
     stations_->setCurrentRow(first);
     std::stable_sort(modelStations.begin(),modelStations.end(),[](const auto* a,const auto* b){
-        return a->distance<b->distance;
+        return a->index<b->index;
     });
     QList<const fs::Section*> mouldStations;
     for(const auto* station:modelStations)
@@ -539,16 +539,22 @@ void StationTemplateDialog::createStationTable(StationTable& table,const QString
         if(item&&item->flags().testFlag(Qt::ItemIsEditable))rows->editItem(item);
     });
     connect(table.add,&QToolButton::clicked,this,[this,&table,rows,unit]{
-        const int row=rows->currentRow()+1;
+        const int row=rows->rowCount();
         const auto xAt=[rows](int i){return rows->item(i,1)->data(Qt::EditRole).toDouble();};
-        const double left=row>0?xAt(row-1):model_->minimum.x*unit;
-        const double right=row<rows->rowCount()?xAt(row):model_->maximum.x*unit;
+        const int current=rows->currentRow();
+        const double left=current>=0?xAt(current):model_->minimum.x*unit;
+        double right=model_->maximum.x*unit;
+        for(int i=0;i<row;++i){
+            const auto x=xAt(i);
+            if(x>left&&x<right)right=x;
+        }
         {
             const QSignalBlocker block(rows);
             insertStation(table,row,(left+right)/2,table.nextOrder++,false);
             updateStationActions(table);
         }
         rows->setCurrentCell(row,1);
+        rows->scrollToItem(rows->item(row,1));
         rows->editItem(rows->item(row,1));
         schedule();
     });
@@ -682,22 +688,15 @@ void StationTemplateDialog::generate() {
             }
         }
         if(!kit||token->load())return;
-        for(int i=1;i<positions.size();++i){
-            const auto& previous=positions[i-1];
-            const auto& current=positions[i];
-            if(current.x>previous.x)continue;
-            result.error=QStringLiteral("站位 X 坐标必须从上到下依次增大。");
-            result.stationWarnings.insert(previous.order+1,result.error);
-            result.stationWarnings.insert(current.order+1,result.error);
-        }
-        if(!result.error.isEmpty())return;
         if(result.sheets.size()<2){
             result.error=QStringLiteral("至少需要两个站位。可用表头的加号添加站位。");
             return;
         }
         if(std::any_of(result.sheets.cbegin(),result.sheets.cend(),[](const auto& station){return !station.error.isEmpty();}))return;
         try {
-            result.sheets=frames::interlockFrames(result.sheets,stock);
+            auto byPosition=result.sheets;
+            std::stable_sort(byPosition.begin(),byPosition.end(),[](const auto& a,const auto& b){return a.x<b.x;});
+            result.sheets=frames::interlockFrames(std::move(byPosition),stock);
         }catch(const frames::StationAssemblyError& e){
             result.stationWarnings.insert(e.number,e.reason);
             if(e.adjacent)result.stationWarnings.insert(e.adjacent,e.reason);

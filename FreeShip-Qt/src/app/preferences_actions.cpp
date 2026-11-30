@@ -24,6 +24,7 @@ void MainWindow::loadPreferences(const QString& filename){
         const auto path=preferencesStore_->filename()+".views.ini";
         QSettings settings(path,QSettings::IniFormat);
         for(auto* view:views_){
+            view->setPointNudgeStep(settings.value("modeling/nudge_step_metres",.01).toDouble());
             const auto prefix="projection/"+QString::number(int(view->projection()))+"/";
             const auto value=[&](const QString& key){return settings.value(prefix+key);};
             view->onViewSettingsChanged={};

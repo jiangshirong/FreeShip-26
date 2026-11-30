@@ -153,6 +153,16 @@ void MainWindow::modelingStep(const QString& method){
         if(!modelingPhase_.isEmpty()){
             captureWorkflow(modelingPhase_);const auto command=modelingCommands_[workflowStage_].toObject();
             QJsonArray selected;for(auto id:selectionKind_==HullEntity::Point?selection_:entitySelection_)selected.append(double(id));workflowArtifacts_[modelingPhase_+"_selection"]=selected;
+            if(command["operation"]=="appendage"&&!command["cancel"].toBool()){
+                QJsonArray viewPoints;
+                for(auto* view:views_){
+                    QJsonArray ids;
+                    for(auto id:view->selectedPoints())ids.append(double(id));
+                    viewPoints.append(ids);
+                }
+                workflowArtifacts_[modelingPhase_+"_view_points"]=viewPoints;
+                workflowArtifacts_[modelingPhase_+"_point_mode"]=selectionKind_==HullEntity::Point;
+            }
             if(command["cancel"].toBool())workflowCase(modelingPhase_+".cancel-preserves-revision",double(session_.model()->revision)==modelingOriginal_["revision"].toDouble());
             ++workflowStage_;
         }else captureWorkflow("original");

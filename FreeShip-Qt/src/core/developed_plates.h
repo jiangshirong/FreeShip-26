@@ -11,6 +11,7 @@ struct PlateEdge { int a,b; double error; bool boundary; qint64 meshId=0; };
 struct PlateCurve { int kind,dxfColor; QColor color; QPolygonF points; };
 struct DevelopedPlate {
     QString name,layerName,sideSuffix; int partNumber=0;
+    quint64 layerId=0;
     QColor color; int dxfColor=7;
     QPolygonF points; QVector<QVector3D> original;
     QVector<PlateEdge> edges; QVector<QVector<int>> faces,loops;

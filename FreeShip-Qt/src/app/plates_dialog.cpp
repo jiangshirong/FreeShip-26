@@ -1,4 +1,4 @@
-#include "calculation_layers.h"
+#include "layer_panel.h"
 #include "app/ui_language.h"
 #include "preferences_store.h"
 #include "plates_dialog.h"
@@ -9,13 +9,16 @@
 #include "text_style.h"
 #include "model_session.h"
 #include "studio_ui.h"
+#include "studio_automatic_number.h"
 #include "studio_read_ui.h"
 #include "render/winding_contours.h"
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QDoubleValidator>
 #include "feedback_text.h"
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QFormLayout>
 #include <QGraphicsItem>
 #include <QGraphicsScene>
@@ -29,7 +32,8 @@
 #include <QThreadPool>
 #include <QTableWidget>
 #include <QHeaderView>
-#include <QListWidget>
+#include <QTreeWidget>
+#include <QStyleOptionViewItem>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPdfWriter>
@@ -56,6 +60,43 @@
 #include <QtMath>
 
 namespace {
+class PlateLayerTree final : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        if(event->button()==Qt::LeftButton){
+            const auto at=event->position().toPoint();
+            auto* row=itemAt(at);
+            if(row&&!row->parent()){
+                QStyleOptionViewItem option;
+                initViewItemOption(&option);
+                option.widget=this;
+                option.rect=visualItemRect(row);
+                option.features=QStyleOptionViewItem::HasCheckIndicator;
+                const auto indicator=style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,this);
+                if(at.x()>indicator.right()&&option.rect.contains(at)){
+                    headerPress_=indexFromItem(row);
+                    event->accept();
+                    return;
+                }
+            }
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        if(event->button()==Qt::LeftButton&&headerPress_.isValid()){
+            auto* row=itemFromIndex(headerPress_);
+            headerPress_=QModelIndex{};
+            if(row==itemAt(event->position().toPoint()))row->setExpanded(!row->isExpanded());
+            event->accept();
+            return;
+        }
+        QTreeWidget::mouseReleaseEvent(event);
+    }
+private:
+    QPersistentModelIndex headerPress_;
+};
 QPointF plateScreen(QPointF p){return {p.x(),-p.y()};}
 class PlateView:public QGraphicsView {
     QPoint last_,press_;bool pan_=false,moved_=false;
@@ -237,7 +278,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         preset->setAutoDefault(false);preset->setProperty("plate_angle",angle);
         presetLayout->addWidget(preset);
         connect(preset,&QPushButton::clicked,this,[this,angle]{
-            const int row=list_->currentRow();
+            const int row=currentPlate();
             if(!data_||row<0||session_.busy()||!data_->plates[row].visible)return;
             data_->plates[row].rotation=angle;placePlate(row);
         });
@@ -245,15 +286,70 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     tools->addWidget(rotationPresets_);rotationPresets_->hide();tools->addStretch();
     connect(this,&QDialog::finished,rotationPresets_,&QWidget::hide);
     auto* splitter=new QSplitter(this);layout->addWidget(splitter,1);
-    auto* sidebar=new QWidget;auto* side=new QVBoxLayout(sidebar);list_=new QListWidget;list_->setMinimumHeight(110);layerChoice_=new CalculationLayers(CalculationLayers::Plates);layerChoice_->setMaximumHeight(230);
-    side->addWidget(layerChoice_);side->addWidget(list_,1);list_->hide();
+    auto* sidebarSplit=new QSplitter(Qt::Vertical,splitter);
+    sidebarSplit->setChildrenCollapsible(false);
+    sidebarSplit->setMinimumWidth(330);
+    auto* layerPanel=new QFrame;
+    layerPanel->setObjectName("PlateLayerSelection");
+    layerPanel->setStyleSheet("QFrame#PlateLayerSelection{background:#fafcfa;border:1px solid #a8c0b5;border-radius:6px;}"
+        "QTreeWidget#PlateLayerTree{background:#fafcfa;border:0;}"
+        "QTreeView#PlateLayerTree::item{min-height:24px;}"
+        "QTreeView#PlateLayerTree::item:selected{background:#e0eee6;color:#234d42;}"
+        "QTreeView#PlateLayerTree::item:disabled{background:transparent;color:#7c8e85;}");
+    auto* layersLayout=new QVBoxLayout(layerPanel);layersLayout->setContentsMargins(12,10,8,8);
+    auto* layerHeading=new QLabel;
+    layerHeading->setProperty("studio_content_role","section_heading");
+    bindUiText(layerHeading,"text","选择图层");layersLayout->addWidget(layerHeading);
+    layerTree_=new PlateLayerTree;
+    layerTree_->setObjectName("PlateLayerTree");
+    layerTree_->setHeaderHidden(true);
+    layerTree_->setUniformRowHeights(true);
+    layerTree_->setExpandsOnDoubleClick(false);
+    layerTree_->setTextElideMode(Qt::ElideNone);
+    layerTree_->header()->setStretchLastSection(false);
+    layerTree_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    layerTree_->setMinimumHeight(170);
+    layerTree_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    applyStudioScrollbars(layerTree_);
+    layersLayout->addWidget(layerTree_,1);
+    sidebarSplit->addWidget(layerPanel);
+    auto* sidebar=new QWidget;auto* side=new QVBoxLayout(sidebar);
+    side->setSizeConstraint(QLayout::SetMinimumSize);
     auto toggle=[&](QString text,QString field,bool checked){auto*c=new QCheckBox(text);c->setChecked(checked);c->setProperty("plate_display",field);side->addWidget(c);connect(c,&QCheckBox::toggled,this,[this]{updateItems();});return c;};
     fill_=toggle(uiText("填色"),"fill",true);submerged_=toggle(uiText("水下着色"),"submerged",true);interior_=toggle(uiText("内部边"),"interior",false);errors_=toggle(uiText("边长误差：红色伸长，蓝色缩短"),"errors",false);
     names_=toggle(uiText("板片名称"),"names",true);dimensions_=toggle(uiText("角点坐标（当前布局）"),"dimensions",false);boxes_=toggle(uiText("包围框"),"boxes",false);
     const QStringList labels{uiText("横剖线"),uiText("纵剖线"),uiText("水线"),uiText("斜剖线")};for(int i=0;i<4;++i)sections_[i]=toggle(labels[i],"section"+QString::number(i+1),true);
     auto* gridForm=new QFormLayout;side->addLayout(gridForm);
-    for(int i=0;i<2;++i){auto*n=new QDoubleSpinBox;n->setRange(0,1e9);n->setDecimals(6);n->setSpecialValueText(uiText("不显示"));n->setProperty("plate_field",i?"grid_y":"grid_x");gridForm->addRow(i?uiText("网格间距 Y"):uiText("网格间距 X"),n);if(i)gridY_=n;else gridX_=n;connect(n,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this]{updateItems();});}
-    fontSize_=new QSpinBox;fontSize_->setRange(6,36);fontSize_->setValue(10);gridForm->addRow(uiText("标注字号"),fontSize_);connect(fontSize_,qOverload<int>(&QSpinBox::valueChanged),this,[this]{updateItems();});
+    for (int axis = 0; axis < 2; ++axis) {
+        const QString caption = axis ? "网格间距 Y" : "网格间距 X";
+        auto* input = new StudioAutomaticNumber("不显示", caption);
+        input->manualFallback = QStringLiteral("1");
+        auto* validator = new QDoubleValidator(0.000001, 1e9, 6, input->value);
+        validator->setNotation(QDoubleValidator::StandardNotation);
+        auto numericLocale = QLocale::c();
+        numericLocale.setNumberOptions(QLocale::RejectGroupSeparator);
+        validator->setLocale(numericLocale);
+        input->value->setValidator(validator);
+        input->setProperty("plate_field", axis ? "grid_y" : "grid_x");
+        gridInputs_[axis] = input;
+        gridUnits_[axis] = new QLabel;
+        auto* row = new QHBoxLayout;
+        row->setSpacing(6);
+        row->addWidget(input, 1);
+        row->addWidget(gridUnits_[axis]);
+        auto* label = new QLabel;
+        bindUiText(label, "text", caption);
+        gridForm->addRow(label, row);
+        input->modeChanged = [this] { updateGrid(); };
+        connect(input->value, &QLineEdit::textEdited, this, [this, input, axis] {
+            if (!input->value->hasAcceptableInput()) return;
+            gridSpacing_[axis] = input->value->text().toDouble();
+            updateGrid();
+        });
+    }
+    fontSize_=new QSpinBox;fontSize_->setRange(6,36);fontSize_->setValue(10);
+    fontSize_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    gridForm->addRow(uiText("标注字号"),fontSize_);connect(fontSize_,qOverload<int>(&QSpinBox::valueChanged),this,[this]{updateItems();});
     metrics_=new QTableWidget(7,3);metrics_->setObjectName("PlateMetrics");metrics_->setProperty("studio_content_role","result_data");
     const auto refreshHeaders=[this]{metrics_->setHorizontalHeaderLabels({uiText("参数"),uiText("数值"),uiText("单位")});};
     refreshHeaders();bindUiRefresh(metrics_,refreshHeaders);metrics_->verticalHeader()->hide();
@@ -265,22 +361,24 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     metrics_->hide();side->addWidget(metrics_);
     diagnosticNote_=new StudioMessage(StudioMessageRole::Warning);diagnosticNote_->hide();side->addWidget(diagnosticNote_);
     plateNote_=new StudioMessage(StudioMessageRole::Explanation,uiText("展开误差不等于材料成形余量。"));side->addWidget(plateNote_);
-    auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(sidebar);scroll->setMinimumWidth(360);splitter->addWidget(scroll);
+    auto* scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(sidebar);scroll->setMinimumHeight(125);
+    applyStudioScrollbars(scroll);sidebarSplit->addWidget(scroll);
+    sidebarSplit->setSizes({490,260});
     scene_=new PlateScene(this);view_=new PlateView(scene_,this);view_->setTransformationAnchor(QGraphicsView::NoAnchor);view_->setRenderHints(QPainter::Antialiasing|QPainter::TextAntialiasing);splitter->addWidget(view_);splitter->setSizes({400,900});
     status_=new StudioMessage(StudioMessageRole::Feedback);status_->enableMathNotation();status_->setObjectName("PlateStatus");layout->addWidget(status_);
     auto* sheetView=static_cast<PlateView*>(view_);
     const auto openPlateMenu=[this](int row,QPoint global){
         if(!data_||session_.busy())return;
-        if(row<0)row=list_->currentRow();
+        if(row<0)row=currentPlate();
         if(row<0||row>=data_->plates.size()||!data_->plates[row].visible)return;
-        list_->setCurrentRow(row);
-        const QPersistentModelIndex target(list_->model()->index(row,0));
+        setCurrentPlate(row);
+        const QPersistentModelIndex target(layerTree_->indexFromItem(plateRows_[row]));
         auto* menu=new QMenu(view_);
         menu->setObjectName("PlateContextMenu");
         auto* mirror=menu->addAction(studioIcon("Mirror"),uiText("镜像翻转"));
         mirror->setProperty("plate_operation","mirror");
         connect(mirror,&QAction::triggered,this,[this,target]{
-            const int row=target.row();
+            const int row=plateIndex(layerTree_->itemFromIndex(target));
             if(!target.isValid()||!data_||session_.busy()||row<0||row>=data_->plates.size()||!data_->plates[row].visible)return;
             auto& plate=data_->plates[row];
             plate.mirrored=!plate.mirrored;placePlate(row);
@@ -289,19 +387,20 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         menu->popup(global);
     };
     sheetView->plateMenu=[this,openPlateMenu](QPoint pos,QPoint global){openPlateMenu(plateAt(pos),global);};
-    list_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(list_,&QListWidget::customContextMenuRequested,this,[this,openPlateMenu](QPoint pos){
-        openPlateMenu(list_->row(list_->itemAt(pos)),list_->viewport()->mapToGlobal(pos));
+    layerTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(layerTree_,&QTreeWidget::customContextMenuRequested,this,[this,openPlateMenu](QPoint pos){
+        const int row=plateIndex(layerTree_->itemAt(pos));
+        if(row>=0)openPlateMenu(row,layerTree_->viewport()->mapToGlobal(pos));
     });
     sheetView->rotationCenter=[this](QPoint pos)->std::optional<QPointF>{
         if(!data_||session_.busy())return {};
         const int row=plateAt(pos);
         if(row<0)return {};
-        list_->setCurrentRow(row);
+        setCurrentPlate(row);
         return items_[row]->mapToScene(plateScreen(data_->plates[row].bounds.center()));
     };
     sheetView->rotateBy=[this](double degrees){
-        const int row=list_->currentRow();
+        const int row=currentPlate();
         if(!data_||row<0||degrees==0)return;
         data_->plates[row].rotation=std::remainder(data_->plates[row].rotation+degrees,360.);
         placePlate(row);
@@ -319,7 +418,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         if(hit.valid()&&hit.seam<0)singleEdge_=hit;
     };
     sheetView->overlay=[this](QPainter* painter){
-        const int row=list_->currentRow();
+        const int row=currentPlate();
         if(data_&&row>=0&&row<items_.size()&&items_[row]->isVisible()){
             const auto& plate=data_->plates[row];
             if(plate.metrics["max_face_area_error"].toDouble()>plate.metrics["reference_area"].toDouble()*1e-7){
@@ -427,29 +526,130 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         }
         painter->restore();
     };
-    connect(list_,&QListWidget::currentRowChanged,this,&PlatesDialog::select);
-    connect(list_,&QListWidget::itemChanged,this,[this](QListWidgetItem* item){if(updating_||!data_)return;data_->plates[list_->row(item)].visible=item->checkState()==Qt::Checked;if(item==list_->currentItem()&&item->checkState()!=Qt::Checked)rotationPresets_->hide();updateItems();refreshDiagnosticFaces();});
-    layerChoice_->changed=[this]{
-        const QSignalBlocker block(list_);
-        static_cast<PlateView*>(view_)->cancelRotation();
-        scene_->clear();items_.clear();list_->clear();list_->hide();data_.reset();resultModel_.reset();metrics_->hide();
-        refreshDiagnosticFaces();
-        generateIfNeeded();
-    };
+    connect(layerTree_,&QTreeWidget::currentItemChanged,this,[this](QTreeWidgetItem* item){
+        if(!updating_)select(plateIndex(item));
+    });
+    connect(layerTree_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item){
+        if(updating_)return;
+        if(item->parent()){
+            const int index=plateIndex(item);
+            if(item->isDisabled())return;
+            if(item->checkState(0)==Qt::Checked)hiddenPlates_.remove(index);
+            else hiddenPlates_.insert(index);
+            syncPlateVisibility();
+        }else{
+            layerOverrides_.insert(item->data(0,Qt::UserRole).toULongLong(),item->checkState(0)==Qt::Checked);
+            failure_.clear();
+            syncPlateVisibility();
+            QTimer::singleShot(0,this,&PlatesDialog::generateIfNeeded);
+        }
+    });
     refreshState();
 }
+int PlatesDialog::plateIndex(const QTreeWidgetItem* item){
+    return item&&item->parent()?item->data(0,Qt::UserRole).toInt():-1;
+}
+int PlatesDialog::currentPlate() const{
+    return plateIndex(layerTree_->currentItem());
+}
+void PlatesDialog::setCurrentPlate(int index){
+    auto* item=index>=0?plateRows_.value(index):nullptr;
+    if(item&&item->isDisabled())item=nullptr;
+    if(item)item->parent()->setExpanded(true);
+    layerTree_->setCurrentItem(item);
+}
+void PlatesDialog::rebuildLayerTree(){
+    const QSignalBlocker block(layerTree_);
+    const auto model=session_.model();
+    if(model&&treeModel_&&model->documentId!=treeModel_->documentId)layerOverrides_.clear();
+    treeModel_=model;
+    const int current=currentPlate();
+    QHash<fs::EntityId,bool> expanded;
+    for(auto it=layerRows_.cbegin();it!=layerRows_.cend();++it)
+        if(it.value()->childCount())expanded.insert(it.key(),it.value()->isExpanded());
+
+    layerRows_.clear();plateRows_.clear();layerTree_->clear();occupiedLayers_.clear();
+    if(!model)return;
+    for(const auto& face:model->faces)occupiedLayers_.insert(face.layer);
+    const bool marked=std::any_of(model->layers.cbegin(),model->layers.cend(),[this](const auto& layer){
+        return layer.developable&&occupiedLayers_.contains(layer.id);
+    });
+    for(const auto& layer:model->layers){
+        auto* row=new QTreeWidgetItem(layerTree_,{layerDisplayName(layer)});
+        row->setFlags(Qt::ItemIsEnabled|Qt::ItemIsUserCheckable);
+        row->setData(0,Qt::UserRole,qulonglong(layer.id));
+        const bool occupied=occupiedLayers_.contains(layer.id);
+        if(!occupied)row->setToolTip(0,uiText("无控制面"));
+        row->setCheckState(0,layerOverrides_.value(layer.id,occupied&&(!marked||layer.developable))?Qt::Checked:Qt::Unchecked);
+        layerRows_.insert(layer.id,row);
+    }
+    if(!data_)return;
+    for(int i=0;i<data_->plates.size();++i){
+        const auto& plate=data_->plates[i];
+        auto* parent=layerRows_.value(plate.layerId);
+        auto* row=parent?new QTreeWidgetItem(parent,{plate.name}):nullptr;
+        plateRows_.append(row);
+        if(!row)continue;
+        row->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable|Qt::ItemIsUserCheckable|Qt::ItemNeverHasChildren);
+        row->setData(0,Qt::UserRole,i);
+        const bool enabled=parent->checkState(0)==Qt::Checked;
+        row->setDisabled(!enabled);
+        row->setCheckState(0,enabled&&!hiddenPlates_.contains(i)?Qt::Checked:Qt::Unchecked);
+    }
+    for(auto it=layerRows_.cbegin();it!=layerRows_.cend();++it)
+        it.value()->setExpanded(expanded.value(it.key(),it.value()->checkState(0)==Qt::Checked));
+    if(auto* row=plateRows_.value(current);row&&!row->isDisabled())layerTree_->setCurrentItem(row);
+}
+void PlatesDialog::syncPlateVisibility(){
+    if(!data_)return;
+    const QSignalBlocker block(layerTree_);
+    static_cast<PlateView*>(view_)->cancelRotation();
+    hovered_={};
+    for(int i=0;i<data_->plates.size();++i){
+        auto* row=plateRows_.value(i);
+        if(!row)continue;
+        const bool enabled=row->parent()->checkState(0)==Qt::Checked;
+        const bool visible=enabled&&!hiddenPlates_.contains(i);
+        row->setDisabled(!enabled);
+        row->setCheckState(0,visible?Qt::Checked:Qt::Unchecked);
+        data_->plates[i].visible=visible;
+        if(i<items_.size())items_[i]->setVisible(visible);
+    }
+    if(const int active=currentPlate();active>=0&&!data_->plates[active].visible){
+        setCurrentPlate(-1);
+        select(-1);
+    }else{
+        if(seam_>=0&&(!data_->plates[seams_[seam_].left].visible||!data_->plates[seams_[seam_].right].visible))
+            highlightSeam(-1);
+        if(singleEdge_.valid()&&!data_->plates[singleEdge_.plate].visible)singleEdge_={};
+        refreshState();
+        refreshDiagnosticFaces();
+    }
+}
 void PlatesDialog::generateIfNeeded(){
-    if(session_.busy()||(hasResult()&&failure_.isEmpty()&&session_.calculationSnapshotCurrent()))return;
-    failure_.clear();
-    layerChoice_->setModel(session_.model());
-    const auto ids=layerChoice_->selected();
+    if(session_.busy()||!session_.model())return;
+    if(treeModel_!=session_.model())rebuildLayerTree();
+    QSet<fs::EntityId> cached;
+    if(data_&&session_.calculationSnapshotCurrent()&&resultModel_&&resultModel_->revision==treeModel_->revision)
+        for(const auto& plate:data_->plates)cached.insert(plate.layerId);
+    QJsonArray ids;
+    bool chosen=false;
+    requestLayers_.clear();
+    for(const auto& layer:treeModel_->layers){
+        if(!occupiedLayers_.contains(layer.id)||layerRows_.value(layer.id)->checkState(0)!=Qt::Checked)continue;
+        chosen=true;
+        if(cached.contains(layer.id))continue;
+        ids.append(qint64(layer.id));requestLayers_.insert(layer.id);
+    }
     if(ids.isEmpty()){
-        status_->setMessage(uiText("没有可展开的板片。请确认所选图层含有曲面。"),StudioMessageRole::Explanation);
+        if(!chosen)status_->setMessage(uiText("没有可展开的板片。请确认所选图层含有曲面。"),StudioMessageRole::Explanation);
+        else if(failure_.isEmpty()&&!completionMessage_.isEmpty())status_->setMessage(completionMessage_,StudioMessageRole::Feedback);
         refreshState();
         return;
     }
+    failure_.clear();
     status_->setMessage(uiText("正在生成展开图…"),StudioMessageRole::Feedback,true);
-    session_.developPlates(ids);
+    if(!session_.developPlates(ids))requestLayers_.clear();
     refreshState();
 }
 void PlatesDialog::previewAssembly(){
@@ -460,43 +660,102 @@ void PlatesDialog::previewAssembly(){
 }
 void PlatesDialog::reject(){if(session_.isCalculationSession()){QDialog::reject();return;}if(session_.busy()){session_.cancelPlates();status_->setMessage(uiText("正在取消…"),StudioMessageRole::Feedback,true);return;}QDialog::reject();}
 void PlatesDialog::refreshState(){
-    const bool idle=!session_.busy(),result=data_&&!data_->plates.isEmpty();
-    layerChoice_->setModel(session_.model());layerChoice_->setEnabled(idle);
-    const bool selected=result&&list_->currentRow()>=0&&list_->currentRow()<data_->plates.size();
+    if(treeModel_!=session_.model())rebuildLayerTree();
+    const bool idle=!session_.busy(),result=hasResult();
+    const bool visible=result&&std::any_of(data_->plates.cbegin(),data_->plates.cend(),[](const auto& p){return p.visible;});
+    const int row=currentPlate();
+    const bool selected=result&&row>=0&&row<data_->plates.size()&&data_->plates[row].visible;
     if(!idle||!selected)rotationPresets_->hide();
     if(session_.calculationQueued())status_->setMessage(uiText("排队中")+QString(" · %1").arg(session_.calculationQueuePosition()),StudioMessageRole::Feedback);
     else if(!idle&&property("calculation_was_queued").toBool())status_->setMessage(uiText("正在生成展开图…"),StudioMessageRole::Feedback,true);
     setProperty("calculation_was_queued",session_.calculationQueued());
     for(auto* button:findChildren<QPushButton*>()){
-        if(button->property("plates_action").isValid())button->setEnabled(idle&&result);
+        if(button->property("plates_action").isValid())button->setEnabled(idle&&visible);
     }
     for(auto* widget:findChildren<QWidget*>()){
         const auto field=widget->property("plate_field").toString();
         if(!field.isEmpty())widget->setEnabled(idle&&result);
         if(widget->property("plate_display").isValid())widget->setEnabled(idle&&result);
     }
-    fontSize_->setEnabled(idle&&result);list_->setEnabled(idle&&result);list_->setVisible(result);
+    fontSize_->setEnabled(idle&&result);
 }
-void PlatesDialog::showFailure(const QString& text){failure_=text;status_->setMessage(uiText(text),StudioMessageRole::Warning);refreshState();}
+void PlatesDialog::showFailure(const QString& text){requestLayers_.clear();failure_=text;status_->setMessage(uiText(text),StudioMessageRole::Warning);refreshState();}
 void PlatesDialog::receive(const QJsonObject& object){
-    try{auto next=std::make_unique<fs::DevelopedPlates>(fs::DevelopedPlates::parse(object));static_cast<PlateView*>(view_)->cancelRotation();scene_->clear();items_.clear();list_->clear();data_=std::move(next);resultModel_=session_.model();translatePlateNames();buildScene();failure_.clear();completionMessage_=completionText(data_->plates.size(),"已展开 %1 块板片。");status_->setMessage(completionMessage_,StudioMessageRole::Feedback);refreshState();refreshDiagnosticFaces();}
-    catch(const std::exception&e){showFailure(QString::fromUtf8(e.what()));}
+    try{
+        auto next=std::make_unique<fs::DevelopedPlates>(fs::DevelopedPlates::parse(object));
+        const auto model=session_.model();
+        for(auto& plate:next->plates){
+            if(!plate.layerId){
+                // Older results contain the layer name only.
+                for(const auto& layer:model->layers)if(layer.name==plate.layerName||layerDisplayName(layer)==plate.layerName){
+                    if(plate.layerId)throw std::runtime_error("展开数据格式或模型版本不一致。");
+                    plate.layerId=layer.id;
+                }
+            }
+            if(!model->layer(plate.layerId))throw std::runtime_error("展开数据格式或模型版本不一致。");
+        }
+        const bool requested=!requestLayers_.isEmpty();
+        requestLayers_.clear();
+        const bool append=requested&&data_&&resultModel_&&resultModel_->documentId==model->documentId&&
+            resultModel_->revision==model->revision;
+        const int active=append?currentPlate():-1;
+        static_cast<PlateView*>(view_)->cancelRotation();
+        scene_->clear();items_.clear();
+        if(append){
+            // Place new plates below the existing layout, including temporarily hidden plates.
+            double bottom=0;
+            for(const auto& plate:data_->plates){
+                const auto bounds=plate.placement().mapRect(plate.bounds);
+                bottom=std::min(bottom,bounds.top()-.025*std::hypot(bounds.width(),bounds.height()));
+            }
+            for(auto& plate:next->plates)plate.offset.ry()+=bottom;
+            auto rows=data_->source["plates"].toArray();
+            for(const auto& row:next->source["plates"].toArray())rows.append(row);
+            data_->source["plates"]=rows;
+            data_->plates.append(std::move(next->plates));
+        }else{
+            hiddenPlates_.clear();
+            data_=std::move(next);
+            submerged_->setChecked(data_->shadeSubmerged);
+        }
+        resultModel_=model;
+        translatePlateNames();
+        rebuildLayerTree();
+        buildScene();
+        syncPlateVisibility();
+        // The choices may have changed while the job ran.
+        int initial=active;
+        if(initial<0){
+            const auto at=std::find_if(data_->plates.cbegin(),data_->plates.cend(),[](const auto& plate){return plate.visible;});
+            if(at!=data_->plates.cend())initial=int(at-data_->plates.cbegin());
+        }
+        if(currentPlate()!=initial)setCurrentPlate(initial);
+        select(currentPlate());
+        fit();
+        failure_.clear();
+        completionMessage_=completionText(data_->plates.size(),"已展开 %1 块板片。");
+        status_->setMessage(completionMessage_,StudioMessageRole::Feedback);
+        if(requested)QTimer::singleShot(0,this,&PlatesDialog::generateIfNeeded);
+    }catch(const std::exception&e){showFailure(QString::fromUtf8(e.what()));}
 }
 void PlatesDialog::translatePlateNames(){
-    const QSignalBlocker blockList(list_);
-    for(qsizetype i=0;i<data_->plates.size();++i){
-        auto& plate=data_->plates[i];
-        if(plate.layerName.isEmpty()||plate.partNumber<=0)continue;
-        plate.name=QString(uiText("%1 部件 %2")).arg(plate.layerName,QString::number(plate.partNumber))+plate.sideSuffix;
-        if(auto* row=list_->item(int(i)))row->setText(plate.name);
+    for(auto& plate:data_->plates){
+        if(plate.layerName.isEmpty())continue;
+        const auto* layer=session_.model()->layer(plate.layerId);
+        const auto name=layer?layerDisplayName(*layer):plate.layerName;
+        if(plate.partNumber>0)
+            plate.name=QString(uiText("%1 部件 %2")).arg(name,QString::number(plate.partNumber))+plate.sideSuffix;
+        else if(!name.isEmpty())plate.name=name+plate.sideSuffix;
     }
 }
 void PlatesDialog::changeEvent(QEvent* event){
     QDialog::changeEvent(event);
-    if(event->type()!=QEvent::LanguageChange||!data_)return;
-    translatePlateNames();
+    if(event->type()!=QEvent::LanguageChange)return;
+    if(data_)translatePlateNames();
+    rebuildLayerTree();
+    if(!data_)return;
     updateItems();
-    select(list_->currentRow());
+    select(currentPlate());
     if(!completionMessage_.isEmpty()&&status_->text()==completionMessage_){
         completionMessage_=completionText(data_->plates.size(),"已展开 %1 块板片。");
         status_->setMessage(completionMessage_,StudioMessageRole::Feedback);
@@ -514,7 +773,7 @@ void PlatesDialog::refreshDiagnosticFaces(){
     view_->viewport()->update();
     if(!onDiagnosticFaces)return;
     QVector<QVector<fs::Vec3>> polygons;
-    const int row=list_->currentRow();
+    const int row=currentPlate();
     if(isVisible()&&resultModel_&&row>=0&&row<items_.size()&&items_[row]->isVisible()){
         const auto& plate=data_->plates[row];
         if(plate.metrics["max_face_area_error"].toDouble()>plate.metrics["reference_area"].toDouble()*1e-7){
@@ -533,10 +792,10 @@ void PlatesDialog::refreshDiagnosticFaces(){
 }
 void PlatesDialog::buildScene(){
     seam_=-1;hovered_={};singleEdge_={};seams_=collectPlateSeams(*data_);
-    updating_=true;list_->clear();submerged_->setChecked(data_->shadeSubmerged);
-    for(int i=0;i<data_->plates.size();++i){auto&p=data_->plates[i];auto* row=new QListWidgetItem(p.name,list_);row->setFlags(row->flags()|Qt::ItemIsUserCheckable);row->setCheckState(Qt::Checked);
+    updating_=true;
+    for(int i=0;i<data_->plates.size();++i){auto& p=data_->plates[i];
         auto* item=new PlateItem(p,data_->waterline,data_->underwaterColor);scene_->addItem(item);items_.append(item);
-        item->selected=[this,i]{if(!updating_)list_->setCurrentRow(i);};
+        item->selected=[this,i]{if(!updating_)setCurrentPlate(i);};
         item->changed=[this,i]{positionChanged(i);};}
     for(int i=0;i<seams_.size();++i){
         const auto& s=seams_[i];for(auto [a,b]:s.segments){
@@ -544,13 +803,13 @@ void PlatesDialog::buildScene(){
             static_cast<PlateItem*>(items_[s.right])->seamByEdge.insert(b,i);
         }
     }
-    for(auto*n:{gridX_,gridY_})n->setSuffix(" "+data_->lengthUnit());
-    updating_=false;updateItems();list_->setCurrentRow(0);fit();
+    for (auto* unit : gridUnits_) unit->setText(data_->lengthUnit());
+    updating_=false;updateItems();
 }
 void PlatesDialog::highlightSeam(int index,bool unpaired){
     seam_=index;singleEdge_={};
     if(index>=0||unpaired){
-        scene_->clearSelection();list_->setCurrentRow(-1);list_->clearSelection();metrics_->hide();
+        scene_->clearSelection();setCurrentPlate(-1);layerTree_->clearSelection();metrics_->hide();
         refreshState();
     }
     if(index>=0)status_->setMessage(plateSeamMeasurement(*data_,seams_[index]),StudioMessageRole::Feedback);
@@ -587,7 +846,7 @@ int PlatesDialog::plateAt(QPoint pos)const{
 }
 void PlatesDialog::select(int row){
     rotationPresets_->hide();
-    if(!data_||row<0||row>=data_->plates.size()){metrics_->hide();diagnosticNote_->hide();refreshState();refreshDiagnosticFaces();return;}
+    if(!data_||row<0||row>=data_->plates.size()){scene_->clearSelection();metrics_->hide();diagnosticNote_->hide();refreshState();refreshDiagnosticFaces();return;}
     if(seam_>=0||singleEdge_.valid())highlightSeam(-1);
     updating_=true;auto&p=data_->plates[row];
     for(int i=0;i<items_.size();++i)items_[i]->setSelected(i==row);
@@ -626,6 +885,18 @@ void PlatesDialog::placePlate(int row){
     tr.translate(c.x(),c.y());tr.rotate(-p.rotation);tr.scale(1,p.mirrored?-1:1);tr.translate(-c.x(),-c.y());
     item->setTransform(tr);item->setPos(plateScreen(p.offset));positionChanged(row);
 }
+PlatesDialog::~PlatesDialog() {
+    for (auto* input : gridInputs_) input->modeChanged = {};
+}
+
+void PlatesDialog::updateGrid() {
+    if (!scene_) return;
+    auto* scene = static_cast<PlateScene*>(scene_);
+    scene->gridX = gridInputs_[0]->isAutomatic() ? 0. : gridSpacing_[0];
+    scene->gridY = gridInputs_[1]->isAutomatic() ? 0. : gridSpacing_[1];
+    scene->invalidate(scene->sceneRect(), QGraphicsScene::BackgroundLayer);
+}
+
 void PlatesDialog::updateItems(){if(!data_||updating_)return;hovered_={};updating_=true;
     for(int i=0;i<items_.size();++i){auto* item=static_cast<PlateItem*>(items_[i]);auto&p=data_->plates[i];item->setVisible(p.visible);auto c=plateScreen(p.bounds.center());placePlate(i);
         item->style={fill_->isChecked(),interior_->isChecked(),errors_->isChecked(),dimensions_->isChecked(),names_->isChecked(),submerged_->isChecked(),boxes_->isChecked(),{}};
@@ -637,7 +908,7 @@ void PlatesDialog::updateItems(){if(!data_||updating_)return;hovered_={};updatin
         if(names_->isChecked())label(p.name,c);
         if(dimensions_->isChecked())for(int k:p.corners){auto v=p.placement().map(p.points[k]);label(QString("%1, %2").arg(v.x(),0,'g',6).arg(v.y(),0,'g',6),plateScreen(p.points[k]))->setData(0,k);}
         item->update();}
-    static_cast<PlateScene*>(scene_)->gridX=gridX_->value();static_cast<PlateScene*>(scene_)->gridY=gridY_->value();scene_->invalidate(scene_->sceneRect(),QGraphicsScene::BackgroundLayer);
+    updateGrid();
     updating_=false;
 }
 void PlatesDialog::fit(){if(!data_)return;hovered_={};QRectF rect;for(auto*i:items_)if(i->isVisible())rect=rect.united(i->sceneBoundingRect());if(rect.isEmpty())return;
@@ -954,7 +1225,7 @@ QString PlatesDialog::exportFile(const QString& path,const QString& format){
         if(!QStringList{"dxf","txt","json","png","pdf"}.contains(format))throw std::runtime_error(uiText("不支持的导出格式。"));
         if(format=="pdf")return pdfSheet()->write(path,pdfNumerator_,pdfDenominator_);
         QSaveFile file(path);if(!file.open(QIODevice::WriteOnly))return file.errorString();
-        if(format=="png"){UncachedPlateRender vectorRender(items_);QImage image(2400,1600,QImage::Format_RGB32);image.fill(Qt::white);QPainter painter(&image);scene_->clearSelection();QRectF bounds;for(auto*i:items_)if(i->isVisible())bounds=bounds.united(i->sceneBoundingRect());scene_->render(&painter,QRectF(40,40,2320,1520),bounds,Qt::KeepAspectRatio);painter.end();select(list_->currentRow());if(!image.save(&file,"PNG"))throw std::runtime_error(uiText("图片写入失败。"));}
+        if(format=="png"){UncachedPlateRender vectorRender(items_);QImage image(2400,1600,QImage::Format_RGB32);image.fill(Qt::white);QPainter painter(&image);scene_->clearSelection();QRectF bounds;for(auto*i:items_)if(i->isVisible())bounds=bounds.united(i->sceneBoundingRect());scene_->render(&painter,QRectF(40,40,2320,1520),bounds,Qt::KeepAspectRatio);painter.end();select(currentPlate());if(!image.save(&file,"PNG"))throw std::runtime_error(uiText("图片写入失败。"));}
         else{std::array<bool,4> sections;for(int i=0;i<4;++i)sections[i]=sections_[i]->isChecked();auto bytes=format=="dxf"?data_->dxf(sections):format=="txt"?data_->text():QJsonDocument(data_->json()).toJson();if(file.write(bytes)!=bytes.size())return file.errorString();}
         if(!file.commit())return file.errorString();
         return {};

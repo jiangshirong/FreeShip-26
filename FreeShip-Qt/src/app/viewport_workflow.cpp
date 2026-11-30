@@ -239,7 +239,7 @@ void MainWindow::viewportStep(){
                 release.setSnapshot(staged);release.setFillVisible(false);release.setControlNetVisible(false);release.fit();release.finishPresentation();
                 auto hasInk=[&](double x){const auto im=release.grab().toImage();auto p=release.project({x,0,.42}).toPoint();p*=im.devicePixelRatio();
                     for(int i=-2;i<=2;++i)if(im.pixelColor(p+QPoint(i,0)).lightness()<160)return true;return false;};
-                const bool old=hasInk(1)&&!hasInk(1.5);auto traces=std::make_shared<QVector<DragShellEdge>>();DragShellEdge edge{};edge.a=2;edge.b=6;edge.after.points={{1.5,0,0},{1.5,0,1}};traces->append(edge);
+                const bool old=hasInk(1)&&!hasInk(1.5);auto traces=std::make_shared<DragShellFrame>();DragShellEdge edge{};edge.a=2;edge.b=6;edge.after.points={{1.5,0,0},{1.5,0,1}};traces->edges.append(edge);
                 release.setDragSectionComparison({},traces);release.retainReleasedCreases();release.setDragSectionComparison({});release.setPendingPointMoves({{2,{1.5,0,0}}});
                 const bool pending=hasInk(1.5)&&!hasInk(1);release.setPendingPointMoves({});
                 workflowCase("crease-release-paints-new-location-without-old-ink",old&&pending&&hasInk(1)&&!hasInk(1.5));
@@ -324,7 +324,12 @@ void MainWindow::viewportStep(){
                 withNet.save(workflowOutput_+"/"+mode+"-control-points.png");
                 view->setSelectedPoints({});
             }
-            const auto mouse=[&](QEvent::Type type,QPointF point){QMouseEvent e(type,point,point,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(view,&e);};
+            const auto mouse=[&](QEvent::Type type,QPointF point,Qt::KeyboardModifiers modifiers=Qt::NoModifier){
+                QMouseEvent event(type,point,point,
+                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,modifiers);
+                QApplication::sendEvent(view,&event);
+            };
             const auto sweep=[&](HullEntity kind,QSet<fs::EntityId> expected){view->selectDisplayMode(kind==HullEntity::Face?"inspect_faces":"inspect_lines");
                 if(view->selectionKind()!=kind)return false;
                 mouse(QEvent::MouseButtonPress,at(-.1,.5));mouse(QEvent::MouseMove,at(1.5,.5));mouse(QEvent::MouseButtonRelease,at(2.7,.65));
@@ -345,10 +350,25 @@ void MainWindow::viewportStep(){
                 return moved.size()==expected.size()&&ids==expected;
             };
             workflowCase("selected-faces-axis-moves-unique-vertices",dragAxis(1,.5,{1,2,3,5,6,7}));
+            view->setSelectedEntities({101});
+            mouse(QEvent::MouseButtonPress,at(1.25,.3),Qt::ShiftModifier);
+            mouse(QEvent::MouseMove,at(1.55,.3),Qt::ShiftModifier);
+            mouse(QEvent::MouseButtonRelease,at(1.8,.3),Qt::ShiftModifier);
+            workflowCase("shift-stroke-adds-face",view->selectedEntities()==QSet<fs::EntityId>{101,102});
             view->selectDisplayMode("inspect_lines");view->setSelectedEntities({11});
             workflowCase("selected-edge-axis-moves-both-ends",dragAxis(0,.5,{1,5}));
+            mouse(QEvent::MouseButtonPress,at(1.25,.2),Qt::ShiftModifier);
+            mouse(QEvent::MouseMove,at(1.85,.2),Qt::ShiftModifier);
+            mouse(QEvent::MouseButtonRelease,at(2.2,.2),Qt::ShiftModifier);
+            workflowCase("shift-stroke-adds-edge",view->selectedEntities()==QSet<fs::EntityId>{11,13});
             view->setSelectionKind(HullEntity::Curve);bool overrideHeld=view->selectionKind()==HullEntity::Edge;
             view->selectDisplayMode("wireframe");workflowCase("inspection-restores-latest-global-picker",overrideHeld&&view->selectionKind()==HullEntity::Curve);
+            view->setSelectionKind(HullEntity::Point);
+            view->setSelectedPoints({1});
+            mouse(QEvent::MouseButtonPress,at(.8,.2),Qt::ShiftModifier);
+            mouse(QEvent::MouseMove,at(1.1,.1),Qt::ShiftModifier);
+            mouse(QEvent::MouseButtonRelease,at(1.2,-.1),Qt::ShiftModifier);
+            workflowCase("shift-box-keeps-point-outside-box",view->selectedPoints()==QSet<fs::EntityId>{1,2});
             // Dense curved panel. Pan across tile boundaries and return along the same track.
             auto dense=std::make_shared<fs::ModelSnapshot>();
             dense->documentId="dense-pan";dense->layers.append(fs::Layer{1,"shell"});
@@ -407,7 +427,7 @@ void MainWindow::viewportStep(){
             view=shipView;
         }
         // Production picking receives local mouse events on this private view.
-        // Check both point and non-point paths; Shift no longer means additive.
+        // Exercise point, edge and face selection with the same modifier.
         HullView* picking=nullptr;for(auto* v:views_)if(v->projection()==HullProjection::Body)picking=v;
         if(picking){
             picking->setControlNetVisible(true);picking->setFillVisible(false);picking->finishPresentation();picking->fit();
@@ -436,7 +456,7 @@ void MainWindow::viewportStep(){
                 workflowCase(QString("repeat-click-properties-")+(kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face"),verified);
                 if(pointPopup_)pointPopup_->hide();
             }
-            for(auto kind:{HullEntity::Point,HullEntity::Edge}){
+            for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){
                 setSelectionKind(kind);QList<QPair<fs::EntityId,QPointF>> hits;
                 const auto collect=[&](fs::Vec3 p){
                     const auto pixel=picking->project(p);if(!picking->rect().adjusted(8,8,-8,-8).contains(pixel.toPoint()))return;
@@ -445,19 +465,26 @@ void MainWindow::viewportStep(){
                     hits.append({id,pixel});
                 };
                 if(kind==HullEntity::Point){for(const auto& point:model->points){collect(point.position);if(hits.size()==2)break;}}
-                else for(const auto& edge:model->edges){const auto* a=model->point(edge.a);const auto* b=model->point(edge.b);if(a&&b)collect({(a->position.x+b->position.x)/2,(a->position.y+b->position.y)/2,(a->position.z+b->position.z)/2});if(hits.size()==2)break;}
-                const QString prefix=kind==HullEntity::Point?"point":"edge";
+                else if(kind==HullEntity::Edge)for(const auto& edge:model->edges){const auto* a=model->point(edge.a);const auto* b=model->point(edge.b);if(a&&b)collect({(a->position.x+b->position.x)/2,(a->position.y+b->position.y)/2,(a->position.z+b->position.z)/2});if(hits.size()==2)break;}
+                else for(const auto& face:model->faces){
+                    fs::Vec3 center{};
+                    for(const auto id:face.points)if(const auto* point=model->point(id)){
+                        center.x+=point->position.x/face.points.size();
+                        center.y+=point->position.y/face.points.size();
+                        center.z+=point->position.z/face.points.size();
+                    }
+                    collect(center);if(hits.size()==2)break;
+                }
+                const QString prefix=kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face";
                 if(hits.size()!=2){workflowCases_.append(QJsonObject{{"name",prefix+"-modifier-picking"},{"status","not_run"},{"message","Fixture has no two distinct pickable targets"}});continue;}
                 const auto selected=[&]{return kind==HullEntity::Point?selection_:entitySelection_;};
                 const auto selectFirst=[&]{if(kind==HullEntity::Point)selectPoints({hits[0].first});else selectEntities(kind,{hits[0].first});};
-                selectFirst();click(hits[1].second,Qt::ControlModifier);
-                workflowCase(prefix+"-ctrl-click-adds",selected()==QSet<fs::EntityId>{hits[0].first,hits[1].first});
-                click(hits[1].second,Qt::ControlModifier);
-                workflowCase(prefix+"-ctrl-click-removes",selected()==QSet<fs::EntityId>{hits[0].first});
                 selectFirst();click(hits[1].second,Qt::ShiftModifier);
-                workflowCase(prefix+"-shift-click-is-not-additive",selected()==QSet<fs::EntityId>{hits[1].first});
+                workflowCase(prefix+"-shift-click-adds",selected()==QSet<fs::EntityId>{hits[0].first,hits[1].first});
                 click(hits[1].second,Qt::ShiftModifier);
-                workflowCase(prefix+"-shift-click-does-not-toggle",selected()==QSet<fs::EntityId>{hits[1].first});
+                workflowCase(prefix+"-shift-click-removes",selected()==QSet<fs::EntityId>{hits[0].first});
+                click(hits[1].second,Qt::ControlModifier);
+                workflowCase(prefix+"-ctrl-click-is-not-additive",selected()==QSet<fs::EntityId>{hits[1].first});
             }
             setSelectionKind(HullEntity::Point);selectPoints({});
         }

@@ -3,6 +3,7 @@
 #include "layer_panel.h"
 #include "studio_ui.h"
 #include "core/model_checks.h"
+#include "document/construction.h"
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
@@ -34,6 +35,8 @@
 #include <utility>
 
 namespace {
+std::optional<QJsonObject> appendageWizard(QWidget* owner,const fs::ModelSnapshot& model,bool workflow);
+
 class ModelingNumber final : public QDoubleSpinBox {
 protected:
     QString textFromValue(double value)const override {
@@ -137,7 +140,7 @@ void buttons(QDialog& dialog,QVBoxLayout* layout){
 }
 }
 
-void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QList<QAction*>& transforms,QMenu* checks){
+void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks){
     auto add=[this](QMenu* menu,const QString& title,const QString& icon,const QString& op,const QString& kind={},int count=0){
         auto* a=new QAction(studioIcon(icon),title,this);a->setProperty("operation",op);a->setProperty("selection_kind",kind);a->setProperty("minimum_selection",count);
         const QStringList direct{"collapse_points","collapse_edges","connect_points","split_edges","flip_faces","assemble_faces","auto_group_layers","clear_constraints","unlock_all","clear_selection","select_leaks","select_points_without_faces","select_negative_faces"};
@@ -150,6 +153,7 @@ void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu
     primaryMenu_->insertAction(open_,fresh);
     point->addSeparator();
     add(point,uiText("折叠所选点"),"Collapse","collapse_points","point",1);
+    add(point,uiText("偏移复制所选点…"),"Point","extrude_points","point",2);
     auto* constraints=point->addMenu(uiText("对齐与约束"));
     constraints->setIcon(studioIcon("AlignPoints"));
     add(constraints,uiText("投影到首尾两点的直线"),"AlignPoints","align","point",3);
@@ -200,14 +204,16 @@ void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu
     face->addSeparator();add(face,uiText("翻转所选面的朝向"),"InvertFace","flip_faces","face",1);
     add(face,uiText("添加网格面板…"),"Grid","grid_panel");add(face,uiText("添加圆柱…"),"Face","cylinder");
     toolsMenu_->setProperty("studio_menu_has_help",true);
-    auto* autoGroup=add(toolsMenu_,uiText("按折痕自动分组"),"LayerAutoGroup","auto_group_layers","face",1);
+    auto* autoGroup=add(toolsMenu_,uiText("按折痕自动分组"),"LayerAutoGroup","auto_group_layers");
     bindUiText(autoGroup,"text","按折痕自动分组");
-    bindUiText(autoGroup,"studio_menu_help","沿非折痕边把相连的面归入一个图层");
-    auto* assemble=add(toolsMenu_,uiText("按曲面片分图层"),"Face","assemble_faces","face",1);
+    bindUiText(autoGroup,"studio_menu_help","以折痕为界，将各图层的面分片，每片归入一个图层。");
+    auto* assemble=add(toolsMenu_,uiText("按曲面片分图层"),"Face","assemble_faces");
     bindUiText(assemble,"text","按曲面片分图层");
-    bindUiText(assemble,"studio_menu_help","把能排成行列的相邻四边面归入一个图层");
-    transforms.append(add(nullptr,uiText("绕船中旋转…"),"RotateCW","rotate_midship","transform",1));
-    transforms.append(add(nullptr,uiText("Lackenby 船型变换…"),"Transform","lackenby"));
+    bindUiText(assemble,"studio_menu_help","在整个模型内，把能排成行列的相邻四边面按片分层。");
+    auto* appendage=add(toolsMenu_,uiText("龙骨和舵向导…"),"Face","appendage");
+    bindUiText(appendage,"text","龙骨和舵向导…");
+    auto* lackenby=add(toolsMenu_,uiText("Lackenby 船型变换…"),"Transform","lackenby");
+    bindUiText(lackenby,"text","Lackenby 船型变换…");
     add(view,uiText("导入参考曲线…"),"OpenFile","add_markers");
     add(view,uiText("删除全部参考曲线…"),"DeleteSelected","delete_markers");
     session_.onAnalysis=[this](const QJsonObject& info){modelingDialog("lackenby",info);
@@ -225,6 +231,7 @@ void MainWindow::updateModelingActions(){
         if(ready&&op=="delete_markers")enabled=enabled&&!session_.model()->markers.isEmpty();
         if(ready){
             const auto& model=*session_.model();
+            if(op=="auto_group_layers"||op=="assemble_faces")enabled=enabled&&!model.faces.isEmpty();
             if(op=="unlock_all")enabled=enabled&&std::any_of(model.points.cbegin(),model.points.cend(),[](const auto& point){return point.locked;});
             if(op=="clear_constraints")enabled=enabled&&std::any_of(model.points.cbegin(),model.points.cend(),[this](const auto& point){return selection_.contains(point.id)&&(point.anchor||point.lineA||point.lineB);});
             if(op=="select_all"||op=="invert_selection")enabled=enabled&&!model.points.isEmpty();
@@ -236,10 +243,20 @@ void MainWindow::updateModelingActions(){
 void MainWindow::modelingAction(const QString& op){
     if(session_.busy()||(op!="new"&&!session_.ready()))return;endFlowline();const auto m=session_.model();
     if(op=="new"){modelingDialog("new");return;}
+    if(op=="appendage"){
+        const auto result=appendageWizard(this,*m,workflow_);
+        if(!result)return;
+        if(!session_.ready()||session_.busy()||session_.model()!=m){
+            showError(uiText("船模已更改，请重新打开此窗口。"));
+            return;
+        }
+        appendageSource_=m;
+        if(!session_.editModeling(op,*result))appendageSource_.reset();
+        return;
+    }
     if(op=="point_groups"){pointGroupsDialog();return;}
     if(op=="repair_normals"){faceOrientationDialog();return;}
     if(op=="lackenby"){session_.inspectModeling();return;}
-    if(op=="rotate_midship"){advancedDialog(op);return;}
     if(op=="clear_selection"){selectEntities(selectionKind_,{});selectPoints({});return;}
     if(op=="select_leaks"||op=="select_points_without_faces"||op=="select_negative_faces"){
         auto ids=checkSelectionTargets(*m,op,hiddenControlLayers_,layers_->projectedVisibilityChanges());
@@ -282,8 +299,7 @@ void MainWindow::modelingAction(const QString& op){
         return;
     }
     if(op=="auto_group_layers"||op=="assemble_faces"){
-        if(selectionKind_==HullEntity::Face&&!entitySelection_.isEmpty())
-            session_.editModeling(op,{{"ids",array(entitySelection_)}});
+        if(!m->faces.isEmpty())session_.editModeling(op,{});
         return;
     }
     const QStringList immediate{"collapse_points","collapse_edges","connect_points","split_edges","flip_faces","clear_constraints","unlock_all"};
@@ -292,6 +308,18 @@ void MainWindow::modelingAction(const QString& op){
         session_.editModeling(op,fields);return;
     }
     modelingDialog(op);
+}
+
+void MainWindow::selectGeneratedAppendage(const fs::ModelSnapshot& model){
+    const auto before=std::exchange(appendageSource_,{});
+    if(!before||before->documentId!=model.documentId||before->revision+1!=model.revision)return;
+    QSet<fs::EntityId> added;
+    for(const auto& point:model.points)if(!before->point(point.id))added.insert(point.id);
+    if(added.isEmpty())return;
+    setSelectionKind(HullEntity::Point);
+    ensureSelectionView(views_,HullEntity::Point);
+    if(views_.front()->onShowControlNet)views_.front()->onShowControlNet();
+    selectPoints(std::move(added));
 }
 
 void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
@@ -312,6 +340,12 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     if(op=="new"){
         num("length",uiText("船长"),20,0.001);num("beam",uiText("船宽"),5,0.001);num("draft",uiText("设计吃水"),2,0.001);
         integer("columns",uiText("纵向控制点数"),7,2,100);integer("rows",uiText("横向控制点数"),5,2,100);combo("units",uiText("单位"),{"米","英尺"});
+    }else if(op=="extrude_points"){
+        if(selection_.size()<2)return;
+        request["ids"]=array(selection_);
+        const auto unit=m->units=="imperial"?QStringLiteral("ft"):QStringLiteral("m");
+        for(const auto axis:{'x','y','z'})
+            num(QStringLiteral("position_")+QChar(axis),QStringLiteral("Δ%1 (%2)").arg(QChar(axis).toUpper()).arg(unit),0);
     }else if(op=="grid_panel"){
         vector("origin",uiText("起点"));num("size_a",uiText("第一方向尺寸"),1,0.000001);num("size_b",uiText("第二方向尺寸"),1,0.000001);
         integer("columns",uiText("第一方向点数"),4,2,100);integer("rows",uiText("第二方向点数"),4,2,100);combo("plane",uiText("平面"),{"水平面 XY","纵向面 XZ","横向面 YZ"});layer("layer_id",uiText("图层"));
@@ -356,6 +390,122 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     if(op=="insert_plane"){QJsonArray a{0,0,0};a[request["axis"].toInt()]=request.take("distance");request["position"]=a;}
     if(layerList){QJsonArray ids;for(int i=0;i<layerList->count();++i)if(layerList->item(i)->checkState()==Qt::Checked)ids.append(layerList->item(i)->data(Qt::UserRole).toDouble());request["ids"]=ids;}
     if(op=="new")destinationWindow()->session_.newHull(request);else if(op=="rename_control")session_.editAuxiliary(op,request);else session_.editModeling(op,request);
+}
+
+namespace {
+std::optional<QJsonObject> appendageWizard(QWidget* owner,const fs::ModelSnapshot& model,bool workflow){
+    QDialog dialog(owner);
+    setStudioWindowIcon(&dialog,"Face");
+    dialog.setWindowTitle(uiText("龙骨和舵向导"));
+    dialog.setProperty("modeling_operation","appendage");
+    dialog.setAttribute(Qt::WA_DontShowOnScreen,workflow);
+    auto* layout=new QVBoxLayout(&dialog);
+    auto* columns=new QHBoxLayout;
+    auto* form=new QFormLayout;
+    auto* kind=new QComboBox;
+    kind->setProperty("field","kind");
+    addUiItems(kind,{QStringLiteral("appendage-wizard\x04龙骨"),"舵"});
+    form->addRow(uiText("附体类型"),kind);
+    auto* profile=new QComboBox;
+    profile->setProperty("field","profile");
+    for(int thickness:{6,9,12,15,18,21,24})
+        profile->addItem(QStringLiteral("NACA 00%1").arg(thickness,2,10,QChar('0')),thickness);
+    profile->setCurrentIndex(2);
+    form->addRow(uiText("翼型"),profile);
+    const QString unit=model.units=="imperial"?"ft":"m";
+    const auto number=[&](const char* id,const QString& caption,double value,double minimum){
+        auto* input=new ModelingNumber;
+        input->setProperty("field",id);
+        input->setDecimals(6);
+        input->setRange(minimum,1e9);
+        input->setValue(value);
+        input->setSuffix(" "+unit);
+        form->addRow(caption,input);
+        return input;
+    };
+    const double length=std::max(.01,model.maximum.x-model.minimum.x);
+    const double keelX=model.minimum.x+.62*length,rudderX=model.minimum.x+.16*length;
+    const double rootSize=.1*length;
+    auto* root=number("root_chord",uiText("根弦长"),rootSize,.000001);
+    auto* tip=number("tip_chord",uiText("梢弦长"),.65*rootSize,.000001);
+    auto* span=number("span",uiText("展长"),.07*length,.000001);
+    auto* sweep=number("tip_sweep",uiText("梢部后掠量"),.12*rootSize,-1e9);
+    sweep->setToolTip(uiText("正值把梢部向船艉移动。"));
+    auto* x=number("origin_x",uiText("根部前缘 X"),keelX,-1e9);
+    auto* y=number("origin_y",uiText("根部前缘 Y"),0,-1e9);
+    auto* z=number("origin_z",uiText("根部前缘 Z"),model.minimum.z,-1e9);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    columns->addLayout(form);
+    auto* preview=new HullView;
+    preview->setObjectName("AppendagePreview");
+    preview->setMinimumSize(350,310);
+    preview->setProjection(HullProjection::Perspective);
+    preview->setStudioAppearance(true);
+    preview->setAnimationsEnabled(false);
+    preview->setEditingEnabled(false);
+    preview->setControlNetVisible(false);
+    preview->setGridVisible(false);
+    preview->setHydroVisible(false);
+    preview->setFillVisible(true);
+    columns->addWidget(preview,1);
+    layout->addLayout(columns,1);
+    auto* status=new QLabel;
+    status->setWordWrap(true);
+    status->hide();
+    layout->addWidget(status);
+    buttons(dialog,layout);
+    auto* accept=dialog.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok);
+    accept->setText(uiText("添加到船模"));
+    const auto request=[&]{
+        return QJsonObject{{"kind",kind->currentIndex()},{"thickness",profile->currentData().toInt()},
+            {"root_chord",root->value()},{"tip_chord",tip->value()},{"span",span->value()},
+            {"tip_sweep",sweep->value()},{"origin",QJsonArray{x->value(),y->value(),z->value()}}};
+    };
+    quint64 revision=0;
+    const auto refresh=[&]{
+        try{
+            const auto mesh=fs::document::appendageGeometry(request());
+            auto snapshot=std::make_shared<fs::ModelSnapshot>();
+            snapshot->documentId="appendage-preview";
+            snapshot->revision=++revision;
+            snapshot->units=model.units;
+            snapshot->shadeUnderwater=false;
+            fs::Layer layer;
+            layer.id=1;layer.color=0x568f91;layer.symmetric=false;
+            snapshot->layers.append(layer);
+            const auto asPoint=[](const fs::document::FbmPosition& p){return fs::Vec3{p.x,p.y,p.z};};
+            snapshot->minimum=snapshot->maximum=asPoint(mesh.points.front());
+            for(const auto p:mesh.points){
+                auto &low=snapshot->minimum;auto &high=snapshot->maximum;
+                low={std::min(low.x,double(p.x)),std::min(low.y,double(p.y)),std::min(low.z,double(p.z))};
+                high={std::max(high.x,double(p.x)),std::max(high.y,double(p.y)),std::max(high.z,double(p.z))};
+            }
+            for(const auto& face:mesh.faces)for(size_t i=1;i+1<face.size();++i)
+                snapshot->triangles.append(fs::HullTriangle{1,{asPoint(mesh.points[face[0]]),
+                    asPoint(mesh.points[face[i]]),asPoint(mesh.points[face[i+1]])}});
+            preview->setSnapshot(snapshot);
+            preview->fit();
+            status->hide();
+            accept->setEnabled(true);
+        }catch(const std::invalid_argument&){
+            status->setText(uiText("当前尺寸无法在此位置生成附体。"));
+            status->show();
+            preview->setSnapshot({});
+            accept->setEnabled(false);
+        }
+    };
+    for(auto* input:{root,tip,span,sweep,x,y,z})QObject::connect(input,&QDoubleSpinBox::valueChanged,&dialog,refresh);
+    QObject::connect(profile,&QComboBox::currentIndexChanged,&dialog,refresh);
+    QObject::connect(kind,&QComboBox::currentIndexChanged,&dialog,[&](int type){
+        const double previous=type==0?rudderX:keelX;
+        if(std::abs(x->value()-previous)<.000001)x->setValue(type==0?keelX:rudderX);
+        refresh();
+    });
+    refresh();
+    dialog.resize(800,410);
+    if(runStudioDialog(dialog)!=QDialog::Accepted)return std::nullopt;
+    return request();
+}
 }
 
 void MainWindow::pointGroupsDialog(){

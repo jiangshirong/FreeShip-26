@@ -75,6 +75,8 @@ protected:
 private:QVariantAnimation phase_;double progress_=0;
 };
 }
-bool message_motion::visibility(StudioMessage* message,bool visible){return controller(message)->visible(visible);}
+bool message_motion::visibility(StudioMessage* message,bool visible){
+ return !message->property("studio_message_fixed_slot").toBool()&&controller(message)->visible(visible);
+}
 void message_motion::updated(StudioMessage* message,bool working){if(message->parentWidget())controller(message)->working(working);}
 void message_motion::confirmation(QWidget* owner){if(!owner||!owner->isVisible()||!studio_motion::enabled())return;for(auto* old:owner->findChildren<QWidget*>("StudioSuccessMotion",Qt::FindDirectChildrenOnly))delete old;new Confirmation(owner);}

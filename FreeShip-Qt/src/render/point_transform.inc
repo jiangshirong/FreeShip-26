@@ -1,4 +1,259 @@
 // Interactive transforms share the existing, atomic point-move submission path.
+namespace {
+class NudgeStepField final : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+protected:
+    QString textFromValue(double value) const override {
+        auto text=QDoubleSpinBox::textFromValue(value);
+        const auto decimal=locale().decimalPoint();
+        const auto zero=locale().zeroDigit();
+        if(text.contains(decimal)){
+            while(text.endsWith(zero))text.chop(zero.size());
+            if(text.endsWith(decimal))text.chop(decimal.size());
+        }
+        return text;
+    }
+    void wheelEvent(QWheelEvent* event) override {event->accept();}
+    void keyPressEvent(QKeyEvent* event) override {
+        QDoubleSpinBox::keyPressEvent(event);
+        if(event->key()==Qt::Key_Return||event->key()==Qt::Key_Enter){
+            parentWidget()->parentWidget()->setFocus(Qt::OtherFocusReason);
+            event->accept();
+        }
+    }
+};
+double transformDisplayFactor(HullTransform tool,bool imperial){
+    if(tool==HullTransform::Scale)return 100.;
+    if(isRotationTransform(tool))return 180./Pi;
+    return imperial?1.:1000.;
+}
+class TransformValueField final : public QDoubleSpinBox {
+public:
+    explicit TransformValueField(QWidget* parent):QDoubleSpinBox(parent){
+        connect(lineEdit(),&QLineEdit::textEdited,this,[this]{edited_=hasAcceptableInput();});
+    }
+    bool takeEdit(){return std::exchange(edited_,false);}
+    std::function<void()> cancel;
+protected:
+    QString textFromValue(double value) const override {
+        auto format=locale();format.setNumberOptions(format.numberOptions()|QLocale::OmitGroupSeparator);
+        auto text=format.toString(value,'f',decimals());
+        if(text.contains(locale().decimalPoint())){
+            while(text.endsWith(locale().zeroDigit()))text.chop(locale().zeroDigit().size());
+            if(text.endsWith(locale().decimalPoint()))text.chop(locale().decimalPoint().size());
+        }
+        return text;
+    }
+    void wheelEvent(QWheelEvent* event) override {event->accept();}
+    void stepBy(int steps) override {
+        const double before=value();
+        QDoubleSpinBox::stepBy(steps);
+        edited_|=value()!=before;
+    }
+    void keyPressEvent(QKeyEvent* event) override {
+        if(event->key()==Qt::Key_Escape){
+            edited_=false;
+            lineEdit()->setText(textFromValue(value()));
+            if(cancel)cancel();
+            event->accept();return;
+        }
+        QDoubleSpinBox::keyPressEvent(event);
+    }
+private:
+    bool edited_=false;
+};
+}
+
+void HullView::setPointNudgeStep(double metres) {
+    if(!std::isfinite(metres)||metres<=0)return;
+    auto& nudge=state_->nudge;
+    nudge.metres=metres;
+    if(nudge.field&&state_->snapshot){
+        const bool imperial=state_->snapshot->units=="imperial";
+        const QSignalBlocker block(nudge.field);
+        nudge.field->setSuffix(imperial?" ft":" m");
+        nudge.field->setValue(metres/(imperial?.3048:1.));
+    }
+}
+
+bool HullView::pressNudgeKey(QKeyEvent* event) {
+    auto& s=*state_;
+    auto& nudge=s.nudge;
+    const int key=event->key();
+    if(key<Qt::Key_Left||key>Qt::Key_Down||
+       (event->modifiers()&~Qt::KeyboardModifiers(Qt::KeypadModifier))!=Qt::NoModifier||
+       !s.editingEnabled||!s.snapshot||!s.display||
+       s.backgroundMode!=BackgroundMode::None||s.flowPlacement||s.pointPlacement||
+       (!nudge.preview&&s.gesture!=State::Gesture::None)||
+       (!nudge.awaitingRevision&&(!s.pendingPointPositions.isEmpty()||(canSubmitPointNudge&&!canSubmitPointNudge()))))return false;
+    if(event->isAutoRepeat()||nudge.keys.contains(key))return true;
+    if(nudge.keys.isEmpty()&&!nudge.preview){
+        fs::Vec3 center;
+        if(!s.transformCenter(center))return false;
+        s.pivot=center;
+    }
+    nudge.keys.insert(key);
+    nudge.settle.stop();
+    nudge.initialPulse=true;
+    // A short first-pulse window combines direction keys pressed together.
+    nudge.pulse.start(12);
+    return true;
+}
+
+void HullView::advanceNudge() {
+    auto& s=*state_;
+    auto& nudge=s.nudge;
+    if(nudge.keys.isEmpty())return;
+    const double step=nudge.metres/(s.snapshot->units=="imperial"?.3048:1.);
+    const double horizontal=step*(int(nudge.keys.contains(Qt::Key_Right))-int(nudge.keys.contains(Qt::Key_Left)));
+    const double vertical=step*(int(nudge.keys.contains(Qt::Key_Up))-int(nudge.keys.contains(Qt::Key_Down)));
+    if(horizontal||vertical){
+        fs::Vec3 right,up,depth;
+        s.basis(right,up,depth);
+        // The aft half of the split body plan is reflected on screen.
+        if(s.splitBody()&&s.pivot.x<=fs::presentation::splitLocation(*s.snapshot))right.y=-right.y;
+        nudge.delta.x+=horizontal*right.x+vertical*up.x;
+        nudge.delta.y+=horizontal*right.y+vertical*up.y;
+        nudge.delta.z+=horizontal*right.z+vertical*up.z;
+        previewNudge();
+    }
+    const int delay=nudge.initialPulse?240:40;
+    nudge.initialPulse=false;
+    nudge.pulse.start(delay);
+}
+
+void HullView::previewNudge() {
+    auto& s=*state_;
+    auto& nudge=s.nudge;
+    if(!s.snapshot||!s.display||!s.editingEnabled||!s.pendingPointPositions.isEmpty()||
+       (canSubmitPointNudge&&!canSubmitPointNudge()))return;
+    if(nudge.preview&&samePosition(s.dragDelta,nudge.delta))return;
+    const bool moved=!samePosition(nudge.delta,{});
+    if(!nudge.preview){
+        if(!moved||s.gesture!=State::Gesture::None||!s.transformCenter(s.pivot))return;
+        finishPresentation();
+        s.dragStarts.clear();
+        for(auto id:s.transformPoints()){
+            const auto index=s.display->pointIndices.constFind(id);
+            if(index==s.display->pointIndices.cend())continue;
+            const auto& point=s.display->points[*index];
+            if(!point.locked&&point.batchMovable)s.dragStarts.append({id,point.position});
+        }
+        nudge.preview=true;
+        s.gesture=State::Gesture::Move;
+    }
+    s.dragDelta=nudge.delta;
+    s.moved=moved;
+    if(onTransformPreview)onTransformPreview(transformMoves());
+    if(onPointMovePreviewChanged)onPointMovePreviewChanged();
+    if(s.transformEditor.panel&&!s.transformEditor.panel->isHidden())refreshTransformEditor();
+    positionNudgeEditor(moved);
+    update();
+}
+
+void HullView::commitNudge() {
+    auto& s=*state_;
+    auto& nudge=s.nudge;
+    if(!nudge.keys.isEmpty()||nudge.awaitingRevision||!s.pendingPointPositions.isEmpty()||
+       (canSubmitPointNudge&&!canSubmitPointNudge()))return;
+    previewNudge();
+    if(!nudge.preview)return;
+    const auto revision=s.snapshot->revision;
+    finishTransform();
+    if(!s.pendingPointPositions.isEmpty())nudge.awaitingRevision=revision+1;
+    positionNudgeEditor();
+}
+
+void HullView::resumePointNudge() {
+    auto& nudge=state_->nudge;
+    if(!nudge.awaitingRevision)return;
+    const auto expected=*nudge.awaitingRevision;
+    QTimer::singleShot(0,this,[this,expected]{
+        auto& s=*state_;
+        if(s.nudge.awaitingRevision!=expected||(canSubmitPointNudge&&!canSubmitPointNudge()))return;
+        if(!s.snapshot||s.snapshot->revision!=expected){cancelPointNudge();return;}
+        s.nudge.awaitingRevision.reset();
+        if(s.nudge.keys.isEmpty()&&!s.nudge.settle.isActive())commitNudge();
+        else previewNudge();
+        positionNudgeEditor();
+    });
+}
+
+void HullView::cancelPointNudge() {
+    auto& nudge=state_->nudge;
+    if(nudge.preview||!nudge.keys.isEmpty()||!samePosition(nudge.delta,{}))cancelGesture();
+    nudge.awaitingRevision.reset();
+    hideNudgeEditor();
+}
+
+void HullView::hideNudgeEditor() {
+    if(auto* editor=state_->nudge.editor)editor->hide();
+}
+
+void HullView::positionNudgeEditor(bool show) {
+    auto& s=*state_;
+    auto& nudge=s.nudge;
+    if(!show&&(!nudge.editor||nudge.editor->isHidden()))return;
+    if(!s.display||!s.snapshot)return;
+    fs::Vec3 center;
+    if(nudge.preview)center=s.movedPosition(s.pivot);
+    else if(!s.transformCenter(center))return;
+    if(!nudge.editor){
+        auto* panel=new QFrame(this);
+        panel->setObjectName("NudgeStepEditor");
+        panel->setProperty("studio_overlay",true);
+        panel->setStyleSheet("QFrame#NudgeStepEditor{background:#f8fbf8;border:1px solid #adc7bc;border-radius:5px;}"
+                             "QFrame#NudgeStepEditor QLabel{color:#24463d;border:0;}");
+        auto* row=new QHBoxLayout(panel);
+        row->setContentsMargins(6,3,5,3);row->setSpacing(5);
+        auto* label=new QLabel;
+        bindUiText(label,"text","步长");
+        row->addWidget(label);
+        auto* field=new NudgeStepField;
+        field->setObjectName("NudgeStep");
+        bindUiText(field,"accessibleName","方向键微调步长");
+        field->setDecimals(10);field->setRange(.000001,1e6);
+        field->setKeyboardTracking(false);
+        field->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        field->setFixedWidth(field->fontMetrics().horizontalAdvance("0.0000000000 ft")+18);
+        label->setBuddy(field);
+        row->addWidget(field);
+        nudge.editor=panel;nudge.field=field;
+        setPointNudgeStep(nudge.metres);
+        connect(field,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double value){
+            if(!state_->snapshot)return;
+            const double metres=value*(state_->snapshot->units=="imperial"?.3048:1.);
+            setPointNudgeStep(metres);
+            if(onPointNudgeStepChanged)onPointNudgeStepChanged(metres);
+        });
+    }else if(nudge.field->suffix()!=(s.snapshot->units=="imperial"?" ft":" m")){
+        setPointNudgeStep(nudge.metres);
+    }
+    auto* panel=nudge.editor;
+    if(panel->layout()->activate()||panel->isHidden())panel->adjustSize();
+    const QPoint anchor=project(s.controlPosition(center)).toPoint();
+    const auto available=rect().adjusted(6,6,-6,-6);
+    const auto blocked=pointNudgeObstruction?pointNudgeObstruction():QRect{};
+    const QRect axes(anchor-QPoint(78,78),QSize(157,157));
+    const int w=panel->width(),h=panel->height();
+    const QPoint candidates[]{anchor+QPoint(-w/2,84),anchor+QPoint(-w/2,-h-84),
+        anchor+QPoint(-w-84,-h/2),anchor+QPoint(84,-h/2)};
+    QPoint best;
+    double lowest=std::numeric_limits<double>::max();
+    for(auto at:candidates){
+        at.setX(std::clamp(at.x(),available.left(),std::max(available.left(),available.right()-w+1)));
+        at.setY(std::clamp(at.y(),available.top(),std::max(available.top(),available.bottom()-h+1)));
+        const QRect position(at,panel->size());
+        const QRect overlap=position.intersected(blocked),axesOverlap=position.intersected(axes);
+        const double score=10.*overlap.width()*overlap.height()+2.*axesOverlap.width()*axesOverlap.height()+
+            (position.center()-anchor).manhattanLength();
+        if(score<lowest){lowest=score;best=at;}
+    }
+    if(panel->pos()!=best)panel->move(best);
+    if(show&&panel->isHidden()){panel->show();panel->raise();}
+}
+
 bool HullView::showsTransformHandles() const {
     const auto &s=*state_;
     return s.snapshot && s.display && (s.controlNetVisible || s.inspection!=State::Inspection::Off) &&
@@ -9,26 +264,163 @@ bool HullView::canTransform() const {
     return showsTransformHandles()&&state_->editingEnabled&&state_->pendingPointPositions.isEmpty();
 }
 
-bool HullView::beginTransform(int axis,QPointF origin,bool handle) {
+void HullView::setTransformTool(HullTransform tool){
+    if(state_->transformTool==tool)return;
+    if(state_->nudge.preview)commitNudge();
+    if(state_->precise)cancelGesture();
+    state_->transformEditor.lastDrag.reset();
+    state_->transformTool=tool;
+    state_->hoverAxis=0;
+    refreshTransformEditor();
+    update();
+}
+
+bool HullView::beginTransform(int axis,QPointF origin,bool handle,HullTransform tool) {
     if(!canTransform())return false;
-    cancelGesture();auto &s=*state_;
-    auto ids=s.transformPoints().values();std::sort(ids.begin(),ids.end());
-    for(auto id:ids){
-        auto i=s.display->pointIndices.constFind(id);
-        if(i==s.display->pointIndices.cend() || s.display->points[*i].locked || !s.display->points[*i].batchMovable){
-            if(onEditRejected)onEditRejected(uiText("此移动只适用于可自由移动的控制点。"));return false;
-        }
-    }
-    s.pivot={};for(auto id:ids){const auto p=s.display->points[s.display->pointIndices[id]].position;
-        s.pivot.x+=p.x/ids.size();s.pivot.y+=p.y/ids.size();s.pivot.z+=p.z/ids.size();}
+    auto &s=*state_;fs::Vec3 center;
+    if(!s.transformPivot(tool,center,true))return false;
+    cancelGesture();s.pivot=center;
+    hideNudgeEditor();
+    s.dragTool=tool;
     s.precise=true;s.axis=axis;s.fromHandle=handle;s.press=s.last=origin;s.radius=std::max(s.display->mesh.extent*.15,1e-6);
     s.gesture=State::Gesture::Move;s.dragBodySign=s.splitBody()&&s.pivot.x<=fs::presentation::splitLocation(*s.snapshot)?-1:1;
-    finishPresentation();rebuildInfluence();setCursor(Qt::CrossCursor);update();return true;
+    finishPresentation();rebuildInfluence();setCursor(Qt::CrossCursor);refreshTransformEditor();update();return true;
+}
+
+void HullView::refreshTransformEditor(){
+    auto& s=*state_;auto& editor=s.transformEditor;
+    const bool focused=hasFocus()||s.transformEditorContains(QApplication::focusWidget());
+    const bool directMove=!s.precise&&s.gesture==State::Gesture::Move&&s.moved&&!s.nudge.preview;
+    const bool active=s.precise||directMove;
+    const auto tool=active?s.dragTool:editor.lastDrag?editor.lastDrag->tool:s.transformTool;
+    fs::Vec3 center;
+    if(!s.studio||(!active&&!focused)||!showsTransformHandles()||
+       (!active&&(s.nudge.preview||!s.transformPivot(tool,center)))){
+        if(editor.panel)editor.panel->hide();
+        return;
+    }
+    if(!editor.panel){
+        auto* panel=new QFrame(this);
+        panel->setObjectName("TransformValueEditor");
+        panel->setProperty("studio_overlay",true);
+        panel->setStyleSheet(
+            "QFrame#TransformValueEditor{background:#f8fbf8;border:1px solid #adc7bc;border-radius:5px;}");
+        auto* grid=new QGridLayout(panel);
+        grid->setContentsMargins(5,3,5,3);
+        grid->setHorizontalSpacing(5);
+        grid->setVerticalSpacing(3);
+        editor.panel=panel;
+        for(int i=0;i<3;++i){
+            const QString label(QChar('X'+i));
+            auto* field=new TransformValueField(panel);
+            editor.fields[i]=field;
+            field->setObjectName(QStringLiteral("TransformDelta")+label);
+            field->setAccessibleName(label);
+            field->setDecimals(8);
+            field->setGroupSeparatorShown(false);
+            field->setAlignment(Qt::AlignRight);
+            field->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            field->setKeyboardTracking(false);
+            field->cancel=[this]{setFocus(Qt::OtherFocusReason);refreshTransformEditor();};
+            auto* axis=new QLabel(label,panel);
+            axis->setBuddy(field);
+            auto* unit=new QLabel(panel);
+            unit->setObjectName(QStringLiteral("TransformUnit")+label);
+            editor.units[i]=unit;
+            grid->addWidget(axis,i,0);
+            grid->addWidget(field,i,1);
+            grid->addWidget(unit,i,2);
+            connect(field,&QDoubleSpinBox::editingFinished,this,[this,field,i]{
+                if(!field->takeEdit()||field->isReadOnly()||!state_->snapshot)return;
+                const double value=field->value();
+                auto& editor=state_->transformEditor;
+                const auto mode=editor.lastDrag?editor.lastDrag->tool:state_->transformTool;
+                const QSignalBlocker block(field);
+                if(value==0.||!beginTransform(i+1,{},false,mode)){
+                    field->setValue(editor.lastDrag?editor.lastDrag->deltas[i]*
+                        transformDisplayFactor(mode,state_->snapshot->units=="imperial"):0.);
+                    return;
+                }
+                editor.lastDrag.reset();
+                std::array<double,3> deltas{};
+                deltas[i]=value/transformDisplayFactor(mode,state_->snapshot->units=="imperial");
+                applyTransformDeltas(deltas);
+                finishTransform();
+                field->setValue(0.);
+            });
+        }
+        panel->installEventFilter(this);
+        for(auto* child:panel->findChildren<QWidget*>())child->installEventFilter(this);
+        connect(qApp,&QApplication::focusChanged,panel,[this](QWidget* old,QWidget* now){
+            if(state_->transformEditorContains(old)&&!state_->transformEditorContains(now)&&now!=this){
+                if(state_->precise)cancelGesture();
+                refreshTransformEditor();
+            }
+        });
+    }
+    const bool imperial=s.snapshot->units=="imperial";
+    const auto unit=isRotationTransform(tool)?QStringLiteral("°"):tool==HullTransform::Scale?QStringLiteral("%"):
+        imperial?QStringLiteral("ft"):QStringLiteral("mm");
+    const bool unitChanged=editor.units[0]->text()!=unit;
+    const double minimum=tool==HullTransform::Scale?-99.9999:isRotationTransform(tool)?-360000.:-1e12;
+    const double maximum=tool==HullTransform::Scale?99999900.:isRotationTransform(tool)?360000.:1e12;
+    const double factor=transformDisplayFactor(tool,imperial);
+    const auto deltas=active?s.transformDeltas():editor.lastDrag?editor.lastDrag->deltas:std::array<double,3>{};
+    for(int i=0;i<3;++i){
+        auto* field=editor.fields[i];
+        const QSignalBlocker block(field);
+        if(field->isReadOnly()!=active)field->setReadOnly(active);
+        if(unitChanged)editor.units[i]->setText(unit);
+        if(field->minimum()!=minimum||field->maximum()!=maximum)field->setRange(minimum,maximum);
+        // Preserve the text and caret while a value is being typed in the field.
+        const double value=deltas[i]*factor;
+        if((active||!field->hasFocus())&&std::abs(field->value()-value)>1e-8)field->setValue(value);
+    }
+    editor.panel->setEnabled(s.editingEnabled&&s.pendingPointPositions.isEmpty());
+    const auto pointPopup=pointNudgeObstruction?pointNudgeObstruction():QRect{};
+    const bool covered=editor.panel->geometry().intersects(pointPopup);
+    if(!active||editor.panel->isHidden()||unitChanged||covered){
+        if(active)center=s.movedPosition(s.pivot);
+        const int fieldWidth=std::clamp(width()-52,68,112);
+        for(auto* field:editor.fields)
+            if(field->maximumWidth()!=fieldWidth)field->setFixedWidth(fieldWidth);
+        editor.panel->adjustSize();
+        const auto anchor=project(s.controlPosition(center)).toPoint();
+        const auto size=editor.panel->size();
+        auto available=rect().adjusted(6,6,-6,-6);
+        const auto corner=s.legendBounds.united(s.inspectionCornerButton);
+        // Keep the full bottom row clear for the legend and mode button.
+        if(!corner.isEmpty()&&corner.center().y()>height()/2&&corner.top()-available.top()>=size.height()+4)
+            available.setBottom(std::min(available.bottom(),corner.top()-4));
+        const QRect axes(anchor-QPoint(83,83),QSize(167,167));
+        const QPoint choices[]{anchor+QPoint(87,-size.height()/2),anchor+QPoint(-87-size.width(),-size.height()/2),
+                               anchor+QPoint(-size.width()/2,87),anchor+QPoint(-size.width()/2,-87-size.height()),
+                               available.topLeft(),available.topRight()-QPoint(size.width()-1,0),
+                               available.bottomLeft()-QPoint(0,size.height()-1),available.bottomRight()-QPoint(size.width()-1,size.height()-1)};
+        QPoint best;
+        auto cost=std::pair{std::numeric_limits<int>::max(),std::numeric_limits<int>::max()};
+        for(auto position:choices){
+            position.setX(std::clamp(position.x(),available.left(),std::max(available.left(),available.right()-size.width()+1)));
+            position.setY(std::clamp(position.y(),available.top(),std::max(available.top(),available.bottom()-size.height()+1)));
+            const QRect bounds(position,size);
+            const auto area=[&](const QRect& blocked){const auto overlap=bounds.intersected(blocked);return overlap.width()*overlap.height();};
+            const auto score=std::pair{area(pointPopup),4*area(axes)+8*(area(s.legendBounds)+area(s.inspectionCornerButton))+
+                (bounds.center()-anchor).manhattanLength()};
+            if(score<cost){cost=score;best=position;}
+        }
+        if(editor.panel->pos()!=best)editor.panel->move(best);
+    }
+    if(editor.panel->isHidden()){editor.panel->show();editor.panel->raise();}
 }
 
 void HullView::rebuildInfluence(){
     auto &s=*state_;s.weights.clear();s.dragStarts.clear();
-    auto ids=s.transformPoints().values();std::sort(ids.begin(),ids.end());
+    auto ids=s.transformPoints().values();
+    ids.removeIf([&](auto id){
+        const auto i=s.display->pointIndices.constFind(id);
+        return i==s.display->pointIndices.cend()||s.display->points[*i].locked||!s.display->points[*i].batchMovable;
+    });
+    std::sort(ids.begin(),ids.end());
     for(auto id:ids){s.weights[id]=1;s.dragStarts.append({id,s.display->points[s.display->pointIndices[id]].position});}
     if(!s.soft)return;
     // Graph distance on visible control edges, not straight-line distance through the hull.
@@ -63,24 +455,93 @@ bool transformDistance(QString text,bool imperial,double &amount){
     return ok&&std::isfinite(amount);
 }
 }
+bool HullView::typedTransformValue(double& amount)const{
+    const auto& s=*state_;
+    if(s.dragTool==HullTransform::Move)return transformDistance(s.digits,s.snapshot->units=="imperial",amount);
+    bool ok=false;
+    amount=s.digits.toDouble(&ok);
+    if(isRotationTransform(s.dragTool)){
+        if(std::abs(amount)>360000.)return false;
+        amount*=Pi/180.;
+    }else if(amount<.000001||amount>1e6)return false;
+    return ok&&std::isfinite(amount);
+}
 void HullView::previewTransform(QPointF cursor){
-    auto &s=*state_;s.last=cursor;const auto total=cursor-s.press;
-    s.dragDelta={};auto &v=s.dragDelta;const auto pivot=s.controlPosition(s.pivot);
-    const double pixelScale=s.scale*s.projectPoint(pivot).reciprocalW;
-    if(s.axis){
-        double amount=0;
-        if(!s.digits.isEmpty()){if(!transformDistance(s.digits,s.snapshot->units=="imperial",amount))amount=0;}
-        else {auto dir=s.axisVector(s.axis,s.pivot);const auto n=QPointF::dotProduct(dir,dir);
-            if(n>pixelScale*pixelScale*.0001){amount=QPointF::dotProduct(total,dir)/n;
-                // Undo perspective foreshortening at the target depth.
-                if(s.projection==HullProjection::Perspective){fs::Vec3 r,u,depth;s.basis(r,u,depth);
-                    const double dz=s.axis==1?depth.x:s.axis==2?depth.y:depth.z;
-                    const double denom=1+amount*dz*s.projectPoint(pivot).reciprocalW/(s.cameraExtent*s.cameraDistanceFactor());
-                    amount=denom>.001?amount/denom:0;}}}
-        if(s.axis==1)v.x=amount;else if(s.axis==2)v.y=amount;else v.z=amount;
+    auto &s=*state_;const auto previous=s.last;s.last=cursor;const auto total=cursor-s.press;
+    double amount=0.;
+    const auto pivot=s.controlPosition(s.pivot);
+    if(isRotationTransform(s.dragTool)){
+        State::RotationRing ring;
+        if(!s.rotationRing(s.axis,s.pivot,ring))return;
+        if(QLineF(cursor,ring.center).length()<3.){s.last=previous;return;}
+        const double delta=std::remainder(ring.angleAt(cursor)-ring.angleAt(previous),2.*Pi);
+        amount=s.axisDeltas[s.axis-1]+delta;
+    }else if(s.dragTool==HullTransform::Scale){
+        const auto direction=s.axis==4?s.press-s.projectPoint(pivot).pixel:s.axisVector(s.axis,s.pivot);
+        const auto length=std::hypot(direction.x(),direction.y());
+        if(length<=0.)return;
+        const auto pixels=QPointF::dotProduct(total,direction)/length;
+        amount=std::exp2(std::clamp(pixels/64.,-10.,10.));
+    }else{
+        const double inverse=s.projectPoint(pivot).reciprocalW;
+        const double pixelScale=s.scale*inverse;
+        if(s.axis==4){
+            fs::Vec3 right,up,depth;
+            s.basis(right,up,depth);
+            const double x=total.x()/pixelScale,y=-total.y()/pixelScale;
+            const double side=s.projection==HullProjection::Body?s.dragBodySign:1.;
+            applyTransformDeltas({x*right.x+y*up.x,side*(x*right.y+y*up.y),x*right.z+y*up.z});
+            return;
+        }
+        const auto direction=s.axisVector(s.axis,s.pivot);
+        const double lengthSquared=QPointF::dotProduct(direction,direction);
+        if(lengthSquared>pixelScale*pixelScale*.0001){
+            amount=QPointF::dotProduct(total,direction)/lengthSquared;
+            // Undo perspective foreshortening at the target depth.
+            if(s.projection==HullProjection::Perspective){
+                fs::Vec3 right,up,depth;
+                s.basis(right,up,depth);
+                const double dz=s.axis==1?depth.x:s.axis==2?depth.y:depth.z;
+                const double denom=1.+amount*dz*inverse/(s.cameraExtent*s.cameraDistanceFactor());
+                amount=denom>.001?amount/denom:0.;
+            }
+        }
     }
-    s.moved=!samePosition(v,{});if(onTransformPreview)onTransformPreview(transformMoves());
+    applyTransformValue(amount);
+}
+void HullView::applyTransformValue(double amount){
+    const auto& s=*state_;
+    std::array<double,3> deltas{};
+    if(s.dragTool==HullTransform::Scale){
+        if(s.axis==4)deltas.fill(amount-1.);
+        else if(s.axis>=1&&s.axis<=3)deltas[s.axis-1]=amount-1.;
+    }else if(s.axis>=1&&s.axis<=3)deltas[s.axis-1]=amount;
+    applyTransformDeltas(deltas);
+}
+void HullView::applyTransformDeltas(const std::array<double,3>& deltas){
+    auto& s=*state_;
+    if(s.dragTool==HullTransform::Move){
+        s.dragDelta={deltas[0],deltas[1],deltas[2]};
+        s.moved=!samePosition(s.dragDelta,{});
+    }else{
+        s.axisDeltas=deltas;
+        s.moved=false;
+        for(int i=0;i<3;++i){
+            double value=deltas[i];
+            if(isRotationTransform(s.dragTool)){
+                value=std::remainder(value,2.*Pi);
+                s.rotationSin[i]=std::sin(value);
+                s.rotationCos[i]=std::cos(value);
+            }
+            s.moved|=std::abs(value)>1e-9;
+        }
+    }
+    publishTransformPreview();
+}
+void HullView::publishTransformPreview(){
+    if(onTransformPreview)onTransformPreview(transformMoves());
     if(onPointMovePreviewChanged)onPointMovePreviewChanged();
+    refreshTransformEditor();
     update();
 }
 QVector<fs::PointMove> HullView::transformMoves()const{
@@ -88,16 +549,22 @@ QVector<fs::PointMove> HullView::transformMoves()const{
     for(const auto &p:state_->dragStarts){auto next=state_->movedPosition(p.position,p.id);if(!samePosition(next,p.position))out.append({p.id,next});}return out;
 }
 void HullView::finishTransform(){
-    if(!state_->digits.isEmpty()){double amount;if(!transformDistance(state_->digits,state_->snapshot->units=="imperial",amount))return;}
+    if(!state_->digits.isEmpty()){double amount;if(!typedTransformValue(amount))return;}
     auto moves=transformMoves();
     // A confirmed preview stays on screen while the normal revision is rebuilt.
-    if(!moves.isEmpty()&&onPointsMoved){state_->precise=false;cancelGesture(true);onPointsMoved(std::move(moves));}
+    if(!moves.isEmpty()&&onPointsMoved){
+        if(state_->fromHandle)state_->rememberTransformDrag();
+        else state_->transformEditor.lastDrag.reset();
+        state_->precise=false;cancelGesture(true);onPointsMoved(std::move(moves));
+    }
     else cancelGesture();
+    refreshTransformEditor();
 }
 void HullView::drawTransform(QPainter &p)const{
     auto &s=*state_;if(!s.precise && (!showsTransformHandles() ||
         (s.gesture!=State::Gesture::None&&s.gesture!=State::Gesture::Move)))return;
-    fs::Vec3 base;if(s.precise)base=s.movedPosition(s.pivot);else if(!s.transformCenter(base))return;
+    fs::Vec3 base;if(s.precise)base=s.movedPosition(s.pivot);else if(!s.handleCenter(base))return;
+    const auto tool=s.precise?s.dragTool:s.transformTool;
     p.save();p.setRenderHint(QPainter::Antialiasing);
     for(const auto &pt:s.dragStarts)if(!s.transformPoints().contains(pt.id)){
         auto at=project(s.controlPosition(s.movedPosition(pt.position,pt.id)));p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor(23,141,149),1.5));p.drawEllipse(at,4.,4.);}
@@ -105,25 +572,102 @@ void HullView::drawTransform(QPainter &p)const{
     const QColor highlights[]={QColor("#ed384e"),QColor("#12a75d"),QColor("#297df5")};
     const int active=s.axis?s.axis:s.hoverAxis;
     p.save();auto font=p.font();font.setBold(true);font.setPixelSize(12);p.setFont(font);
-    auto axisPaint=[&](int a){State::Handle h;if(!s.axisHandle(a,base,h))return;
+    const bool midship=tool==HullTransform::RotateMidship;
+    const auto pivotPixel=project(s.controlPosition(base));
+    const QColor pivotInk("#835b25");
+    if(midship){
+        fs::Vec3 selectedCenter;
+        if(s.transformCenter(selectedCenter)){
+            const QLineF radius(pivotPixel,project(s.controlPosition(selectedCenter)));
+            if(radius.length()>12.){
+                p.setPen(QPen(Qt::white,3.,Qt::DashLine));p.drawLine(radius);
+                p.setPen(QPen(pivotInk,1.5,Qt::DashLine));p.drawLine(radius);
+            }
+        }
+    }
+    std::array<std::optional<QPointF>,3> labels;
+    auto axisPaint=[&](int a){
         const bool hot=a==active;const QColor ink=hot?highlights[a-1]:colors[a-1];
-        // A light keyline keeps the control separate from station lines on either side.
-        const double shaft=hot?5.:3.,halfHead=hot?7.:5.;
-        p.setPen(QPen(Qt::white,shaft+2.8,Qt::SolidLine,Qt::RoundCap));p.drawLine(h.start,h.neck);
-        p.setPen(QPen(ink,shaft,Qt::SolidLine,Qt::RoundCap));p.drawLine(h.start,h.neck);
-        p.setBrush(ink);p.setPen(QPen(Qt::white,1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-        p.drawPolygon(QPolygonF{h.tip,h.neck+h.side*halfHead,h.neck-h.side*halfHead});
-        const double r=hot?10.:8.5;QRectF badge(h.label-QPointF(r,r),QSizeF(2*r,2*r));
-        p.setBrush(hot?Qt::white:ink);p.setPen(QPen(hot?ink:QColor(Qt::white),hot?2.5:1.4));p.drawEllipse(badge);
-        p.setPen(hot?colors[a-1]:QColor(Qt::white));p.drawText(badge,Qt::AlignCenter,QString(QChar('X'+a-1)));};
+        const double shaft=hot?5.:3.;
+        if(isRotationTransform(tool)){
+            State::RotationRing ring;if(!s.rotationRing(a,base,ring))return;
+            labels[a-1]=ring.label(a);
+            for(const auto& path:ring.paths(midship)){
+                p.setPen(QPen(Qt::white,shaft+2.8,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.drawPolyline(path);
+                p.setPen(QPen(ink,shaft,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p.drawPolyline(path);
+            }
+        }else{
+            const bool scale=tool==HullTransform::Scale;
+            State::Handle h;if(!s.axisHandle(a,base,h,21.))return;
+            labels[a-1]=h.label;
+            const auto end=scale?h.tip:h.neck;
+            p.setPen(QPen(Qt::white,shaft+2.8,Qt::SolidLine,Qt::RoundCap));p.drawLine(h.start,end);
+            p.setPen(QPen(ink,shaft,Qt::SolidLine,Qt::RoundCap));p.drawLine(h.start,end);
+            p.setBrush(ink);p.setPen(QPen(Qt::white,1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            if(scale){
+                const double side=hot?14.:11.;
+                p.drawRoundedRect(QRectF(h.tip-QPointF(side/2.,side/2.),QSizeF(side,side)),1.,1.);
+            }else{
+                const double head=hot?7.:5.;
+                p.drawPolygon(QPolygonF{h.tip,h.neck+h.side*head,h.neck-h.side*head});
+            }
+        }
+    };
     for(int a=1;a<=3;++a)if(a!=active)axisPaint(a);
-    if(active)axisPaint(active);p.restore();
-    if(!s.precise){p.restore();return;}
+    if(active>0&&active<=3)axisPaint(active);
+    if(midship){
+        const QLineF cross[]{QLineF(pivotPixel-QPointF(10,0),pivotPixel+QPointF(10,0)),
+                            QLineF(pivotPixel-QPointF(0,10),pivotPixel+QPointF(0,10))};
+        p.setBrush(Qt::white);
+        p.setPen(QPen(Qt::white,4.,Qt::SolidLine,Qt::RoundCap));p.drawLines(cross,2);
+        p.setPen(QPen(pivotInk,1.7,Qt::SolidLine,Qt::RoundCap));p.drawLines(cross,2);
+        p.drawEllipse(pivotPixel,4.,4.);
+    }else if(!isRotationTransform(tool)){
+        const auto center=project(s.controlPosition(base));
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(Qt::white,active==4?7.:5.));p.drawEllipse(center,14.,14.);
+        p.setPen(QPen(active==4?QColor("#173f54"):QColor("#4c626a"),active==4?3.5:2.));
+        p.drawEllipse(center,14.,14.);
+    }
+    const auto badgePaint=[&](int a){
+        const auto& label=labels[a-1];if(!label)return;
+        const bool hot=a==active;const auto ink=hot?highlights[a-1]:colors[a-1];
+        const double r=hot?10.:8.5;const QRectF badge(*label-QPointF(r,r),QSizeF(2*r,2*r));
+        p.setBrush(hot?Qt::white:ink);p.setPen(QPen(hot?ink:QColor(Qt::white),hot?2.5:1.4));p.drawEllipse(badge);
+        p.setPen(hot?colors[a-1]:QColor(Qt::white));p.drawText(badge,Qt::AlignCenter,QString(QChar('X'+a-1)));
+    };
+    for(int a=1;a<=3;++a)if(a!=active)badgePaint(a);
+    if(active>0&&active<=3)badgePaint(active);
+    p.restore();
+    if(!s.precise||(s.transformEditor.panel&&!s.transformEditor.panel->isHidden()&&s.dragTool!=HullTransform::Move)){
+        p.restore();return;
+    }
     const bool imperial=s.snapshot->units=="imperial";const QString unit=imperial?"ft":"mm";
-    const double component=s.axis==1?s.dragDelta.x:s.axis==2?s.dragDelta.y:s.dragDelta.z;
-    QString hint=s.axis?QString("%1: %2 %3").arg(QChar('X'+s.axis-1)).arg(s.digits.isEmpty()?QString::number(component*(imperial?1:1000),'g',6):s.digits,(!s.digits.isEmpty()&&s.digits.back().isLetter())?QString{}:unit):QString(uiText("移动：选择 X / Y / Z 轴"));
-    hint+="   ·   "+QString(uiText("O 邻点随动"));if(s.soft)hint+=QString("  %1 %2  ↕").arg(s.radius*(imperial?1:1000),0,'g',4).arg(unit);
-    hint+="   ·   ↵ / Esc";auto area=rect().adjusted(6,6,-6,-6);
-    auto box=p.fontMetrics().boundingRect(area,Qt::AlignLeft|Qt::TextWordWrap,hint).adjusted(-3,-2,3,2);box.moveBottomLeft(area.bottomLeft());
+    const double component=s.axis>=1&&s.axis<=3?s.transformDeltas()[s.axis-1]:0.;
+    const QString axis=s.axis>0&&s.axis<=3?QString(QChar('X'+s.axis-1)):QString{};
+    QString hint;
+    if(isRotationTransform(tool))hint=axis+QString("  %1°  ·  Esc").arg(component*180./Pi,0,'f',1);
+    else if(tool==HullTransform::Scale)hint=axis+QString("  ×%1  ·  Esc").arg(1.+(s.axis==4?s.axisDeltas[0]:component),0,'g',4);
+    else{
+        const bool readout=s.transformEditor.panel&&!s.transformEditor.panel->isHidden()&&s.digits.isEmpty();
+        if(!readout){
+            hint=s.axis>=1&&s.axis<=3?QString("%1: %2 %3").arg(axis).arg(s.digits.isEmpty()?QString::number(component*(imperial?1:1000),'g',6):s.digits,(!s.digits.isEmpty()&&s.digits.back().isLetter())?QString{}:unit):QString(uiText("移动：选择 X / Y / Z 轴"));
+            hint+="   ·   ";
+        }
+        hint+=QString(uiText("O 邻点随动"));if(s.soft)hint+=QString("  %1 %2  ↕").arg(s.radius*(imperial?1:1000),0,'g',4).arg(unit);
+        hint+="   ·   ↵ / Esc";
+    }
+    const auto area=rect().adjusted(6,6,-6,-6);
+    auto box=p.fontMetrics().boundingRect(area.adjusted(3,2,-3,-2),Qt::AlignLeft|Qt::TextWordWrap,hint).adjusted(-3,-2,3,2);
+    box.moveBottomLeft(area.bottomLeft());
+    constexpr int gap=4;
+    const auto corner=s.legendBounds.united(s.inspectionCornerButton).adjusted(-gap,-gap,gap,gap);
+    if(box.intersects(corner)){
+        const auto above=area.intersected(QRect(area.topLeft(),QPoint(area.right(),corner.top()-1)));
+        const auto below=area.intersected(QRect(QPoint(area.left(),corner.bottom()+1),area.bottomRight()));
+        const auto freeArea=above.height()>=box.height()||above.height()>=below.height()?above:below;
+        box.moveBottomLeft(freeArea.bottomLeft());
+        p.setClipRect(freeArea,Qt::IntersectClip);
+    }
     p.fillRect(box,QColor(250,252,252,235));p.setPen(QColor(32,50,60));p.drawText(box.adjusted(3,2,-3,-2),Qt::AlignLeft|Qt::TextWordWrap,hint);p.restore();
 }

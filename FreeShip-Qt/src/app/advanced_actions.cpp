@@ -39,7 +39,7 @@ QSet<fs::EntityId> MainWindow::transformPoints()const{
 void MainWindow::advancedDialog(const QString& operation){
     if(!session_.ready()||session_.busy()||transformPoints().isEmpty())return;
     endFlowline();const auto m=session_.model();
-    const bool extrusion=operation=="extrude",mirror=operation=="mirror",scale=operation=="scale",rotation=operation=="rotate"||operation=="rotate_midship";
+    const bool extrusion=operation=="extrude",mirror=operation=="mirror",scale=operation=="scale",rotation=operation=="rotate";
     const auto selected=selectionKind_==HullEntity::Point?selection_:entitySelection_;
     const auto kind=selectionKind_==HullEntity::Point?"point":selectionKind_==HullEntity::Edge?"edge":selectionKind_==HullEntity::Face?"face":"curve";
     auto ordered=selected.values();std::sort(ordered.begin(),ordered.end());QJsonArray ids;for(auto id:ordered)ids.append(double(id));
@@ -56,12 +56,13 @@ void MainWindow::advancedDialog(const QString& operation){
         distance=number("distance",0,-1e9,1e9);form->addRow(uiText("平面坐标 (")+units+")",distance);
         weld=new QCheckBox(uiText("合并重合的控制点"));weld->setProperty("field","weld");weld->setChecked(true);form->addRow(weld);
     }else{
-        if(scale||rotation)layout->addWidget(new StudioMessage(StudioMessageRole::Explanation,operation=="rotate_midship"?uiText("以船中位置为旋转基准。"):uiText("以模型原点为基准。")));
+        if(scale||rotation)layout->addWidget(new StudioMessage(StudioMessageRole::Explanation,uiText("以模型原点为基准。")));
         for(int i=0;i<3;++i){vector[i]=number(QString(QChar('x'+i)),scale?1:0,scale?1e-6:rotation?-360000:-1e9,scale?1e6:rotation?360000:1e9);
             form->addRow(QString(QChar('X'+i))+(scale?uiText(" 倍率"):rotation?" (°)":" ("+units+")"),vector[i]);}
         if(extrusion){layer=new QComboBox;layer->setProperty("field","layer");for(const auto& l:m->layers)layer->addItem(layerDisplayName(l),QVariant::fromValue(l.id));
             auto chosen=layers_->selectedLayerId();int index=layer->findData(QVariant::fromValue(chosen));if(index>=0)layer->setCurrentIndex(index);form->addRow(uiText("新面的图层"),layer);
-        }else if(transformPoints().size()==m->points.size()){
+        }else if(transformPoints().size()==m->points.size()&&
+                 std::all_of(m->points.cbegin(),m->points.cend(),[](const auto& p){return !p.locked&&p.batchMovable;})){
             markers=new QCheckBox(uiText("同步变换参考曲线"));markers->setProperty("field","adjust_markers");markers->setChecked(true);form->addRow(markers);
             if(scale)layout->addWidget(new StudioMessage(StudioMessageRole::Explanation,uiText("整船缩放将同时更新主尺度等数据。")));
         }
@@ -73,7 +74,7 @@ void MainWindow::advancedDialog(const QString& operation){
     if(!session_.ready()||session_.busy()||session_.model()!=m){showError(uiText("船模已更改，请重新打开此窗口。"));return;}
     if(mirror){fields["axis"]=axis->currentIndex();fields["distance"]=distance->value();fields["weld"]=weld->isChecked();}
     else{fields["vector"]=QJsonArray{vector[0]->value(),vector[1]->value(),vector[2]->value()};
-        if(extrusion)fields["layer_id"]=double(layer->currentData().toULongLong());else fields["adjust_markers"]=markers&&markers->isChecked();}
-    if(operation=="rotate_midship")fields["pivot"]=QJsonArray{m->splitSectionLocation,0,0};
-    session_.editAdvanced(operation=="rotate_midship"?"rotate":operation,fields);
+        if(extrusion)fields["layer_id"]=double(layer->currentData().toULongLong());
+        else {fields["adjust_markers"]=markers&&markers->isChecked();fields["skip_protected"]=true;}}
+    session_.editAdvanced(operation,fields);
 }

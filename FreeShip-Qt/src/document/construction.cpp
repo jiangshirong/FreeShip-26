@@ -94,4 +94,55 @@ ConstructionGrid constructionGrid(const QJsonObject& r){
     for(int i=0;i<n;++i)for(int j=0;j<2;++j){FbmPosition p{control[i+2][0]+j*axis.x,control[i+2][1]+j*axis.y,control[i+2][2]+j*axis.z};check(p);result.points.push_back(p);}
     return result;
 }
+
+AppendageGeometry appendageGeometry(const QJsonObject& request) {
+    const auto origin=vector(request,"origin");
+    const double root=number(request,"root_chord"),tip=number(request,"tip_chord");
+    const double span=number(request,"span"),sweep=number(request,"tip_sweep");
+    if(root<=0||tip<=0||span<=0)invalid("Appendage dimensions must be positive");
+    const double thickness=count(request,"thickness",6,30)/100.;
+    AppendageGeometry result;
+    result.rudder=count(request,"kind",0,1)==1;
+    constexpr int halfRing=16, ringSize=2*halfRing, spanSegments=6;
+    constexpr double pi=3.14159265358979323846;
+    const auto index=[](int row,int column){return row*ringSize+column%ringSize;};
+    // NACA symmetric four-digit thickness law. The final coefficient
+    // closes the trailing edge so both sides meet at one control vertex.
+    for(int row=0;row<=spanSegments;++row){
+        const double fraction=double(row)/spanSegments;
+        const double chord=root+(tip-root)*fraction;
+        const double z=origin.z-fraction*span;
+        for(int column=0;column<ringSize;++column){
+            const int sample=std::min(column,ringSize-column);
+            const double x=.5*(1-std::cos(pi*sample/halfRing));
+            const double halfThickness=(sample==0||sample==halfRing)?0:
+                5*thickness*(.2969*std::sqrt(x)+x*(-.1260+x*(-.3516+x*(.2843-.1036*x))));
+            const double side=column<=halfRing?1:-1;
+            FbmPosition p{float(origin.x-fraction*sweep-chord*x),
+                          float(origin.y+side*chord*halfThickness),float(z)};
+            check(p);
+            result.points.push_back(p);
+        }
+    }
+    for(int row=0;row<spanSegments;++row){
+        for(int column=0;column<ringSize;++column)
+            result.faces.push_back({index(row,column),index(row+1,column),
+                                    index(row+1,column+1),index(row,column+1)});
+        result.creases.push_back({index(row,halfRing),index(row+1,halfRing)});
+    }
+    std::vector<int> rootCap,tipCap;
+    for(int column=0;column<ringSize;++column){
+        rootCap.push_back(index(0,column));
+        tipCap.push_back(index(spanSegments,ringSize-1-column));
+        result.creases.push_back({index(0,column),index(0,column+1)});
+        result.creases.push_back({index(spanSegments,column),index(spanSegments,column+1)});
+    }
+    result.faces.push_back(std::move(rootCap));
+    result.faces.push_back(std::move(tipCap));
+    for(const auto &face:result.faces)for(size_t i=0;i<face.size();++i){
+        const auto a=result.points[size_t(face[i])],b=result.points[size_t(face[(i+1)%face.size()])];
+        if(a.x==b.x&&a.y==b.y&&a.z==b.z)invalid("Appendage dimensions are too small at this position");
+    }
+    return result;
+}
 }

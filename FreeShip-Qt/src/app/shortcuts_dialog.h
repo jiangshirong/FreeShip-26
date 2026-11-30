@@ -8,44 +8,49 @@
 #include <QHeaderView>
 #include <QPainterPath>
 #include <QShortcut>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <array>
 #include <functional>
 
-enum class ShortcutGesture { None, DoubleClick, TitleBarDoubleClick, Pan, Rotate, Box, Wheel };
-enum class ShortcutViewScope { None, Current, CurrentOrLines, Perspective };
+enum class ShortcutGesture { None, Click, DoubleClick, TitleBarDoubleClick, Pan, Rotate, Box, Drag, Wheel };
+enum class ShortcutScope { None, Current, CurrentOrLines, Perspective, Point, PointEdgeFace };
 
-inline QWidget* shortcutViewScopeIcons(ShortcutViewScope scope,const QString& description,QWidget* owner){
+inline QWidget* shortcutScopeIcons(ShortcutScope scope,const QString& description,QWidget* owner){
     auto* cell=new QWidget;
-    cell->setObjectName("ShortcutViewScope");
+    cell->setObjectName("ShortcutScope");
     cell->setAccessibleName(description);
     cell->setToolTip(description);
     auto* row=new QHBoxLayout(cell);
     row->setContentsMargins(2,0,8,0);
     row->setSpacing(6);
-    auto* views=new QWidget;
-    auto* viewRow=new QHBoxLayout(views);
-    viewRow->setContentsMargins(0,0,0,0);
-    viewRow->setSpacing(6);
     const auto add=[&](QHBoxLayout* layout,const QString& icon,const QString& caption){
         auto* label=new QLabel;
-        label->setObjectName("ShortcutViewIcon");
-        label->setProperty("shortcut_view_icon",icon);
+        label->setObjectName("ShortcutScopeIcon");
+        label->setProperty("shortcut_scope_icon",icon);
         label->setAccessibleName(caption);
-        label->setToolTip(description+" · "+caption);
+        label->setToolTip(caption);
         label->setPixmap(studioIcon(icon).pixmap(QSize(20,20),owner->devicePixelRatioF()));
         layout->addWidget(label);
     };
-    if(scope!=ShortcutViewScope::Perspective){
-        add(viewRow,"ViewBody",uiText("横剖面"));
-        add(viewRow,"ViewProfile",uiText("纵剖面"));
-        add(viewRow,"ViewPlan",uiText("俯视图"));
+    if (scope == ShortcutScope::Point || scope == ShortcutScope::PointEdgeFace) {
+        add(row, "Point", uiText("点"));
+        if (scope == ShortcutScope::PointEdgeFace) {
+            add(row, "Edge", uiText("边"));
+            add(row, "Face", uiText("面"));
+        }
+        row->addStretch();
+        return cell;
     }
-    add(viewRow,"ViewPerspective",uiText("透视图"));
-    row->addWidget(views);
-    if(scope==ShortcutViewScope::CurrentOrLines){
+    if (scope != ShortcutScope::Perspective) {
+        add(row, "ViewBody", uiText("横剖面"));
+        add(row, "ViewProfile", uiText("纵剖面"));
+        add(row, "ViewPlan", uiText("俯视图"));
+    }
+    add(row, "ViewPerspective", uiText("透视图"));
+    if(scope==ShortcutScope::CurrentOrLines){
         auto* separator=new QFrame;
         separator->setFixedSize(1,17);
         separator->setStyleSheet("background:#cbded3");
@@ -77,7 +82,8 @@ protected:
         const QColor ink("#315b55"), accent("#007e74"), fill("#cae8da");
         if(gesture_==ShortcutGesture::Wheel){paintWheel(painter,ink,accent,fill);return;}
         if(gesture_==ShortcutGesture::TitleBarDoubleClick){paintTitleBarDoubleClick(painter,ink,accent,fill);return;}
-        const bool dragging=gesture_==ShortcutGesture::Pan||gesture_==ShortcutGesture::Rotate||gesture_==ShortcutGesture::Box;
+        const bool dragging=gesture_==ShortcutGesture::Pan||gesture_==ShortcutGesture::Rotate||
+            gesture_==ShortcutGesture::Box||gesture_==ShortcutGesture::Drag;
         const bool right=gesture_==ShortcutGesture::Pan;
         const qreal progress=qBound(0.,(phase_-.15)/.58,1.);
         const bool active=dragging?(phase_>=.15&&phase_<.74):
@@ -168,31 +174,26 @@ private:
 };
 
 inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr,
-                              const std::function<void()>& switchLanguage={}){
+                              const std::function<void()>& switchLanguage={},int* activeTab=nullptr){
     QDialog dialog(owner);dialog.setAttribute(Qt::WA_DontShowOnScreen,owner&&owner->testAttribute(Qt::WA_DontShowOnScreen));setStudioWindowIcon(&dialog,"Shortcuts");dialog.setObjectName("ShortcutGuide");dialog.setWindowTitle(uiText("快捷方式"));
     dialog.resize(980,740);dialog.setMinimumSize(620,440);styleStudioReadDialog(&dialog);
     auto* layout=new QVBoxLayout(&dialog);layout->setContentsMargins(24,24,24,24);layout->setSpacing(20);
     layout->addWidget(studioReadHeading(uiText("快捷方式"),"Shortcuts",&dialog));
-    auto* table=new StudioShortcutTable(0,3);table->setObjectName("ShortcutGuideTable");
-    table->setItemDelegate(new StudioWidgetCellDelegate(table));
-    table->horizontalHeader()->hide();
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);table->setSelectionMode(QAbstractItemView::NoSelection);
-    table->setAlternatingRowColors(false);table->setShowGrid(false);table->verticalHeader()->hide();
-    table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::Fixed);
-    table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::Stretch);table->setItemDelegateForColumn(1,new StudioKeycapDelegate(table));
-    table->setWordWrap(true);table->setTextElideMode(Qt::ElideNone);applyStudioScrollbars(table);layout->addWidget(table);
-    enum Group { Model, View, Window, Groups };
-    struct Entry { QString description,key,scope; ShortcutGesture gesture; ShortcutViewScope viewScope; bool ctrl; };
+    auto* tabs = new QTabWidget(&dialog);
+    tabs->setObjectName("ShortcutGuideTabs");
+    layout->addWidget(tabs, 1);
+    enum Group { File, Selection, View, Tools, Window, Groups };
+    struct Entry { QString description,key,scope; ShortcutGesture gesture; ShortcutScope scopeIcons; QString modifier; };
     std::array<QList<Entry>,Groups> entries;
     const auto add=[&](Group group,const QString& description,const QString& key,const QString& scope,
-                       ShortcutGesture gesture=ShortcutGesture::None,ShortcutViewScope viewScope=ShortcutViewScope::None,bool ctrl=false){
+                       ShortcutGesture gesture=ShortcutGesture::None,ShortcutScope scopeIcons=ShortcutScope::None,const QString& modifier={}){
         if(key.isEmpty()||description.isEmpty())return;
         for(auto& entry:entries[group]){
-            if(entry.description!=description||entry.scope!=scope||entry.gesture!=gesture||entry.viewScope!=viewScope||entry.ctrl!=ctrl)continue;
+            if(entry.description!=description||entry.scope!=scope||entry.gesture!=gesture||entry.scopeIcons!=scopeIcons||entry.modifier!=modifier)continue;
             if(!entry.key.split(" / ").contains(key))entry.key+=" / "+key;
             return;
         }
-        entries[group].append({description,key,scope,gesture,viewScope,ctrl});
+        entries[group].append({description,key,scope,gesture,scopeIcons,modifier});
     };
     const auto target=[](const QObject* command){
         const auto source=command->property("shortcut_target").toString();
@@ -203,7 +204,7 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         const auto fileOperation=action->property("file_operation").toString();
         if(fileOperation=="save"||action->property("operation")=="delete")continue;
         const auto caption=fileOperation=="open"?QString(uiText("选择模型打开")):studioMenuCaption(action->text().remove('&'));
-        for(const auto& key:action->shortcuts())add(Model,caption,key.toString(QKeySequence::NativeText),target(action));
+        for(const auto& key:action->shortcuts())add(File,caption,key.toString(QKeySequence::NativeText),target(action));
     }
     for(const auto* shortcut:owner->findChildren<QShortcut*>()){
         if(shortcut==languageShortcut||shortcut->property("shortcut_source")=="切换语言 / Language")continue;
@@ -212,57 +213,78 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         const int axis=shortcut->property("coordinate_shortcut_axis").toInt();
         auto description=action?action->text():QString(uiText(source));
         const auto scope=target(shortcut);
-        auto group=Model;
-        auto viewScope=ShortcutViewScope::None;
+        auto group=action ? Selection : File;
+        auto scopeIcons=ShortcutScope::None;
         if(axis>=1&&axis<=3)description=QString(uiText("显示或隐藏 %1 坐标")).arg(QString("XYZ").at(axis-1));
-        if(axis){group=View;viewScope=ShortcutViewScope::Current;}
+        if(axis){group=View;scopeIcons=ShortcutScope::Current;}
         if(source=="退出程序")group=Window;
-        for(const auto& key:shortcut->keys())add(group,description,key.toString(QKeySequence::NativeText),scope,ShortcutGesture::None,viewScope);
+        for(const auto& key:shortcut->keys())add(group,description,key.toString(QKeySequence::NativeText),scope,ShortcutGesture::None,scopeIcons);
     }
-    add(View,uiText("平移视图"),uiText("右键拖动"),uiText("当前视图或型线图窗口"),ShortcutGesture::Pan,ShortcutViewScope::CurrentOrLines);
-    add(View,uiText("框选控制点"),uiText("空白处左键拖动"),uiText("当前视图"),ShortcutGesture::Box,ShortcutViewScope::Current);
-    add(View,uiText("旋转视角"),uiText("Ctrl + 左键拖动"),uiText("透视图"),ShortcutGesture::Rotate,ShortcutViewScope::Perspective,true);
-    add(View,uiText("旋转板片"),uiText("Ctrl + 左键拖动"),uiText("板材展开"),ShortcutGesture::Rotate,ShortcutViewScope::None,true);
-    add(View,uiText("缩放视图"),uiText("鼠标滚轮"),uiText("当前视图或型线图窗口"),ShortcutGesture::Wheel,ShortcutViewScope::CurrentOrLines);
-    add(View,uiText("缩放表格"),uiText("Ctrl + 鼠标滚轮"),uiText("计算结果表格"),ShortcutGesture::Wheel,ShortcutViewScope::None,true);
-    add(View,uiText("缩放至全图"),uiText("空白处双击左键"),uiText("当前视图"),ShortcutGesture::DoubleClick,ShortcutViewScope::Current);
+    add(Selection,uiText("框选控制点"),uiText("空白处左键拖动"),uiText("点"),ShortcutGesture::Box,ShortcutScope::Point);
+    add(Selection,uiText("增选或取消选择"),uiText("Shift + 左键单击"),uiText("点、边、面"),ShortcutGesture::Click,ShortcutScope::PointEdgeFace,"Shift");
+    add(Selection,uiText("追加选择"),uiText("Shift + 左键拖动"),uiText("点、边、面"),ShortcutGesture::Drag,ShortcutScope::PointEdgeFace,"Shift");
+    add(Selection,uiText("查看点、边或面的详情"),uiText("再次单击同一已选对象"),uiText("点、边、面"),ShortcutGesture::Click,ShortcutScope::PointEdgeFace);
+    add(Selection,uiText("移动"),"G",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
+    add(Selection,uiText("缩放"),"S",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
+    add(Selection,uiText("旋转"),"R",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
+    add(Selection,uiText("绕船中旋转"),QStringLiteral("R → R"),uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
+    add(View,uiText("平移视图"),uiText("右键拖动"),uiText("当前视图或型线图窗口"),ShortcutGesture::Pan,ShortcutScope::CurrentOrLines);
+    add(View,uiText("旋转视角"),uiText("Ctrl + 左键拖动"),uiText("透视图"),ShortcutGesture::Rotate,ShortcutScope::Perspective,"Ctrl");
+    add(Tools,uiText("旋转板片"),uiText("Ctrl + 左键拖动"),uiText("板材展开"),ShortcutGesture::Rotate,ShortcutScope::None,"Ctrl");
+    add(View,uiText("缩放视图"),uiText("鼠标滚轮"),uiText("当前视图或型线图窗口"),ShortcutGesture::Wheel,ShortcutScope::CurrentOrLines);
+    add(Tools,uiText("缩放表格"),uiText("Ctrl + 鼠标滚轮"),uiText("计算结果表格"),ShortcutGesture::Wheel,ShortcutScope::None,"Ctrl");
+    add(View,uiText("缩放至全图"),uiText("空白处双击左键"),uiText("当前视图"),ShortcutGesture::DoubleClick,ShortcutScope::Current);
     if(languageShortcut)
         for(const auto& key:languageShortcut->keys())
             add(Window,uiText("切换语言"),key.toString(QKeySequence::NativeText),target(languageShortcut));
     add(Window,uiText("关闭当前窗口"),"Esc",uiText("支持 Esc 关闭的窗口"));
     add(Window,uiText("最大化或还原窗口"),uiText("双击标题栏"),uiText("可最大化的窗口"),ShortcutGesture::TitleBarDoubleClick);
 
-    const std::array<QString,Groups> headings{uiText("船模文件"),uiText("视图"),uiText("窗口")};
-    QList<QPair<int,ShortcutGesturePreview*>> previews;
-    for(int group=0;group<Groups;++group){
-        if(entries[group].isEmpty())continue;
-        int row=table->rowCount();
-        table->insertRow(row);
-        table->setSpan(row,0,1,3);
-        auto* heading=new QTableWidgetItem(headings[group]);
-        heading->setData(Qt::UserRole,"group");
-        table->setItem(row,0,heading);
-        auto* groupLabel=new QLabel(headings[group]);
-        groupLabel->setContentsMargins(10,5,10,5);
-        groupLabel->setStyleSheet("background:#e4eee7;color:#315d50;border-top:1px solid #d2e2d8");
-        auto font=table->font();
-        font.setWeight(QFont::DemiBold);
-        groupLabel->setFont(font);
-        table->setCellWidget(row,0,groupLabel);
+    const std::array<QString, Groups> headings{
+        uiText("文件"), uiText("选取与变换"), uiText("视图"), uiText("工具"), uiText("窗口")
+    };
+    struct Preview {
+        StudioShortcutTable* table;
+        int row;
+        ShortcutGesturePreview* widget;
+    };
+    QList<Preview> previews;
+    for (int group = 0; group < Groups; ++group) {
+        auto* table = new StudioShortcutTable(0, 3);
+        table->setObjectName("ShortcutGuideTable");
+        table->setItemDelegate(new StudioWidgetCellDelegate(table));
+        table->setItemDelegateForColumn(0, new StudioWidgetCellDelegate(table, {}, 0));
+        table->setItemDelegateForColumn(2, new StudioWidgetCellDelegate(table, {}, 2));
+        table->setHorizontalHeaderLabels({uiText("操作"), uiText("按键或手势"), uiText(group == Selection ? "操作对象" : "可用位置")});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionMode(QAbstractItemView::NoSelection);
+        table->setShowGrid(false);
+        table->setWordWrap(true);
+        table->setTextElideMode(Qt::ElideNone);
+        table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+        table->verticalHeader()->hide();
+        table->verticalHeader()->setMinimumSectionSize(36);
+        table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        table->setItemDelegateForColumn(1, new StudioKeycapDelegate(table));
+        applyStudioScrollbars(table);
+        tabs->addTab(table, headings[group]);
         for(const auto& entry:entries[group]){
-            row=table->rowCount();
+            const int row=table->rowCount();
             table->insertRow(row);
             const QStringList cells{entry.description,entry.key,entry.scope};
             for(int col=0;col<3;++col)table->setItem(row,col,new QTableWidgetItem(cells[col]));
-            if(entry.viewScope!=ShortcutViewScope::None)
-                table->setCellWidget(row,2,shortcutViewScopeIcons(entry.viewScope,entry.scope,&dialog));
+            if(entry.scopeIcons!=ShortcutScope::None)
+                table->setCellWidget(row,2,shortcutScopeIcons(entry.scopeIcons,entry.scope,&dialog));
             if(entry.gesture==ShortcutGesture::None)continue;
             auto* gestureCell=new QWidget;
             auto* gestureLayout=new QHBoxLayout(gestureCell);
             gestureLayout->setContentsMargins(12,0,8,0);
             gestureLayout->setSpacing(6);
-            if(entry.ctrl){
-                gestureLayout->addWidget(new StudioKeycap("Ctrl",gestureCell));
+            if(!entry.modifier.isEmpty()){
+                gestureLayout->addWidget(new StudioKeycap(entry.modifier,gestureCell));
                 auto* plus=new QLabel("+",gestureCell);
                 plus->setStyleSheet("color:#688378");gestureLayout->addWidget(plus);
             }
@@ -270,25 +292,25 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
             gestureLayout->addWidget(preview,0,Qt::AlignVCenter);
             gestureCell->setMinimumHeight(preview->height());
             if(entry.gesture!=ShortcutGesture::Wheel){
-                auto* label=new QLabel(entry.ctrl?uiText("左键拖动"):entry.key,gestureCell);
+                auto* label=new QLabel(entry.modifier.isEmpty()?entry.key:
+                    uiText(entry.gesture==ShortcutGesture::Click?"左键单击":"左键拖动"),gestureCell);
                 label->setWordWrap(true);gestureLayout->addWidget(label,1);
             }else gestureLayout->addStretch();
             table->setCellWidget(row,1,gestureCell);
-            table->setItemDelegateForRow(row,new StudioWidgetCellDelegate(table));
-            previews.append({row,preview});
+            previews.append({table,row,preview});
         }
     }
+    if (activeTab) tabs->setCurrentIndex(*activeTab);
     QElapsedTimer elapsed;
     elapsed.start();
     QTimer timer(&dialog);
     QObject::connect(&timer,&QTimer::timeout,&dialog,[&]{
-        for(const auto& [row,preview]:previews)
-            if(table->visualItemRect(table->item(row,1)).intersects(table->viewport()->rect()))
+        const auto* current = tabs->currentWidget();
+        for (const auto& [table, row, preview] : previews)
+            if (table == current && table->visualItemRect(table->item(row, 1)).intersects(table->viewport()->rect()))
                 preview->setElapsed(elapsed.elapsed());
     });
     timer.start(40);
-    table->verticalHeader()->setMinimumSectionSize(36);
-    table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     const bool localLanguage=languageShortcut&&languageShortcut->isEnabled()&&switchLanguage;
     constexpr int languageChanged=2;
     if(localLanguage){
@@ -303,6 +325,7 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         languageShortcut->setEnabled(false);
     }
     const int result=runStudioDialog(dialog);
+    if (activeTab) *activeTab = tabs->currentIndex();
     if(localLanguage)languageShortcut->setEnabled(true);
     return result==languageChanged;
 }

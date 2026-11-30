@@ -225,6 +225,23 @@ void MainWindow::buildStudioShell() {
     auto* edges=group(uiText("边"),"Edge",edgeMenu);auto* faces=group(uiText("面"),"Face",faceMenu);
     auto* points=group(uiText("点"),"Point",pointMenu);
     auto* visibility=group(uiText("视图"),"Observe",visibilityMenu);
+    auto* transformChoices=new QActionGroup(this);
+    struct ToolChoice {HullTransform tool;const char* label;const char* icon;const char* operation;};
+    for(const auto& choice:{ToolChoice{HullTransform::Move,"移动","Move","gizmo_move"},
+                           ToolChoice{HullTransform::Rotate,"旋转","RotateCW","gizmo_rotate"},
+                           ToolChoice{HullTransform::Scale,"缩放","Scale","gizmo_scale"},
+                           ToolChoice{HullTransform::RotateMidship,"绕船中旋转","RotateCW","gizmo_rotate_midship"}}){
+        auto* mode=action(uiText(choice.label),choice.icon,choice.operation);
+        mode->setObjectName(choice.tool==HullTransform::RotateMidship?"StudioTransformRotateMidship":
+                            "StudioTransform"+QString::fromLatin1(choice.icon));
+        bindUiText(mode,"text",choice.label);
+        mode->setCheckable(true);
+        mode->setChecked(choice.tool==HullTransform::Move);
+        transformChoices->addAction(mode);
+        connect(mode,&QAction::triggered,this,[this,tool=choice.tool]{
+            for(auto* view:views_)view->setTransformTool(tool);
+        });
+    }
     auto* choices=new QActionGroup(this);choices->setExclusive(true);
     auto selection=[&](const QString& text,const QString& icon,HullEntity kind) {
         const auto key=kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":kind==HullEntity::Face?"face":kind==HullEntity::Curve?"curve":"flow";
@@ -292,9 +309,8 @@ void MainWindow::buildStudioShell() {
     const QStringList operations{"translate","scale","rotate","extrude","mirror"};
     const QStringList transformNames{uiText("移动所选对象…"),uiText("缩放所选对象…"),uiText("旋转所选对象…"),uiText("挤出所选边…"),uiText("镜像所选面…")};
     const QStringList transformIcons{"Move","Scale","RotateCW","ExtrudeEdge","Mirror"};
-    QList<QAction*> transforms;
     for(int i=0;i<5;++i){auto* a=action(transformNames[i],transformIcons[i],operations[i]);advancedActions_[i]=a;
-        if(i<3)transforms.append(a);else (i==3?edgeMenu:faceMenu)->addAction(a);
+        if(i>=3)(i==3?edgeMenu:faceMenu)->addAction(a);
         connect(a,&QAction::triggered,this,[this,operation=operations[i]]{advancedDialog(operation);});}
     QMenu* checksMenu=nullptr;
     auto* checks=group(uiText("模型检查"),"ModelCheck",checksMenu);
@@ -312,24 +328,9 @@ void MainWindow::buildStudioShell() {
     platesAction_=action(uiText("板材展开"),"Develop","develop_plates");
     connect(platesAction_,&QAction::triggered,this,&MainWindow::openPlates);
     toolsMenu_->addActions({compareModels_,platesAction_});
-    buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,transforms,checksMenu);
+    buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,checksMenu);
     visibilityMenu->addActions({markers,normals,curvature,decreaseCurvature_,increaseCurvature_});
     for(auto* view:views_){
-        view->onPopulateSelectionMenu=[this,transforms](QMenu& menu){
-            if(transformPoints().isEmpty())return false;
-            for(auto* source:transforms){
-                auto* entry=new QAction(&menu);
-                entry->setProperty("operation",source->property("operation"));
-                entry->setProperty("studio_opens_dialog",true);
-                const auto sync=[entry,source]{entry->setText(source->text());entry->setIcon(source->icon());entry->setEnabled(source->isEnabled());};
-                sync();
-                connect(source,&QAction::changed,entry,sync);
-                // Open dialogs after the self-deleting popup finishes mouse dispatch.
-                connect(entry,&QAction::triggered,source,&QAction::trigger,Qt::QueuedConnection);
-                menu.addAction(entry);
-            }
-            return true;
-        };
         view->onPopulateContextMenu=[](QMenu& menu){
             for(auto* item:menu.actions()){
                 const auto operation=item->property("view_operation").toString();
@@ -393,7 +394,8 @@ void MainWindow::buildStudioShell() {
     auto* shortcuts=action(uiText("快捷方式"),"Shortcuts","shortcut_guide");
     shortcuts->setProperty("studio_opens_dialog",true);
     connect(shortcuts,&QAction::triggered,this,[this]{
-        while(showShortcutGuide(this,languageShortcut_,[this]{switchUiLanguage();})){}
+        int activeTab = 0;
+        while(showShortcutGuide(this,languageShortcut_,[this]{switchUiLanguage();},&activeTab)){}
     });
     bar->addGroup({menu,selectionModes,points,edges,faces,visibility,checks,tools,calculations},QColor(237,244,248));
     bar->addGroup({project_,sections,lines},QColor(248,243,232));
@@ -492,8 +494,7 @@ void MainWindow::selectEntities(HullEntity kind,QSet<fs::EntityId> selected) {
     selectionKind_=kind;if(!selection_.isEmpty())selectPoints({});
     entitySelection_.clear();
     for(auto* view:views_){
-        if(view->selectionKind()!=kind){view->setSelectedEntities({});continue;}
-        view->setSelectedEntities(selected);entitySelection_.unite(view->selectedEntities());
+        view->setSelectedEntities(kind,selected);entitySelection_.unite(view->selectedEntities());
     }
     updateState();
     QStringList identity;auto ids=entitySelection_.values();std::sort(ids.begin(),ids.end());for(auto id:ids)identity.append(QString::number(id));

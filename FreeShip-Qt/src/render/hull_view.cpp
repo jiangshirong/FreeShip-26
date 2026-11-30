@@ -1,6 +1,7 @@
 #include "app/ui_language.h"
 #include "app/math_notation.h"
 #include "hull_view.h"
+#include "viewport_camera.h"
 #include "station_plane_editor.h"
 #include "text_style.h"
 #include "underwater_color.h"
@@ -25,8 +26,10 @@
 #include <QMenu>
 #include <QElapsedTimer>
 #include <QFocusEvent>
+#include <QGridLayout>
 #include <QHash>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QApplication>
@@ -34,7 +37,10 @@
 #include <QSet>
 #include <QShortcut>
 #include <QToolButton>
+#include <QSignalBlocker>
 #include <QWheelEvent>
+#include <utility>
+#include <QVarLengthArray>
 #include <QAbstractAnimation>
 #ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
@@ -50,6 +56,9 @@
 #include <tuple>
 
 namespace {
+constexpr bool isRotationTransform(HullTransform tool){
+    return tool==HullTransform::Rotate||tool==HullTransform::RotateMidship;
+}
 struct DisplayModeEntry { const char* key; const char* text; const char* icon; HullShade shade=HullShade::Flat; };
 constexpr DisplayModeEntry displayModes[]{
     {"wireframe","线框","Wireframe"}, {"fill","填色","FillColor"},
@@ -64,7 +73,7 @@ const DisplayModeEntry* displayModeEntry(const QString& key){
 }
 // Rasterize the union of round-ended segments into an 8-bit coverage mask. Work
 // across the narrow stroke, even for a long diagonal. All positions are physical pixels.
-static void shellStroke(QImage& mask,QPointF a,QPointF b,double radius){
+static void shellStroke(QImage& mask,QPointF a,QPointF b,double radius,QImage* inner=nullptr,double innerRadius=0.){
     const double margin=radius+.5;const bool steep=std::abs(b.y()-a.y())>std::abs(b.x()-a.x());
     if(steep){a={a.y(),a.x()};b={b.y(),b.x()};}if(a.x()>b.x())std::swap(a,b);
     const int width=steep?mask.height():mask.width(),height=steep?mask.width():mask.height();
@@ -73,11 +82,20 @@ static void shellStroke(QImage& mask,QPointF a,QPointF b,double radius){
     const double length2=dx*dx+dy*dy,inv=length2>0?1./length2:0;
     const int lo=int(std::clamp(std::floor(a.x()-margin),0.,double(width))),hi=int(std::clamp(std::ceil(b.x()+margin),0.,double(width)));
     auto* base=mask.bits();const auto stride=mask.bytesPerLine();
+    auto* innerPixels=inner?inner->bits():nullptr;
+    const double innerMargin=innerRadius+.5;
     for(int x=lo;x<hi;++x){const double rx=x+.5-a.x(),cy=a.y()+std::clamp(rx,0.,dx)*slope;
         const int y0=int(std::clamp(std::floor(cy-band),0.,double(height))),y1=int(std::clamp(std::ceil(cy+band),0.,double(height)));
         for(int y=y0;y<y1;++y){const double ry=y+.5-a.y(),t=std::clamp((rx*dx+ry*dy)*inv,0.,1.);
             const double ex=rx-t*dx,ey=ry-t*dy,dd=ex*ex+ey*ey;if(dd>=margin*margin)continue;
-            auto& v=base[steep?x*stride+y:y*stride+x];v=std::max(v,uchar(std::min(1.,margin-std::sqrt(dd))*255+.5));}}
+            const auto index=steep?x*stride+y:y*stride+x;
+            const double distance=std::sqrt(dd);
+            auto& v=base[index];v=std::max(v,uchar(std::min(1.,margin-distance)*255+.5));
+            if(innerPixels&&distance<innerMargin){
+                auto& ink=innerPixels[index];ink=std::max(ink,uchar(std::min(1.,innerMargin-distance)*255+.5));
+            }
+        }
+    }
 }
 const QColor controlSelectionInk("#1455B0");
 const QColor controlSelectionKeyline("#F6FAFF");
@@ -236,6 +254,7 @@ struct DisplayData {
     mutable std::optional<QVector<DisplayFace>> emptyCells;
     QVector<fs::presentation::Segment> surfaceCreases, mirroredSurfaceCreases;
     QHash<fs::EntityId, int> pointIndices;
+    QHash<fs::EntityId, qsizetype> faceIndices;
 
     mutable QHash<quint64,QVector<fs::presentation::CombPoint>> combs;
     mutable QHash<fs::EntityId,QVector<fs::presentation::CombPoint>> curveCombs;
@@ -516,6 +535,7 @@ std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSn
         const auto* layer=layers.value(face.layer,nullptr);if(!visibleLayer(layer) || hidden.contains(layer->id))continue;
         DisplayFace item{face.id,{},bothSides&&layer->symmetric};
         for(auto id:face.points)item.points.append(result->pointIndices.value(id));
+        result->faceIndices.insert(item.id,result->faces.size());
         result->faces.append(std::move(item));
     }
     if (!hasBounds) { mesh.minimum={-0.5,-0.5,-0.5};mesh.maximum={0.5,0.5,0.5}; }
@@ -569,12 +589,10 @@ struct DragRasterCamera {
         const double w=perspective?std::max(1e-6,1-dot(r,depth)/(extent*distanceFactor)):1.;
         return (offset+QPointF(dot(r,right),-dot(r,up))*(scale/w))*key.dpr+key.phase;
     }
-    QPainterPath projectCurve(const QVector<fs::presentation::Cubic>& world,bool symmetric)const{
+    QPainterPath projectCurve(const QVector<fs::presentation::Cubic>& world,bool reflected=false)const{
         using namespace fs::presentation;
         const auto spans=split?splitBodyCubics(world,splitX):world;
-        auto path=projectCubics(spans,[this](auto p){return point(p);},perspective);
-        if(symmetric&&mirror)path.addPath(projectCubics(spans,[this](auto p){return point(mirrored(p));},perspective));
-        return path;
+        return projectCubics(spans,[this,reflected](auto p){return point(reflected?mirrored(p):p);},perspective);
     }
 };
 QThreadPool& resizeRenderPool(){
@@ -597,12 +615,19 @@ QVector<QLineF> projectCreases(const QVector<fs::presentation::Segment>& creases
 }
 QPen dragOriginalPen(){QPen pen(QColor(150,100,67,205),1.6,Qt::DashLine,Qt::RoundCap);pen.setDashPattern({4.,4.});return pen;}
 QPen dragCurrentPen(){return QPen(QColor(19,115,107),2.,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);}
+QPen mirrorNetPen(){return QPen(QColor(91,112,127,145),.8,Qt::DashLine);}
+QPen dragMirroredCurrentPen(){auto pen=dragCurrentPen();pen.setWidthF(1.35);pen.setStyle(Qt::DashLine);return pen;}
+void strokeDragPaths(QPainter& painter,const QPen& pen,const QVector<QPainterPath>& paths){
+    painter.setPen(pen);
+    for(const auto& path:paths)painter.drawPath(path);
+}
 }
 struct HullView::DragShellRaster {
     DragShell source;
     DragRasterKey key;
     QImage context,current,original;
     QVector<QPainterPath> contextPaths,currentPaths,originalPaths;
+    QVector<QPainterPath> mirroredContextPaths,mirroredCurrentPaths;
     QSet<QPair<fs::EntityId,fs::EntityId>> edges;
     QJsonObject timings;
     bool complete()const{return !context.isNull()&&!current.isNull()&&!original.isNull();}
@@ -622,21 +647,24 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
     QElapsedTimer stage;
     if(timed)stage.start();
     const auto mark=[&](const char* name){if(timed){frame->timings.insert(QLatin1String(name),stage.nsecsElapsed()/1e6);stage.start();}};
-    const bool sameView=raster&&previous&&previous->complete()&&previous->key==key&&previous->source->size()==shell->size();
+    const auto& edges=shell->edges;
+    const bool sameView=raster&&previous&&previous->complete()&&previous->key==key&&
+        previous->source->fullContext==shell->fullContext&&previous->source->edges.size()==edges.size();
     bool keep[3]={sameView,sameView,sameView};
     // A speculative image holds its original cubic arrays alive. Check the
     // exact gesture edge set and identity of the focused, immutable curves.
-    bool usePrepared=raster&&prepared&&!prepared->original.isNull()&&prepared->key==key&&prepared->source->size()==shell->size();
-    if(!originalOnly)frame->edges.reserve(shell->size());
-    for(qsizetype i=0;!originalOnly&&i<shell->size();++i){
-        const auto& e=shell->at(i);frame->edges.insert({std::min(e.a,e.b),std::max(e.a,e.b)});
+    bool usePrepared=raster&&prepared&&!prepared->original.isNull()&&prepared->key==key&&prepared->source->edges.size()==edges.size();
+    if(!originalOnly&&shell->fullContext)frame->edges.reserve(edges.size());
+    for(qsizetype i=0;!originalOnly&&i<edges.size();++i){
+        const auto& e=edges.at(i);
+        if(shell->fullContext)frame->edges.insert({std::min(e.a,e.b),std::max(e.a,e.b)});
         if(usePrepared){
-            const auto& saved=prepared->source->at(i);
+            const auto& saved=prepared->source->edges.at(i);
             usePrepared=e.a==saved.a&&e.b==saved.b&&e.context==saved.context&&
                 (e.context||(e.symmetric==saved.symmetric&&e.beforeCubics.constData()==saved.beforeCubics.constData()));
         }
         if(!keep[0]&&!keep[1]&&!keep[2])continue;
-        const auto& old=previous->source->at(i);
+        const auto& old=previous->source->edges.at(i);
         if(e.context!=old.context||e.symmetric!=old.symmetric){std::fill_n(keep,3,false);continue;}
         keep[e.context?0:1]&=e.afterCubics.constData()==old.afterCubics.constData();
         if(!e.context)keep[2]&=e.beforeCubics.constData()==old.beforeCubics.constData();
@@ -650,6 +678,10 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
     mark("shell_cache_check_ms");
     auto bake=[&](int layer,QImage& image,QVector<QPainterPath>& fallback){if(keep[layer]&&!image.isNull())return;
         image=raster?QImage(shellPixels,QImage::Format_ARGB32_Premultiplied):QImage{};
+        if(layer==0&&!shell->fullContext){
+            if(!image.isNull()){image.setDevicePixelRatio(dpr);image.fill(Qt::transparent);}
+            return;
+        }
         if(layer==1&&!image.isNull()){
             // The current trace is opaque and solid: stroke all projected edges once
             // into one coverage buffer rather than constructing a QPainter stroker for each.
@@ -659,10 +691,9 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
                 // In diagnostic mode batch the same segments before stroking, so
                 // timing calls do not perturb each individual cubic or pixel.
                 QVector<QLineF> strokes;
-                if(timed)strokes.reserve(shell->size()*4);
-                for(const auto& e:*shell){if(e.context)continue;const auto cubics=camera.split?splitBodyCubics(e.afterCubics,camera.splitX):e.afterCubics;
-                    for(bool mirror:{false,true}){if(mirror&&(!e.symmetric||!camera.mirror))continue;
-                        auto projectKnot=[&](fs::Vec3 p){return camera.physicalPoint(mirror?mirrored(p):p,key);};
+                if(timed)strokes.reserve(edges.size()*4);
+                for(const auto& e:edges){if(e.context)continue;const auto cubics=camera.split?splitBodyCubics(e.afterCubics,camera.splitX):e.afterCubics;
+                        auto projectKnot=[&](fs::Vec3 p){return camera.physicalPoint(p,key);};
                         auto mid=[](fs::Vec3 a,fs::Vec3 b){return fs::Vec3{(a.x+b.x)*.5,(a.y+b.y)*.5,(a.z+b.z)*.5};};
                         auto strokeCubic=[&](auto&& self,const fs::presentation::Cubic& c,QPointF a,QPointF b,int depth)->void{
                             const auto ab=b-a;const double len=QPointF::dotProduct(ab,ab);
@@ -674,7 +705,7 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
                             auto x=mid(c[0],c[1]),y=mid(c[1],c[2]),z=mid(c[2],c[3]),l=mid(x,y),r=mid(y,z),m=mid(l,r);auto pm=projectKnot(m);
                             self(self,{c[0],x,l,m},a,pm,depth+1);self(self,{m,r,z,c[3]},pm,b,depth+1);
                         };
-                        for(const auto& c:cubics)strokeCubic(strokeCubic,c,projectKnot(c[0]),projectKnot(c[3]),0);}}
+                        for(const auto& c:cubics)strokeCubic(strokeCubic,c,projectKnot(c[0]),projectKnot(c[3]),0);}
 
                 mark("shell_projection_ms");
                 if(timed)for(const auto& line:std::as_const(strokes))shellStroke(mask,line.p1(),line.p2(),dpr);
@@ -682,19 +713,40 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
                 if(timed)frame->timings.insert("segments",strokes.size());
                 QRgb table[256];for(int a=0;a<256;++a)table[a]=qPremultiply(qRgba(19,115,107,a));
                 for(int y=0;y<image.height();++y){auto* dst=reinterpret_cast<QRgb*>(image.scanLine(y));const auto* src=mask.constScanLine(y);for(int x=0;x<image.width();++x)dst[x]=table[src[x]];}
-                image.setDevicePixelRatio(dpr);return;
+                image.setDevicePixelRatio(dpr);
+                if(camera.mirror){
+                    QPainter ink(&image);ink.setRenderHint(QPainter::Antialiasing);ink.translate(phase/dpr);
+                    ink.setPen(dragMirroredCurrentPen());
+                    for(const auto& e:edges)if(!e.context&&e.symmetric)
+                        ink.drawPath(camera.projectCurve(e.afterCubics,true));
+                }
+                return;
             }
         }
-        QVector<QPainterPath> paths;paths.reserve(shell->size());
-        for(const auto& e:*shell){
+        QVector<QPainterPath> paths,mirrors;
+        paths.reserve(edges.size());
+        for(const auto& e:edges){
             if(stopped())return;
-            if(e.context==(layer==0))paths.append(camera.projectCurve(layer==2?e.beforeCubics:e.afterCubics,e.symmetric));
+            if(e.context!=(layer==0))continue;
+            const auto& cubics=layer==2?e.beforeCubics:e.afterCubics;
+            paths.append(camera.projectCurve(cubics));
+            if(camera.mirror&&e.symmetric){
+                auto reflected=camera.projectCurve(cubics,true);
+                // Both poses of the original trace already use the same dashed pen.
+                (layer==2?paths:mirrors).append(std::move(reflected));
+            }
         }
-        if(image.isNull()){fallback+=paths;return;}
+        if(image.isNull()){
+            fallback=std::move(paths);
+            if(layer==0)frame->mirroredContextPaths=std::move(mirrors);
+            else if(layer==1)frame->mirroredCurrentPaths=std::move(mirrors);
+            return;
+        }
         image.setDevicePixelRatio(dpr);image.fill(Qt::transparent);QPainter ink(&image);ink.setRenderHint(QPainter::Antialiasing);ink.translate(phase/dpr);
         auto stroke=[&](QPen pen){ink.setPen(pen);for(const auto& p:paths){if(stopped())return;ink.drawPath(p);}};
-        if(layer==0){stroke(QPen(QColor(255,255,255,155),2.4));stroke(QPen(QColor(79,100,118),1.25));}
+        if(layer==0){stroke(QPen(QColor(255,255,255,155),2.4));stroke(QPen(QColor(79,100,118),1.25));strokeDragPaths(ink,mirrorNetPen(),mirrors);}
         else stroke(layer==1?current:original);
+        if(layer==1)strokeDragPaths(ink,dragMirroredCurrentPen(),mirrors);
     };
     if(!originalOnly){
         bake(0,frame->context,frame->contextPaths);mark("context_layer_ms");
@@ -713,7 +765,7 @@ struct HullView::State {
     HullProjection projection=HullProjection::Profile;
     fs::EntityId selected=0;
     QSet<fs::EntityId> selection;
-    HullEntity kind=HullEntity::Point, globalKind=HullEntity::Point;
+    HullEntity kind=HullEntity::Point, globalKind=HullEntity::Point, entityKind=HullEntity::Point;
     QSet<fs::EntityId> entities, entityPoints;
     struct EdgeSelectionLayer {
         std::weak_ptr<const DisplayData> source;
@@ -722,7 +774,7 @@ struct HullView::State {
         QImage pixels;
     };
     mutable EdgeSelectionLayer edgeSelectionLayer;
-    const QSet<fs::EntityId>& transformPoints()const{return kind==HullEntity::Point?selection:entityPoints;}
+    const QSet<fs::EntityId>& transformPoints()const{return entities.isEmpty()?selection:entityPoints;}
     QString plateDiagnosticDocument;
     quint64 plateDiagnosticRevision=0;
     QVector<QVector<fs::Vec3>> plateDiagnosticFaces;
@@ -841,6 +893,10 @@ struct HullView::State {
     } viewFrame;
     bool dividerDragging=false,shadedDividerDragging=false;
     bool denseResizePreview()const{return display&&display->faces.size()>=2048;}
+    bool wantsDividerPreview() const {
+        return denseResizePreview() ||
+               (inspection == Inspection::Faces && display && !display->faces.isEmpty());
+    }
     // Resize is delivered to the four widgets before their paints. Paint independent
     // section layers concurrently, in the exact new camera, not a stretched old image.
     struct ResizeLayer {
@@ -926,7 +982,7 @@ struct HullView::State {
                         return std::any_of(lines.begin(),lines.end(),[](const auto& line){return line.length()>=1.;});
                     };
                     result.netVisible=containsLine(edges)||containsLine(mirrors);
-                    painter.setPen(QPen(QColor(91,112,127,145),0.8,Qt::DashLine));painter.drawLines(mirrors);
+                    painter.setPen(mirrorNetPen());painter.drawLines(mirrors);
                     painter.setPen(QPen(edgeColor,1.3));painter.drawLines(edges);
                 });
                 return result;
@@ -1048,6 +1104,27 @@ struct HullView::State {
 
     fs::Vec3 dragDelta;
     bool precise=false,soft=false,fromHandle=false;int axis=0,hoverAxis=0;
+    HullTransform transformTool=HullTransform::Move,dragTool=HullTransform::Move;
+    std::array<double,3> axisDeltas{},rotationSin{},rotationCos{};
+    std::array<double,3> transformDeltas()const{
+        return dragTool==HullTransform::Move?std::array{dragDelta.x,dragDelta.y,dragDelta.z}:axisDeltas;
+    }
+    struct TransformEditor {
+        struct Readout { HullTransform tool; std::array<double,3> deltas; quint64 sourceRevision; };
+        QFrame* panel=nullptr;
+        std::array<QDoubleSpinBox*,3> fields{};
+        std::array<QLabel*,3> units{};
+        std::optional<Readout> lastDrag;
+        bool suppressRightMenu=false;
+    } transformEditor;
+    void rememberTransformDrag(){
+        transformEditor.lastDrag=TransformEditor::Readout{dragTool,transformDeltas(),committedSnapshot->revision};
+    }
+    bool transformEditorContains(const QWidget* widget)const{
+        if(transformEditor.panel)for(auto* at=widget;at;at=at->parentWidget())
+            if(at==transformEditor.panel)return true;
+        return false;
+    }
     QString digits;double radius=0;fs::Vec3 pivot;QHash<fs::EntityId,double> weights;
     QPointF axisVector(int a,fs::Vec3 at) const {
         const double h=std::max(1e-8,cameraExtent*1e-6);auto p=controlPosition(at),q=p;
@@ -1146,8 +1223,7 @@ struct HullView::State {
                     auto a=polygon.back()*dpr+key.phase;
                     for(const auto& vertex:polygon){
                         const auto b=vertex*dpr+key.phase;
-                        shellStroke(layer.border,a,b,(controlFaceSelectionWidth+1.8)*dpr/2);
-                        shellStroke(layer.ink,a,b,controlFaceSelectionWidth*dpr/2);
+                        shellStroke(layer.border,a,b,(controlFaceSelectionWidth+1.8)*dpr/2,&layer.ink,controlFaceSelectionWidth*dpr/2);
                         a=b;
                     }
                 }
@@ -1161,6 +1237,16 @@ struct HullView::State {
         return true;
     }
     QString blockedReason;
+    struct {
+        QSet<int> keys;
+        QTimer pulse,settle;
+        fs::Vec3 delta;
+        bool initialPulse=false,preview=false;
+        std::optional<quint64> awaitingRevision;
+        double metres=.01;
+        QFrame* editor=nullptr;
+        QDoubleSpinBox* field=nullptr;
+    } nudge;
     bool moved=false,lastRightDragged=false;
     bool contextMenuOnRelease=false;
     bool splitBody()const{return snapshot&&!snapshot->bothSides&&projection==HullProjection::Body;}
@@ -1231,8 +1317,7 @@ struct HullView::State {
                 inkMask.fill(0);
                 for(const auto& line:lines){
                     const auto a=line.p1()*dpr+key.phase,b=line.p2()*dpr+key.phase;
-                    shellStroke(border,a,b,keyline.widthF()*dpr/2);
-                    shellStroke(inkMask,a,b,ink.widthF()*dpr/2);
+                    shellStroke(border,a,b,keyline.widthF()*dpr/2,&inkMask,ink.widthF()*dpr/2);
                 }
                 pixels=selectionStrokeImage(border,inkMask,dpr);
             }
@@ -1266,7 +1351,7 @@ struct HullView::State {
             }
         }
     }
-    QVector<FacePatch> projectFacePatches(bool final)const{
+    QVector<FacePatch> projectFacePatches(bool final,const QRectF* clip=nullptr)const{
         QVector<Projected> pixels,reflected;
         projectInspectionPoints(final,pixels,reflected);
         QVector<FacePatch> patches;
@@ -1277,14 +1362,22 @@ struct HullView::State {
             patch.empty=empty;
             patch.id=id;
             patch.mirror=mirror;
-            patch.polygon.reserve(vertices.size());
+            QVarLengthArray<QPointF,8> polygon;
+            polygon.reserve(vertices.size());
+            double left=std::numeric_limits<double>::infinity(),top=left,right=-left,bottom=-left;
             for(const auto& vertex:vertices){
                 const auto projected=projectVertex(vertex);
-                patch.polygon.append(projected.pixel);
+                const auto p=projected.pixel;
+                polygon.append(p);
+                left=std::min(left,p.x());right=std::max(right,p.x());
+                top=std::min(top,p.y());bottom=std::max(bottom,p.y());
                 patch.depth+=projected.depth;
             }
+            patch.bounds=QRectF(QPointF(left,top),QPointF(right,bottom)).adjusted(-2,-2,2,2);
+            if(clip&&!clip->intersects(patch.bounds))return;
+            patch.polygon.reserve(polygon.size());
+            for(auto p:polygon)patch.polygon.append(p);
             patch.depth/=vertices.size();
-            patch.bounds=patch.polygon.boundingRect().adjusted(-2,-2,2,2);
             patches.append(std::move(patch));
         };
         auto appendFace=[&](const DisplayFace& face,bool empty){
@@ -1349,11 +1442,11 @@ struct HullView::State {
     using FaceTileCache=PanTileCache<FacePatch>;
     mutable FaceTileCache faceTiles,selectedFaceTiles;
     mutable QSet<fs::EntityId> tiledFaceSelection;
-    struct NormalStroke {QLineF line;QRectF bounds;};
-    mutable PanTileCache<NormalStroke> normalTiles;
+    struct LineStroke {QLineF line;QRectF bounds;};
+    mutable PanTileCache<LineStroke> normalTiles, inspectionControlTiles;
     mutable std::weak_ptr<const fs::ModelSnapshot> normalTileSnapshot;
     mutable QSet<fs::EntityId> tiledNormalSelection;
-    mutable quint64 faceProjectionBuilds=0;
+    mutable quint64 faceProjectionBuilds=0, inspectionControlProjectionBuilds=0;
     static QColor faceFill(){return QColor(181,215,221);}
     static QColor faceStroke(){return QColor(53,86,100);}
     static void paintFacePatch(QPainter& painter,const FacePatch& patch){
@@ -1396,15 +1489,39 @@ struct HullView::State {
                 if(bounds.intersects(patch.bounds))paintFacePatch(target,patch);
         });
     }
+    void drawLineTiles(QPainter& painter,QRect viewport,qreal dpr,PanTileCache<LineStroke>& cache,
+                       const QPen& pen)const{
+        drawPanTiles(painter,viewport,dpr,cache,[&](QPainter& target,const QRectF& bounds){
+            QVector<QLineF> lines;
+            for(const auto& stroke:std::as_const(cache.patches))
+                if(bounds.intersects(stroke.bounds))lines.append(stroke.line);
+            target.setPen(pen);
+            target.drawLines(lines);
+        });
+    }
     template<class Visitor>
-    void visitSelectedFacePolygons(const QSet<fs::EntityId>& ids,Visitor visit)const{
-        for(const auto& face:display->faces)if(ids.contains(face.id))
+    void visitSelectedFacePolygons(const QSet<fs::EntityId>& ids,Visitor visit,const QRectF* clip=nullptr)const{
+        const auto projectFace=[&](const DisplayFace& face){
             for(const auto& part:faceParts(face)){
                 QPolygonF polygon;
                 polygon.reserve(part.size());
                 for(const auto& point:part)polygon.append(projectPoint(point).pixel);
-                if(!polygon.isEmpty())visit(std::move(polygon));
+                if(!polygon.isEmpty()&&(!clip||clip->intersects(polygon.boundingRect().adjusted(-4,-4,4,4))))
+                    visit(std::move(polygon));
             }
+        };
+        if(ids.size()>=display->faces.size()/4){
+            for(const auto& face:display->faces)if(ids.contains(face.id))projectFace(face);
+            return;
+        }
+        QVarLengthArray<qsizetype,16> ordered;
+        ordered.reserve(ids.size());
+        for(auto id:ids){
+            const auto at=display->faceIndices.constFind(id);
+            if(at!=display->faceIndices.cend())ordered.append(*at);
+        }
+        std::sort(ordered.begin(),ordered.end());
+        for(auto at:ordered)projectFace(display->faces[at]);
     }
     template<class Polygons>
     static void paintSelectedFaces(QPainter& painter,Polygons polygons){
@@ -1419,13 +1536,37 @@ struct HullView::State {
         painter.strokePath(outline,controlSelectionPen(controlSelectionKeyline,controlFaceSelectionWidth+1.8));
         painter.strokePath(outline,controlSelectionPen(controlSelectionInk,controlFaceSelectionWidth));
     }
+    template<class Polygons>
+    static void paintFaceSelectionMask(QPainter& painter,const QRectF& bounds,qreal dpr,Polygons polygons){
+        const QSize size(qCeil(bounds.width()*dpr),qCeil(bounds.height()*dpr));
+        QImage border(size,QImage::Format_Grayscale8),ink(size,QImage::Format_Grayscale8);
+        if(border.isNull()||ink.isNull()){
+            paintSelectedFaces(painter,polygons);
+            return;
+        }
+        border.fill(0);
+        ink.fill(0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(controlFaceSelectionFill);
+        polygons([&](const QPolygonF& polygon){
+            painter.drawPolygon(polygon);
+            auto a=(polygon.back()-bounds.topLeft())*dpr;
+            for(const auto& vertex:polygon){
+                const auto b=(vertex-bounds.topLeft())*dpr;
+                shellStroke(border,a,b,(controlFaceSelectionWidth+1.8)*dpr/2,&ink,controlFaceSelectionWidth*dpr/2);
+                a=b;
+            }
+        });
+        painter.drawImage(bounds.topLeft(),selectionStrokeImage(border,ink,dpr));
+    }
     void drawSelectedFaces(QPainter& painter,const QSet<fs::EntityId>& ids,bool final,bool stroking,
                            QRect viewport,qreal dpr)const{
         const auto paintDirect=[&](const auto& selection){
-            paintSelectedFaces(painter,[&](auto emitPolygon){visitSelectedFacePolygons(selection,emitPolygon);});
+            const QRectF clip(viewport);
+            paintSelectedFaces(painter,[&](auto emitPolygon){visitSelectedFacePolygons(selection,emitPolygon,final?nullptr:&clip);});
         };
         if(!final&&stroking){
-            if(strokeAdditive&&!entities.isEmpty()&&!strokeFaceParts.isEmpty()){
+            if(strokeAdditive&&entityKind==HullEntity::Face&&!entities.isEmpty()&&!strokeFaceParts.isEmpty()){
                 // The existing selection already has its own cached ink.
                 // Only the additional faces belong to this gesture's raster.
                 drawSelectedFaces(painter,entities,false,false,viewport,dpr);
@@ -1437,7 +1578,24 @@ struct HullView::State {
         }
         const bool live=stroking||gesture==Gesture::Move||gesture==Gesture::Rotate||
                         cameraMotion.active||!pendingPointPositions.isEmpty();
-        if(final||live||ids.size()<tiledFaceThreshold){
+        if(!final&&live&&!stroking&&ids.size()>=tiledFaceThreshold&&
+           double(viewport.width())*viewport.height()*dpr*dpr<=16e6){
+            const QRectF clip(viewport);
+            QVector<QPolygonF> polygons;
+            QRectF extent;
+            visitSelectedFacePolygons(ids,[&](QPolygonF polygon){
+                extent|=polygon.boundingRect().adjusted(-3,-3,3,3);
+                polygons.append(std::move(polygon));
+            },&clip);
+            const auto area=extent.intersected(clip);
+            if(area.isEmpty())return;
+            const QRect pixels=QRectF(area.topLeft()*dpr,area.size()*dpr).toAlignedRect();
+            paintFaceSelectionMask(painter,QRectF(QPointF(pixels.topLeft())/dpr,QSizeF(pixels.size())/dpr),dpr,[&](auto emitPolygon){
+                for(const auto& polygon:std::as_const(polygons))emitPolygon(polygon);
+            });
+            return;
+        }
+        if(final||live){
             paintDirect(ids);
             return;
         }
@@ -1456,30 +1614,10 @@ struct HullView::State {
             tiledFaceSelection=ids;
         }
         drawPanTiles(painter,viewport,dpr,cache,[&](QPainter& target,const QRectF& bounds){
-            const QSize size(qRound(bounds.width()*dpr),qRound(bounds.height()*dpr));
-            QImage border(size,QImage::Format_Grayscale8),ink(size,QImage::Format_Grayscale8);
-            if(border.isNull()||ink.isNull()){
-                paintSelectedFaces(target,[&](auto emitPolygon){
-                    for(const auto& patch:std::as_const(cache.patches))
-                        if(bounds.intersects(patch.bounds))emitPolygon(patch.polygon);
-                });
-                return;
-            }
-            border.fill(0);
-            ink.fill(0);
-            target.setPen(Qt::NoPen);
-            target.setBrush(controlFaceSelectionFill);
-            for(const auto& patch:std::as_const(cache.patches))if(bounds.intersects(patch.bounds)){
-                target.drawPolygon(patch.polygon);
-                auto a=(patch.polygon.back()-bounds.topLeft())*dpr;
-                for(const auto& vertex:patch.polygon){
-                    const auto b=(vertex-bounds.topLeft())*dpr;
-                    shellStroke(border,a,b,(controlFaceSelectionWidth+1.8)*dpr/2);
-                    shellStroke(ink,a,b,controlFaceSelectionWidth*dpr/2);
-                    a=b;
-                }
-            }
-            target.drawImage(bounds.topLeft(),selectionStrokeImage(border,ink,dpr));
+            paintFaceSelectionMask(target,bounds,dpr,[&](auto emitPolygon){
+                for(const auto& patch:std::as_const(cache.patches))
+                    if(bounds.intersects(patch.bounds))emitPolygon(patch.polygon);
+            });
         });
     }
     template<class Visitor>
@@ -1521,7 +1659,7 @@ struct HullView::State {
         auto& cache=normalTiles;
         if(cache.display.lock()!=display||normalTileSnapshot.lock()!=snapshot||cache.camera!=cameraRevision||
            cache.dpr!=dpr||tiledNormalSelection!=entities){
-            QVector<NormalStroke> strokes;
+            QVector<LineStroke> strokes;
             visitSelectedNormalStrokes([&](const QLineF& line){
                 strokes.append({line,QRectF(line.p1(),line.p2()).normalized().adjusted(-1,-1,1,1)});
             });
@@ -1529,13 +1667,7 @@ struct HullView::State {
             normalTileSnapshot=snapshot;
             tiledNormalSelection=entities;
         }
-        drawPanTiles(painter,viewport,dpr,cache,[&](QPainter& target,const QRectF& bounds){
-            QVector<QLineF> lines;
-            for(const auto& stroke:std::as_const(cache.patches))
-                if(bounds.intersects(stroke.bounds))lines.append(stroke.line);
-            target.setPen(pen);
-            target.drawLines(lines);
-        });
+        drawLineTiles(painter,viewport,dpr,cache,pen);
     }
     struct InspectionLayer {
         QPixmap pixels;
@@ -1546,19 +1678,22 @@ struct HullView::State {
         std::array<bool,4> sections{};
         QFont font;
         QString language;
+        QRect legendBounds;
     };
     mutable InspectionLayer inspectionLayer;
+    mutable QRect legendBounds;
     QRect inspectionCornerButton;
     Qt::Corner inspectionCorner=Qt::BottomLeftCorner;
     void paintInspection(QPainter& painter,QRect viewport,qreal dpr,bool final)const{
         const bool liveMove=gesture==Gesture::Move && moved;
-        if(final || liveMove || !pendingPointPositions.isEmpty() || previewSections){
-            drawInspection(painter,viewport,final);
+        if(final || liveMove || !pendingPointPositions.isEmpty() || (inspection!=Inspection::Faces&&previewSections)){
+            const auto bounds=drawInspection(painter,viewport,final);
+            if(!final)legendBounds=bounds;
             return;
         }
         if(inspection==Inspection::Faces){
             drawFaceTiles(painter,viewport,dpr);
-            drawInspection(painter,viewport,false,true);
+            legendBounds=drawInspection(painter,viewport,false,true);
             return;
         }
         auto& layer=inspectionLayer;
@@ -1566,16 +1701,17 @@ struct HullView::State {
         if(layer.pixels.size()!=size || layer.pixels.devicePixelRatio()!=dpr ||
            layer.display.lock()!=display || layer.model.lock()!=snapshot || layer.camera!=cameraRevision ||
            layer.mode!=inspection || layer.sections!=sectionVisible || layer.font!=painter.font() || layer.language!=uiLanguage()){
-            layer={QPixmap(size),display,snapshot,inspection,cameraRevision,sectionVisible,painter.font(),uiLanguage()};
+            layer={QPixmap(size),display,snapshot,inspection,cameraRevision,sectionVisible,painter.font(),uiLanguage(),{}};
             layer.pixels.setDevicePixelRatio(dpr);
             layer.pixels.fill(Qt::transparent);
             QPainter target(&layer.pixels);
             target.setFont(layer.font);
-            drawInspection(target,viewport,false);
+            layer.legendBounds=drawInspection(target,viewport,false);
         }
+        legendBounds=layer.legendBounds;
         painter.drawPixmap(viewport.topLeft(),layer.pixels);
     }
-    void drawInspection(QPainter& painter,QRect viewport,bool final,bool legendOnly=false)const{
+    QRect drawInspection(QPainter& painter,QRect viewport,bool final,bool legendOnly=false)const{
         struct Key {const char* text;QColor color;Qt::PenStyle style=Qt::SolidLine;};
         static const Key keys[]={{"已有控制面",faceFill()},{"内部边",QColor("#82929a")},{"边界边",QColor("#14699e")},
             {"无面边",QColor("#a12677"),Qt::DotLine},{"多面共边",QColor("#ba2735"),Qt::DashDotLine},{"折痕",QColor("#ac4a00"),Qt::DashLine},
@@ -1592,7 +1728,8 @@ struct HullView::State {
             used[13]=!emptyControlCells(*display).isEmpty();
             if(!legendOnly){
                 painter.setPen(QPen(faceBorder,1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-                for(const auto& patch:projectFacePatches(final))paintFacePatch(painter,patch);
+                const QRectF clip(viewport);
+                for(const auto& patch:projectFacePatches(final,final?nullptr:&clip))paintFacePatch(painter,patch);
             }
         }else{
         QVector<Projected> pixels,reflected;
@@ -1621,7 +1758,7 @@ struct HullView::State {
         for(int k=0;k<int(std::size(keys));++k)if(used[k])
             items.append({uiText(keys[k].text),keys[k].color,faces?0.:widths[k],keys[k].style});
         painter.restore();
-        drawLegend(painter,viewport,final,items);
+        return drawLegend(painter,viewport,final,items);
     }
     struct LegendKey {
         QString text;
@@ -1630,14 +1767,15 @@ struct HullView::State {
         Qt::PenStyle style=Qt::SolidLine;
         QGradientStops ramp;
     };
-    void drawLegend(QPainter& painter,QRect viewport,bool final,const QVector<LegendKey>& items)const{
-        if(items.isEmpty())return;
+    QRect drawLegend(QPainter& painter,QRect viewport,bool final,const QVector<LegendKey>& items)const{
+        if(items.isEmpty())return {};
         painter.save();painter.setClipRect(viewport,Qt::IntersectClip);
         painter.setRenderHint(QPainter::Antialiasing);
         const auto fm=painter.fontMetrics();const int row=fm.height()+6;
         constexpr int gap=4;
         struct Label {int k;int width;QString text;};
         QVector<Label> labels;
+        QRect bounds;
         for(int k=0;k<items.size();++k)
             labels.append({k,fm.horizontalAdvance(items[k].text)+53,items[k].text});
         const auto paintLabel=[&](const Label& label,QRect box,bool wrapped=false){
@@ -1683,7 +1821,9 @@ struct HullView::State {
                 if(width<=53)break;
                 const bool wrapped=width<label.width;
                 const int height=wrapped?fm.boundingRect(QRect(0,0,width-53,0),Qt::TextWrapAnywhere,label.text).height()+6:row;
-                paintLabel(label,QRect(growLeft?cursor-width:cursor,bottom?anchor-height:anchor,width,height),wrapped);
+                const QRect box(growLeft?cursor-width:cursor,bottom?anchor-height:anchor,width,height);
+                paintLabel(label,box,wrapped);
+                bounds=bounds.united(box);
                 extent=std::max(extent,height);
                 cursor+=growLeft?-(width+gap):width+gap;
                 hasLabel=true;
@@ -1695,10 +1835,15 @@ struct HullView::State {
                 if(x>7&&x+label.width>viewport.width()-4){x=7;y+=row;}
                 positions.append(QPoint(x,y));x+=label.width+gap;
             }
-            painter.translate(0,viewport.height()-y-row-4);
-            for(int i=0;i<labels.size();++i)paintLabel(labels[i],QRect(positions[i],QSize(labels[i].width,row)));
+            const int top=viewport.height()-y-row-4;
+            for(int i=0;i<labels.size();++i){
+                const QRect box(positions[i]+QPoint(0,top),QSize(labels[i].width,row));
+                paintLabel(labels[i],box);
+                bounds=bounds.united(box);
+            }
         }
         painter.restore();
+        return bounds.intersected(viewport);
     }
     void drawShadeLegend(QPainter& painter,QRect viewport,bool final)const{
         shadeLegendEvidence={};
@@ -1743,7 +1888,8 @@ struct HullView::State {
             add(uiText("斑马纹条带"),colors.zebra);
             break;
         }}
-        drawLegend(painter,viewport,final,items);
+        const auto bounds=drawLegend(painter,viewport,final,items);
+        if(!final)legendBounds=bounds;
     }
     bool curveVisible(const DisplayCurve& c)const{return snapshot&&c.visible&&(c.marker?snapshot->showMarkers:c.flow?snapshot->showFlowlines&&!fillVisible:snapshot->showControlCurves);}
     void reuseCurvePaths(quint64 previousRevision){
@@ -1782,28 +1928,91 @@ struct HullView::State {
             break;
         }
     }
-    bool transformCenter(fs::Vec3 &p)const{
+    bool transformCenter(fs::Vec3 &p,int minimum=1,bool original=false)const{
         const auto& selection=transformPoints();
         p={};if(selection.isEmpty()||selection.intersects(undoingPlacements))return false;
+        qsizetype count=0;
         for(auto id:selection){auto i=display->pointIndices.constFind(id);if(i==display->pointIndices.cend())return false;
-            const auto &q=display->points[*i];if(q.locked||!q.batchMovable)return false;
-            const auto current=displayedPosition(q);
-            p.x+=current.x;p.y+=current.y;p.z+=current.z;}
-        p={p.x/selection.size(),p.y/selection.size(),p.z/selection.size()};return true;
+            const auto &q=display->points[*i];if(q.locked||!q.batchMovable)continue;
+            const auto current=displayedPosition(q,original);
+            p.x+=current.x;p.y+=current.y;p.z+=current.z;++count;}
+        if(count<minimum)return false;
+        p={p.x/count,p.y/count,p.z/count};return true;
+    }
+    bool transformPivot(HullTransform tool,fs::Vec3& p,bool original=false)const{
+        const int minimum=tool==HullTransform::Rotate||tool==HullTransform::Scale?2:1;
+        if(!transformCenter(p,minimum,original))return false;
+        if(tool==HullTransform::RotateMidship)p={fs::presentation::splitLocation(*snapshot),0,0};
+        return true;
+    }
+    bool handleCenter(fs::Vec3& p)const{
+        return transformPivot(transformTool,p);
     }
     struct Handle { QPointF start,neck,tip,label,side; };
-    bool axisHandle(int a,fs::Vec3 base,Handle &h)const{
+    bool axisHandle(int a,fs::Vec3 base,Handle &h,double start=12.)const{
         auto dir=axisVector(a,base);const double n=std::hypot(dir.x(),dir.y());if(n<scale*.01)return false;
         dir/=n;const auto o=projectPoint(controlPosition(base)).pixel;
-        h={o+dir*12,o+dir*46,o+dir*59,o+dir*72,QPointF(-dir.y(),dir.x())};return true;
+        h={o+dir*start,o+dir*46,o+dir*59,o+dir*72,QPointF(-dir.y(),dir.x())};return true;
     }
-    int transformHandleAt(QPointF pos,fs::Vec3 base)const{
-        if(QLineF(pos,projectPoint(controlPosition(base)).pixel).length()<11)return 0;
+    struct RotationRing {
+        QPointF center,u,v;
+        QPointF at(double angle)const{return center+u*std::cos(angle)+v*std::sin(angle);}
+        double angleAt(QPointF pos)const{
+            const auto d=pos-center;
+            const double sign=u.x()*v.y()-u.y()*v.x()<0?-1.:1.;
+            return std::atan2(sign*(u.x()*d.y()-u.y()*d.x()),sign*(d.x()*v.y()-d.y()*v.x()));
+        }
+        QPointF label(int axis)const{
+            const double angle=(axis-1)*2.*Pi/3.+.52;
+            return at(angle);
+        }
+        QVector<QPolygonF> paths(bool midship)const{
+            const int pieces=midship?3:1;
+            const double step=2.*Pi/pieces,gap=midship?.16:0.;
+            QVector<QPolygonF> result;
+            for(int piece=0;piece<pieces;++piece){
+                auto& line=result.emplaceBack();
+                const int samples=64/pieces;
+                line.reserve(samples+1);
+                for(int n=0;n<=samples;++n)
+                    line.append(at(piece*step+gap+n*(step-2.*gap)/samples));
+            }
+            return result;
+        }
+    };
+    bool rotationRing(int a,fs::Vec3 base,RotationRing& ring)const{
+        auto u=axisVector(a%3+1,base),v=axisVector((a+1)%3+1,base);
+        const auto uu=QPointF::dotProduct(u,u),vv=QPointF::dotProduct(v,v),uv=QPointF::dotProduct(u,v);
+        const double major=std::sqrt((uu+vv+std::hypot(uu-vv,2.*uv))*.5);
+        // An edge-on ring has no stable angle to drag.
+        if(major<=0||std::abs(u.x()*v.y()-u.y()*v.x())<.075*major*major)return false;
+        ring={projectPoint(controlPosition(base)).pixel,u*(57./major),v*(57./major)};
+        return true;
+    }
+    static double handleDistance(QPointF pos,QPointF from,QPointF to){
+        const auto d=to-from;const auto length=QPointF::dotProduct(d,d);
+        const double t=length>0?std::clamp(QPointF::dotProduct(pos-from,d)/length,0.,1.):0.;
+        return QLineF(pos,from+t*d).length();
+    }
+    int transformHandleAt(QPointF pos,fs::Vec3 base,HullTransform tool)const{
+        const double radius=QLineF(pos,projectPoint(controlPosition(base)).pixel).length();
+        if(!isRotationTransform(tool)&&std::abs(radius-14.)<=5.)return 4;
+        if(radius<11)return 0;
         int hit=0;double best=1.;
-        for(int a=1;a<=3;++a){Handle h;if(!axisHandle(a,base,h))continue;
-            auto d=h.tip-h.start;double t=std::clamp(QPointF::dotProduct(pos-h.start,d)/QPointF::dotProduct(d,d),0.,1.);
-            double dist=std::min(QLineF(pos,h.start+t*d).length()/7.,QLineF(pos,h.label).length()/10.5);
-            if(dist<best){best=dist;hit=a;}}
+        for(int a=1;a<=3;++a){
+            double dist;
+            if(isRotationTransform(tool)){
+                RotationRing ring;if(!rotationRing(a,base,ring))continue;
+                dist=QLineF(pos,ring.label(a)).length()/10.5;
+                for(const auto& path:ring.paths(tool==HullTransform::RotateMidship))
+                    for(qsizetype i=1;i<path.size();++i)
+                        dist=std::min(dist,handleDistance(pos,path[i-1],path[i])/6.);
+            }else{
+                Handle h;if(!axisHandle(a,base,h,21.))continue;
+                dist=std::min(handleDistance(pos,h.start,h.tip)/7.,QLineF(pos,h.label).length()/10.5);
+            }
+            if(dist<best){best=dist;hit=a;}
+        }
         return hit;
     }
     Projected projectPoint(fs::Vec3 point) const {
@@ -1958,6 +2167,23 @@ struct HullView::State {
     }
     fs::Vec3 movedPosition(fs::Vec3 p,fs::EntityId id=0) const {
         const double w=precise&&id?weights.value(id,0):1.;
+        if(dragTool==HullTransform::Scale){
+            const auto d=subtract(p,pivot);
+            return {p.x+w*axisDeltas[0]*d.x,p.y+w*axisDeltas[1]*d.y,p.z+w*axisDeltas[2]*d.z};
+        }
+        if(isRotationTransform(dragTool)){
+            const auto d=subtract(p,pivot);
+            double relative[]{d.x,d.y,d.z};
+            // Apply rotations about the model axes in X, Y, Z order.
+            for(int i=0;i<3;++i){
+                if(axisDeltas[i]==0.)continue;
+                const int u=(i+1)%3,v=(i+2)%3;
+                const double a=relative[u],b=relative[v];
+                relative[u]=rotationCos[i]*a-rotationSin[i]*b;
+                relative[v]=rotationSin[i]*a+rotationCos[i]*b;
+            }
+            return {p.x+w*(relative[0]-d.x),p.y+w*(relative[1]-d.y),p.z+w*(relative[2]-d.z)};
+        }
         return {p.x+w*dragDelta.x,p.y+w*dragDelta.y,p.z+w*dragDelta.z};
     }
     fs::Vec3 displayedPosition(const DisplayPoint& point,bool final=false) const {
@@ -1966,7 +2192,10 @@ struct HullView::State {
             const auto pending=pendingPointPositions.constFind(point.id);
             if(pending!=pendingPointPositions.cend())return pending.value();
         }
-        return gesture==Gesture::Move && moved && (precise?weights.contains(point.id):selection.contains(point.id))?movedPosition(point.position,point.id):point.position;
+        if(gesture!=Gesture::Move||!moved)return point.position;
+        const bool affected=nudge.preview?(transformPoints().contains(point.id)&&!point.locked&&point.batchMovable):
+            precise?weights.contains(point.id):selection.contains(point.id);
+        return affected?movedPosition(point.position,point.id):point.position;
     }
     void drawControlPointMarkers(QPainter& painter,QRect viewport,const QVector<QPointF>& projected,
                                  bool final,bool showNet)const{
@@ -2041,7 +2270,8 @@ struct HullView::State {
         painter.drawRects(selectedLocked);
         painter.restore();
     }
-    void drawInspectionControlEdges(QPainter& painter,bool final)const{
+    QVector<QLineF> inspectionControlEdges(bool final)const{
+        if(!final)++inspectionControlProjectionBuilds;
         QVector<Projected> pixels,reflected;
         projectInspectionPoints(final,pixels,reflected);
         QVector<QLineF> wires;
@@ -2061,10 +2291,28 @@ struct HullView::State {
                 }
             }
         }
+        return wires;
+    }
+    void drawInspectionControlEdges(QPainter& painter,QRect viewport,qreal dpr,bool final)const{
+        const QPen pen(faceStroke(),1.3,Qt::SolidLine,Qt::RoundCap);
+        if(!final&&!cameraMotion.active&&pendingPointPositions.isEmpty()&&
+           (gesture==Gesture::None||gesture==Gesture::Pan)){
+            auto& cache=inspectionControlTiles;
+            if(cache.display.lock()!=display||cache.camera!=cameraRevision||cache.dpr!=dpr){
+                QVector<LineStroke> strokes;
+                const auto wires=inspectionControlEdges(false);
+                strokes.reserve(wires.size());
+                for(const auto& line:wires)
+                    strokes.append({line,QRectF(line.p1(),line.p2()).normalized().adjusted(-2,-2,2,2)});
+                cache={display,cameraRevision,dpr,offset,std::move(strokes),{}};
+            }
+            drawLineTiles(painter,viewport,dpr,cache,pen);
+            return;
+        }
         painter.save();
         painter.setRenderHint(QPainter::Antialiasing,true);
-        painter.setPen(QPen(faceStroke(),1.3,Qt::SolidLine,Qt::RoundCap));
-        painter.drawLines(wires);
+        painter.setPen(pen);
+        painter.drawLines(inspectionControlEdges(final));
         painter.restore();
     }
     fs::curveEdit::PointPositions curvePreviewPositions()const{
@@ -2219,20 +2467,35 @@ HullView::HullView(QWidget* parent) : QWidget(parent),state_(std::make_unique<St
     bindUiText(this,"accessibleName",projectionSourceKey());
     state_->clock.start();state_->timer.setInterval(16);state_->timer.setTimerType(Qt::PreciseTimer);
     connect(&state_->timer,&QTimer::timeout,this,[this]{if(isVisible())update();else state_->timer.stop();});
+    state_->nudge.pulse.setSingleShot(true);
+    state_->nudge.pulse.setTimerType(Qt::PreciseTimer);
+    state_->nudge.settle.setSingleShot(true);
+    state_->nudge.settle.setTimerType(Qt::PreciseTimer);
+    connect(&state_->nudge.pulse,&QTimer::timeout,this,&HullView::advanceNudge);
+    connect(&state_->nudge.settle,&QTimer::timeout,this,&HullView::commitNudge);
     state_->interactionDriver=std::make_unique<InteractionDriver>([this]{advanceInteractionMotion();});
 }
-HullView::~HullView() = default;
+HullView::~HullView(){
+    if(state_->transformEditor.panel)disconnect(qApp,nullptr,state_->transformEditor.panel,nullptr);
+}
 
 void HullView::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
                            std::shared_ptr<const fs::ModelSnapshot> presentation,bool drawingUnchanged,const QSet<fs::EntityId>& visibilityChanges) {
     if (snapshot==state_->committedSnapshot){setLayerVisibilityPreview(visibilityChanges);return;}
     state_->releasedCreases.reset();
+    const bool sameDocument=snapshot && state_->committedSnapshot && snapshot->documentId==state_->committedSnapshot->documentId;
+    const bool nudgePublication=sameDocument&&state_->nudge.awaitingRevision==snapshot->revision;
+    if(!nudgePublication)cancelPointNudge();
     if(state_->precise)cancelGesture();
     if(state_->previewSections||state_->compareSections)setMoveSectionPreview({});
     const bool maskChanged=state_->visibilityChanges!=visibilityChanges;
     state_->visibilityChanges=visibilityChanges;
-    const bool sameDocument=snapshot && state_->committedSnapshot && snapshot->documentId==state_->committedSnapshot->documentId;
     const bool sameUnits=snapshot && state_->committedSnapshot && snapshot->units==state_->committedSnapshot->units;
+    auto& readout=state_->transformEditor.lastDrag;
+    if(readout&&(!sameDocument||!sameUnits||
+       (snapshot->revision!=state_->committedSnapshot->revision&&
+        (state_->pendingPointPositions.isEmpty()||snapshot->revision!=readout->sourceRevision+1))))
+        readout.reset();
     // The document service can replace its first frame with rebuilt geometry
     // for the same revision while the opening animation is still playing.
     const bool openingPublication=sameDocument&&sameUnits&&state_->entrance.active()&&
@@ -2258,7 +2521,7 @@ void HullView::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
         refreshDisplayModeButton();
         update();return;
     }
-    cancelGesture();
+    if(!nudgePublication)cancelGesture();
     state_->committedSnapshot=std::move(snapshot);
     state_->snapshot=presentation?std::move(presentation):state_->committedSnapshot;
     if(!sameDocument){state_->flowPlacement=false;state_->pointPlacement=false;state_->hiddenControlLayers.clear();}
@@ -2272,7 +2535,7 @@ void HullView::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
         fit();
     } else {
         state_->pruneSelection();
-        setSelectedEntities(state_->entities);
+        setSelectedEntities(state_->entityKind,state_->entities);
         if (!sameUnits) fit();
     }
     state_->labels.clear();
@@ -2321,13 +2584,13 @@ void HullView::setPlateDiagnosticFaces(const QString& document, quint64 revision
     update();
 }
 std::shared_ptr<const QVector<fs::Section>> HullView::moveSectionPreview()const{return state_->previewSections;}
-void HullView::setMoveSectionPreview(std::shared_ptr<const QVector<fs::Section>> sections){if(!sections)setDragSectionComparison({});if(state_->previewSections!=sections){state_->previewSections=std::move(sections);update();}}
+void HullView::setMoveSectionPreview(std::shared_ptr<const QVector<fs::Section>> sections){if(!sections)setDragSectionComparison({});if(state_->previewSections!=sections){state_->previewSections=std::move(sections);if(state_->inspection!=State::Inspection::Faces)update();}}
 void HullView::setDragSectionComparison(DragSections pairs,DragShell shell,std::shared_ptr<const DragShellRaster> raster){
     if(raster&&raster->source==shell&&raster->complete())state_->shellPaint=std::move(raster);
     if(state_->compareSections!=pairs||state_->compareShell!=shell){
         state_->compareSections=std::move(pairs);state_->compareShell=std::move(shell);
         if(!state_->compareShell)state_->shellPaint.reset();
-        update();
+        if(state_->inspection!=State::Inspection::Faces)update();
     }
 }
 HullView::DragRasterJob HullView::dragRasterJob(bool originalOnly)const{
@@ -2350,11 +2613,11 @@ bool HullView::verifyDragRaster()const{
 // Preserve the last displayed subdivision knots in model space. The normal
 // wireframe uses straight segments between these same knots, not cubic strokes.
 void HullView::retainReleasedCreases(){
-    auto& s=*state_;s.releasedCreases.reset();if(!s.compareShell||s.compareShell->isEmpty()||!s.display)return;
+    auto& s=*state_;s.releasedCreases.reset();if(!s.compareShell||s.compareShell->edges.isEmpty()||!s.display)return;
     QSet<QPair<fs::EntityId,fs::EntityId>> keys;
     for(const auto& edge:s.display->edges)if(edge.faceCount && (edge.crease||edge.faceCount==1))keys.insert({std::min(edge.a,edge.b),std::max(edge.a,edge.b)});
     auto& lines=s.releasedCreases.emplace();
-    for(const auto& trace:*s.compareShell){if(!keys.contains({std::min(trace.a,trace.b),std::max(trace.a,trace.b)}))continue;
+    for(const auto& trace:s.compareShell->edges){if(!keys.contains({std::min(trace.a,trace.b),std::max(trace.a,trace.b)}))continue;
         const auto& knots=trace.after.points;
         for(qsizetype i=1;i<knots.size();++i){const auto a=knots[i-1],b=knots[i];
             if(s.splitBody())lines+=s.controlSegments(a,b);else {lines.append(fs::presentation::Segment{a,b});
@@ -2365,12 +2628,18 @@ DragShell HullView::dragShellComparison()const{return state_->compareShell;}
 DragSections HullView::dragSectionComparison()const{return state_->compareSections;}
 fs::Vec3 HullView::pointMoveAnchor()const{return state_->pivot;}
 bool HullView::axisPointMove()const{return state_->precise;}
+bool HullView::keyboardPointMove()const{return state_->nudge.preview;}
 void HullView::setPendingPointMoves(const QVector<fs::PointMove>& moves){
+    auto& readout=state_->transformEditor.lastDrag;
+    const bool rejected=moves.isEmpty()&&readout&&state_->committedSnapshot&&
+        readout->sourceRevision==state_->committedSnapshot->revision;
+    if(rejected)readout.reset();
     if(moves.isEmpty())state_->releasedCreases.reset();
-    if(moves.isEmpty()&&state_->pendingPointPositions.isEmpty())return;
+    if(moves.isEmpty()&&state_->pendingPointPositions.isEmpty()&&!rejected)return;
     state_->pendingPointPositions.clear();
     state_->pendingPointPositions.reserve(moves.size());
     for(const auto& move:moves)state_->pendingPointPositions.insert(move.id,move.position);
+    if(rejected)refreshTransformEditor();
     update();
 }
 bool HullView::curveEditMotionEnabled()const{return state_->animations&&hullMotionEnabled();}
@@ -2412,6 +2681,7 @@ void HullView::setDisplayPreview(std::shared_ptr<const fs::ModelSnapshot> presen
 void HullView::setProjection(HullProjection projection) {
     if (state_->projection==projection) return;
     cancelGesture();
+    hideNudgeEditor();
     state_->projection=projection;
     if(state_->pointPlacement)setPointPlacement(projection!=HullProjection::Perspective);
     state_->light.enabled=projection==HullProjection::Perspective;++state_->lightRevision;
@@ -2427,39 +2697,58 @@ void HullView::setSelectedPoint(fs::EntityId id) {
 fs::EntityId HullView::selectedPoint() const { return state_->selected; }
 void HullView::setSelectedPoints(QSet<fs::EntityId> ids) {
     if (state_->selection==ids) return;
+    state_->transformEditor.lastDrag.reset();
     cancelGesture();
+    if(state_->kind==HullEntity::Point)hideNudgeEditor();
     const auto previous=state_->selection;state_->selection=std::move(ids);
     state_->pruneSelection();
     emphasizeSelection(previous,state_->selection,HullEntity::Point);
+    refreshTransformEditor();
     update();
 }
 QSet<fs::EntityId> HullView::selectedPoints() const { return state_->selection; }
 void HullView::setSelectionKind(HullEntity kind) {
+    hideNudgeEditor();
+    state_->transformEditor.lastDrag.reset();
     state_->globalKind=kind;
     kind=state_->inspection==State::Inspection::Faces?HullEntity::Face:state_->inspection==State::Inspection::Lines?HullEntity::Edge:kind;
     updateInteractionHover(0);cancelGesture();state_->kind=kind;state_->entities.clear();state_->entityPoints.clear();state_->edgeSelectionLayer={};state_->selectedFaceTiles={};state_->tiledFaceSelection.clear();state_->normalTiles={};state_->tiledNormalSelection.clear();state_->emphasized.clear();update();
+    refreshTransformEditor();
 }
 HullEntity HullView::selectionKind() const{return state_->kind;}
 QSet<fs::EntityId> HullView::selectedEntities() const{return state_->entities;}
 void HullView::setSelectedEntities(QSet<fs::EntityId> ids) {
+    setSelectedEntities(state_->kind,std::move(ids));
+}
+void HullView::setSelectedEntities(HullEntity kind,QSet<fs::EntityId> ids) {
     QSet<fs::EntityId> valid;state_->entityPoints.clear();
     if(!ids.isEmpty()&&state_->snapshot) {
-        if(state_->kind==HullEntity::Edge && state_->display)
+        if(kind==HullEntity::Edge && state_->display)
             for(const auto& edge:state_->display->edges)if(ids.contains(edge.id)){valid.insert(edge.id);state_->entityPoints.insert(edge.a);state_->entityPoints.insert(edge.b);}
-        if(state_->kind==HullEntity::Face && state_->display)
+        if(kind==HullEntity::Face && state_->display)
             for(const auto& face:state_->display->faces)if(ids.contains(face.id)){valid.insert(face.id);for(auto i:face.points)state_->entityPoints.insert(state_->display->points[i].id);}
-        if(state_->display&&(state_->kind==HullEntity::Curve||state_->kind==HullEntity::Flowline))
-            for(const auto& curve:state_->display->curves)if(!curve.marker&&curve.flow==(state_->kind==HullEntity::Flowline)&&state_->curveVisible(curve)&&ids.contains(curve.id))valid.insert(curve.id);
+        if(state_->display&&(kind==HullEntity::Curve||kind==HullEntity::Flowline))
+            for(const auto& curve:state_->display->curves)if(!curve.marker&&curve.flow==(kind==HullEntity::Flowline)&&state_->curveVisible(curve)&&ids.contains(curve.id))valid.insert(curve.id);
     }
-    const auto previous=state_->entities;state_->entities=std::move(valid);
-    if(state_->kind!=HullEntity::Edge||state_->entities.size()<256)state_->edgeSelectionLayer={};
-    if(state_->kind!=HullEntity::Face||state_->entities.size()<tiledFaceThreshold){
+    const auto previous=state_->entities;
+    if(previous!=valid||(!valid.isEmpty()&&state_->entityKind!=kind)){
+        state_->transformEditor.lastDrag.reset();
+        if(state_->precise)cancelGesture();
+        cancelPointNudge();
+        hideNudgeEditor();
+    }
+    const auto previousKind=state_->entityKind;
+    state_->entityKind=kind;
+    state_->entities=std::move(valid);
+    if(kind!=HullEntity::Edge||previousKind!=kind||state_->entities.size()<256)state_->edgeSelectionLayer={};
+    if(kind!=HullEntity::Face||previousKind!=kind||state_->entities.isEmpty()){
         state_->selectedFaceTiles={};
         state_->tiledFaceSelection.clear();
         state_->normalTiles={};
         state_->tiledNormalSelection.clear();
     }
-    emphasizeSelection(previous,state_->entities,state_->kind);update();
+    emphasizeSelection(previousKind==kind?previous:QSet<fs::EntityId>{},state_->entities,kind);
+    refreshTransformEditor();update();
 }
 void HullView::setStudioAppearance(bool enabled){
     state_->studio=enabled;
@@ -2556,7 +2845,10 @@ void HullView::installDisplayModeButton(const std::function<QIcon(const QString&
 }
 void HullView::refreshDisplayModeButton(){
     const auto effective=state_->inspection==State::Inspection::Faces?HullEntity::Face:state_->inspection==State::Inspection::Lines?HullEntity::Edge:state_->globalKind;
-    if(effective!=state_->kind)setSelectionKind(state_->globalKind);
+    if(effective!=state_->kind){
+        updateInteractionHover(0);cancelGesture();state_->kind=effective;update();
+    }
+    refreshTransformEditor();
     if(!displayModeButton_)return;
     const auto current=displayModeKey();
     displayModeButton_->setEnabled(bool(state_->snapshot));
@@ -2595,7 +2887,9 @@ QJsonObject HullView::viewSettingsEvidence()const{
     const auto& light=state_->light;
     return {{"focal_mm",state_->focalLength},{"camera_distance_extents",state_->cameraDistanceFactor()},
         {"light_direction",QJsonArray{light.direction.x,light.direction.y,light.direction.z}},{"ambient",light.ambient},{"intensity",light.intensity},{"lighting_enabled",light.enabled},
-        {"face_projection_builds",double(state_->faceProjectionBuilds)},{"fill_renders",double(state_->fillBuilds)},{"gpu",state_->usedGpu},{"camera_revision",double(state_->cameraRevision)},{"curve_path_builds",state_->curvePathBuilds},
+        {"face_projection_builds",double(state_->faceProjectionBuilds)},
+        {"inspection_control_projection_builds",double(state_->inspectionControlProjectionBuilds)},
+        {"fill_renders",double(state_->fillBuilds)},{"gpu",state_->usedGpu},{"camera_revision",double(state_->cameraRevision)},{"curve_path_builds",state_->curvePathBuilds},
         {"shade_mode",int(state_->shadeMode)},{"analysis_built",state_->display&&bool(state_->display->analysis)},
         {"shade_legend",state_->shadeLegendEvidence},{"shade_sample_dpr",state_->fillSampleDpr}};
 }
@@ -2603,7 +2897,7 @@ void HullView::setControlNetVisible(bool enabled){if(!enabled&&state_->precise)c
 void HullView::setLayerVisibilityPreview(const QSet<fs::EntityId>& changes){
     if(changes==state_->visibilityChanges)return;
     if(state_->precise||state_->gesture==State::Gesture::Stroke)cancelGesture();state_->visibilityChanges=changes;state_->rebuildDisplay(true);
-    state_->pruneSelection();setSelectedEntities(state_->entities);
+    state_->pruneSelection();setSelectedEntities(state_->entityKind,state_->entities);
     // The camera and projected reference curves did not move. Only the surface
     // fill and the label obstacles depend on the newly visible geometry.
     state_->fillImage={};state_->labels.clear();finishPresentation();
@@ -2650,7 +2944,7 @@ QImage HullView::presentationImageAt(qint64 milliseconds){
     state_->frameTime=milliseconds;state_->entrance.beginFrame(milliseconds,width());
     QImage result(size(),QImage::Format_ARGB32_Premultiplied);result.fill(Qt::transparent);QPainter painter(&result);draw(painter,1,false);state_->entrance.endFrame();return result;
 }
-void HullView::hideEvent(QHideEvent* event){freezePresentation(true);finishInteractionCamera();state_->hoverMotion.clear();state_->hovered=0;state_->emphasized.clear();state_->interactionDriver->stop();QWidget::hideEvent(event);}
+void HullView::hideEvent(QHideEvent* event){hideNudgeEditor();freezePresentation(true);finishInteractionCamera();state_->hoverMotion.clear();state_->hovered=0;state_->emphasized.clear();state_->interactionDriver->stop();QWidget::hideEvent(event);}
 void HullView::showEvent(QShowEvent* event){freezePresentation(false);QWidget::showEvent(event);}
 void HullView::populateBackgroundMenu(QMenu* backgroundMenu){
         backgroundMenu->setProperty("menu_role","background");
@@ -2673,6 +2967,10 @@ void HullView::populateBackgroundMenu(QMenu* backgroundMenu){
 }
 
 void HullView::contextMenuEvent(QContextMenuEvent* event){
+    if(event->reason()==QContextMenuEvent::Mouse&&state_->precise){
+        cancelTransformWithRightClick();
+        event->accept();return;
+    }
     // Some platforms request the mouse menu on press, before a drag can start.
     if(event->reason()==QContextMenuEvent::Mouse && state_->gesture==State::Gesture::Pan){
         state_->contextMenuOnRelease=true;
@@ -2682,9 +2980,6 @@ void HullView::contextMenuEvent(QContextMenuEvent* event){
     finishPresentation();
     auto* menu=new QMenu(this);menu->setAttribute(Qt::WA_DeleteOnClose);
     menu->setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
-    if(onPopulateSelectionMenu&&onPopulateSelectionMenu(*menu)){
-        menu->popup(event->globalPos());event->accept();return;
-    }
     auto add=[&](QMenu* owner,const QString& text,const QString& operation,auto callback){
         auto* action=owner->addAction(text);
         action->setProperty("view_operation",operation);
@@ -2775,14 +3070,19 @@ fs::EntityId HullView::entityAt(QPointF pixel) const {
     return result;
 }
 void HullView::notifySelectionChanged() {
+    if(state_->announcedSelection!=state_->selection)state_->transformEditor.lastDrag.reset();
     emphasizeSelection(state_->announcedSelection,state_->selection,HullEntity::Point);state_->announcedSelection=state_->selection;
     if (onSelectionChanged) onSelectionChanged(state_->selection);
     else if (onPointSelected) onPointSelected(state_->selected);
+    // A mouse selection already belongs to this view when the controller
+    // broadcasts it, so setSelectedPoints() may not refresh the local editor.
+    refreshTransformEditor();
 }
 void HullView::setEditingEnabled(bool enabled) {
     if(enabled&&!state_->editingEnabled){state_->backgroundPreviewing=false;state_->backgroundStart={};state_->backgroundPreview={};}
     state_->editingEnabled=enabled;
     if (!enabled && (state_->gesture==State::Gesture::Move || state_->gesture==State::Gesture::BlockedMove || state_->gesture==State::Gesture::Background)) cancelGesture();
+    if(state_->transformEditor.panel)refreshTransformEditor();
 }
 bool HullView::editingEnabled() const { return state_->editingEnabled; }
 void HullView::setFlowPlacement(bool enabled){cancelGesture();state_->flowPlacement=enabled&&state_->snapshot&&state_->projection!=HullProjection::Perspective;if(state_->flowPlacement){state_->backgroundMode=BackgroundMode::None;setCursor(Qt::CrossCursor);}else unsetCursor();}
@@ -2933,7 +3233,9 @@ void HullView::panBy(QPointF delta) {
     if(state_->faceTiles.camera==previousRevision)state_->faceTiles.camera=state_->cameraRevision;
     if(state_->selectedFaceTiles.camera==previousRevision)state_->selectedFaceTiles.camera=state_->cameraRevision;
     if(state_->normalTiles.camera==previousRevision)state_->normalTiles.camera=state_->cameraRevision;
+    if(state_->inspectionControlTiles.camera==previousRevision)state_->inspectionControlTiles.camera=state_->cameraRevision;
     if(!state_->fillMargin.isEmpty()&&state_->fillRevision==previousRevision)state_->fillRevision=state_->cameraRevision;
+    if(state_->transformEditor.panel&&!state_->transformEditor.panel->isHidden())refreshTransformEditor();
     update();
 }
 void HullView::zoomAt(QPointF anchor,double factor) {
@@ -2943,8 +3245,8 @@ void HullView::zoomAt(QPointF anchor,double factor) {
     const auto velocity=state_->cameraMotion.active?state_->cameraMotion.velocity:State::CameraVelocity{};
     const auto target=state_->cameraMotion.active?state_->cameraMotion.to:from;
     const double extent=state_->display?state_->display->mesh.extent:1;
-    const double next=qBound(1e-4/extent,target.scale*factor,1e7/extent);
-    auto to=target;to.offset=anchor+(target.offset-anchor)*(next/target.scale);to.scale=next;
+    const double next=fs::presentation::viewportZoomScale(target.scale,factor,extent);
+    auto to=target;to.offset=fs::presentation::zoomedViewportOffset(target.offset,anchor,next/target.scale);to.scale=next;
     state_->fitted=false;
     if(isVisible()&&state_->animations&&hullMotionEnabled()){
         state_->cameraMotion={true,from,to,interactionTime(),120};
@@ -3010,6 +3312,11 @@ int HullView::verifyResizeSectionPixels() const {
     draw(painter,dpr,false,false,&result);return result;
 }
 void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,int* verifySections,bool deferFaceLegend) const {
+    QElapsedTimer drawStage;
+    if(!final&&measureDragPaint)drawStage.start();
+    const auto markDraw=[&](const char* key){
+        if(drawStage.isValid()){dragPaintTimings.insert(QLatin1String(key),drawStage.nsecsElapsed()/1e6);drawStage.restart();}
+    };
     painter.fillRect(rect(),state_->studio?state_->preferred("viewportcolor",QColor(232,239,236)):Background);
     if(state_->faceOrientationPreview&&state_->display){state_->drawFaceOrientation(painter);return;}
     const auto* backgroundData=!final&&state_->backgroundPreviewing?&state_->backgroundPreview:background();
@@ -3031,11 +3338,14 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             if(deferFaceLegend&&state_->inspection==State::Inspection::Faces)
                 state_->drawFaceTiles(painter,rect(),dpr);
             else state_->paintInspection(painter,rect(),dpr,final);
+            markDraw("inspection_surface_ms");
             if(state_->controlNetVisible&&state_->inspection==State::Inspection::Faces)
-                state_->drawInspectionControlEdges(painter,final);
+                state_->drawInspectionControlEdges(painter,rect(),dpr,final);
+            markDraw("inspection_edges_ms");
             if(state_->controlNetVisible||!state_->selection.isEmpty())
                 state_->drawControlPointMarkers(painter,rect(),{},final,state_->controlNetVisible);
             state_->paintedHull=!data->faces.isEmpty();
+            markDraw("inspection_draw_ms");
         }
         else {
         if (state_->fillVisible && (final || !state_->drawDividerFill(painter,rect(),dpr,forceSoftware))) {
@@ -3054,9 +3364,10 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         const QSize panMargin(160,96);
         const QSize paddedSize=size()+2*panMargin;
         const bool paddedInteraction=state_->shadedDividerDragging||
-            (state_->kind==HullEntity::Face&&state_->entities.size()>=tiledFaceThreshold);
+            (state_->entityKind==HullEntity::Face&&!state_->entities.isEmpty());
         const bool canPad=!final&&paddedInteraction&&
-            !state_->cameraMotion.active&&(state_->gesture==State::Gesture::None||state_->gesture==State::Gesture::Pan)&&
+            !state_->cameraMotion.active&&(state_->gesture==State::Gesture::None||state_->gesture==State::Gesture::Pan||
+                                          state_->gesture==State::Gesture::Move)&&
             double(paddedSize.width())*paddedSize.height()*dpr*dpr<=16e6;
         const QSize padding=canPad?panMargin:QSize(0,0);
         const QPointF margin(qRound(padding.width()*dpr)/dpr,qRound(padding.height()*dpr)/dpr);
@@ -3065,7 +3376,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         // Supersample small, settled frames for crisp hull outlines and
         // reflection stripes. Keep dense and interactive frames within budget.
         const bool settled=final||(!state_->dividerDragging&&!state_->shadedDividerDragging&&!state_->cameraMotion.active&&
-            state_->gesture==State::Gesture::None&&!state_->entrance.active());
+            (state_->gesture==State::Gesture::None||state_->gesture==State::Gesture::Move||canPad)&&!state_->entrance.active());
         const double physicalPixels=double(rasterSize.width())*rasterSize.height()*dpr*dpr;
         const double oversampling=settled&&data->mesh.triangles.size()<=160000&&physicalPixels>0?
             std::clamp(std::sqrt(2080000./physicalPixels),1.,2.):1.;
@@ -3099,10 +3410,12 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         if(!state_->fillImage.isNull()&&!data->mesh.triangles.isEmpty())state_->paintedHull=true;
         }
 
+        markDraw("filled_surface_ms");
         painter.setRenderHint(QPainter::Antialiasing,true);
         using namespace fs::presentation;
         const bool preview=!final&&state_->entrance.preview();
-        const bool shellFocus=!final&&!preview&&state_->compareShell&&!state_->compareShell->isEmpty();
+        const bool shellFocus=!final&&!preview&&state_->compareShell&&
+            state_->compareShell->fullContext&&!state_->compareShell->edges.isEmpty();
         const auto liveSections=final?nullptr:state_->previewSections;
         const auto* editMotion=!liveSections&&!final&&state_->curveEditMotion&&state_->curveEditMotion->active()?state_->curveEditMotion.get():nullptr;
         const double editProgress=editMotion?editMotion->progress():0.;
@@ -3272,8 +3585,9 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             drawSections(painter);
         }
         painter.restore();
+        markDraw("view_overlay_and_sections_ms");
         // Paint comparison geometry above the straight control cage, below its handles.
-        QVector<QPainterPath> beforePaths,afterPaths,contextPaths;
+        QVector<QPainterPath> beforePaths,afterPaths;
         const bool timed=!final&&measureDragPaint&&state_->compareShell;
         QElapsedTimer stage;
         if(timed)stage.start();
@@ -3321,20 +3635,23 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         }
         mark("shell_prepare_on_gui_ms");
         const auto drawComparison=[&]{
-            if(!shell&&beforePaths.isEmpty()&&afterPaths.isEmpty()&&contextPaths.isEmpty())return;
+            if(!shell&&beforePaths.isEmpty()&&afterPaths.isEmpty())return;
             painter.save();painter.setBrush(Qt::NoBrush);
             if(cache&&!cache->context.isNull())painter.drawImage(-phase/dpr,cache->context);
-            if(cache)contextPaths+=cache->contextPaths;
-            if(!contextPaths.isEmpty()){
-                painter.setPen(QPen(QColor(255,255,255,155),2.4));for(const auto& path:contextPaths)painter.drawPath(path);
-                painter.setPen(QPen(QColor(79,100,118),1.25));for(const auto& path:contextPaths)painter.drawPath(path);
+            if(cache&&!cache->contextPaths.isEmpty()){
+                strokeDragPaths(painter,QPen(QColor(255,255,255,155),2.4),cache->contextPaths);
+                strokeDragPaths(painter,QPen(QColor(79,100,118),1.25),cache->contextPaths);
+                strokeDragPaths(painter,mirrorNetPen(),cache->mirroredContextPaths);
             }
-            if(shell&&!shell->isEmpty())state_->paintedHull=true;
+            if(shell&&!shell->edges.isEmpty())state_->paintedHull=true;
             if(timed&&cache)dragPaintTimings.insert("comparison_painted",true);
             if(cache&&!cache->current.isNull())painter.drawImage(-phase/dpr,cache->current);
             painter.setPen(current);
             for(const auto& path:afterPaths)painter.drawPath(path);
-            if(cache)for(const auto& path:cache->currentPaths)painter.drawPath(path);
+            if(cache){
+                strokeDragPaths(painter,current,cache->currentPaths);
+                strokeDragPaths(painter,dragMirroredCurrentPen(),cache->mirroredCurrentPaths);
+            }
             if(cache&&!cache->original.isNull())painter.drawImage(-phase/dpr,cache->original);
             painter.setPen(original);for(const auto& path:beforePaths)painter.drawPath(path);
             if(cache)for(const auto& path:cache->originalPaths)painter.drawPath(path);
@@ -3347,7 +3664,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 for(const auto& curve:snapshot->controlCurves)
                     if(fs::curveEdit::affects(curve,previewPoints))previewCurves.insert(curve.id,&curve);
             const auto curvePen=[&](fs::EntityId id,bool flow,QColor color){
-                const bool selected=state_->kind==(flow?HullEntity::Flowline:HullEntity::Curve)&&state_->entities.contains(id);
+                const bool selected=state_->entityKind==(flow?HullEntity::Flowline:HullEntity::Curve)&&state_->entities.contains(id);
                 QPen pen(selected?QColor(160,67,34):color,selected?2:1);pen.setCosmetic(true);return pen;
             };
             const auto flowSource=[&](fs::Vec3 source){
@@ -3366,7 +3683,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                     painter.setPen(curvePen(c.id,false,c.color));painter.setBrush(Qt::NoBrush);
                     painter.drawPath(state_->projectEditCurve(cubics));continue;
                 }
-                const bool selected=!c.marker&&state_->kind==(c.flow?HullEntity::Flowline:HullEntity::Curve)&&state_->entities.contains(c.id);
+                const bool selected=!c.marker&&state_->entityKind==(c.flow?HullEntity::Flowline:HullEntity::Curve)&&state_->entities.contains(c.id);
                 painter.save();painter.setTransform(state_->curvePathTransform,true);
                 QPen curvePen(selected?QColor(160,67,34):c.color,selected?2:1);curvePen.setCosmetic(true);
                 painter.setPen(curvePen);painter.setBrush(Qt::NoBrush);painter.drawPath(state_->curvePaths[i].path);painter.restore();
@@ -3407,7 +3724,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 }
             }
         }
-        if(snapshot&&snapshot->showNormals&&!preview&&state_->kind==HullEntity::Face&&!state_->entities.isEmpty())
+        if(snapshot&&snapshot->showNormals&&!preview&&state_->entityKind==HullEntity::Face&&!state_->entities.isEmpty())
             state_->drawSelectedNormals(painter,rect(),dpr,final);
         const auto color=state_->preferred("creasecolor",Qt::black);
         const auto& resize=state_->resizeWire;
@@ -3465,7 +3782,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         for(const auto& point:data->points)labelPoints.append(project(state_->controlPosition(state_->displayedPosition(point,final))));
         edges.reserve(data->edges.size());creases.reserve(data->edges.size()/3);
         for (const auto& edge:data->edges) {
-            // The corresponding subdivided edge is already visible in both poses.
+            // Only the full mouse comparison substitutes the display grid.
             if(cache&&cache->edges.contains({std::min(edge.a,edge.b),std::max(edge.a,edge.b)}))continue;
             auto a=state_->displayedPosition(data->points[edge.ia],final);
             auto b=state_->displayedPosition(data->points[edge.ib],final);
@@ -3482,9 +3799,10 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                     mirrors.append(mirror);
             }
         }
-        painter.save();if(shellFocus)painter.setOpacity(.3);
-        painter.setPen(QPen(QColor(91,112,127,145),0.8,Qt::DashLine));
+        painter.save();
+        painter.setPen(mirrorNetPen());
         painter.drawLines(mirrors);
+        if(shellFocus)painter.setOpacity(.3);
         const auto hasVisibleLine=[](const QVector<QLineF>& lines){return std::any_of(lines.begin(),lines.end(),[](const auto& line){return line.length()>=1.;});};
         state_->paintedHull|=hasVisibleLine(edges)||hasVisibleLine(creases)||hasVisibleLine(mirrors);
         if(!state_->studio){painter.setPen(QPen(QColor(255,255,255,155),2.5));painter.drawLines(edges);painter.drawLines(creases);}
@@ -3550,15 +3868,18 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             state_->evidence={{"labels",evidence},{"grid_lines",overlay.grid.size()},{"wave_lines",overlay.wave.size()},{"graph_builds",state_->graph.buildCount()},{"axis",state_->coordinateAxis},{"animation_active",state_->entrance.active()}};
         }
         } // normal hull rendering
+        markDraw("wire_and_labels_ms");
         const bool stroking=!final&&state_->gesture==State::Gesture::Stroke&&state_->moved;
         const auto& selectedInk=stroking?state_->boxPreview:state_->entities;
-        if(!selectedInk.isEmpty()&&usesControlSelectionInk(state_->kind)){
+        const auto inkKind=stroking?state_->kind:state_->entityKind;
+        if(!selectedInk.isEmpty()&&usesControlSelectionInk(inkKind)){
             painter.save();painter.setRenderHint(QPainter::Antialiasing,true);
-            if(state_->kind==HullEntity::Edge){
+            if(inkKind==HullEntity::Edge){
                 state_->drawSelectedEdges(painter,selectedInk,final,stroking,size(),dpr);
             }else state_->drawSelectedFaces(painter,selectedInk,final,stroking,rect(),dpr);
             painter.restore();
         }
+        markDraw("selection_ink_ms");
         if(!final&&!state_->plateDiagnosticFaces.isEmpty()&&snapshot->documentId==state_->plateDiagnosticDocument&&
            snapshot->revision==state_->plateDiagnosticRevision){
             painter.save();
@@ -3592,7 +3913,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
     if(!final){
         painter.save();painter.setClipRect(rect());painter.setRenderHint(QPainter::Antialiasing,true);
         for(const auto& hover:state_->hoverMotion)if(hover.alpha>.001){
-            if(hover.kind==state_->kind&&usesControlSelectionInk(hover.kind)&&state_->entities.contains(hover.id))continue;
+            if(hover.kind==state_->entityKind&&usesControlSelectionInk(hover.kind)&&state_->entities.contains(hover.id))continue;
             painter.setOpacity(hover.alpha);painter.setPen(QPen(QColor("#008f80"),hover.kind==HullEntity::Point?2.2:3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
             if(hover.kind==HullEntity::Face)painter.setBrush(QColor(0,143,128,30));else painter.setBrush(Qt::NoBrush);painter.drawPath(state_->interactionShape(hover.kind,hover.id));
         }
@@ -3633,6 +3954,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
 void HullView::paintEvent(QPaintEvent*) {
     QElapsedTimer timer;timer.start();state_->frameTime=state_->clock.elapsed();state_->entrance.beginFrame(state_->frameTime,width());
     state_->paintedHull=false;
+    state_->legendBounds={};
     QPainter painter(this);
     const auto dpr=devicePixelRatioF();
     auto& frame=state_->viewFrame;
@@ -3640,21 +3962,28 @@ void HullView::paintEvent(QPaintEvent*) {
        frame.pixels.devicePixelRatio()==dpr){
         const double ratio=state_->scale/frame.scale;
         const auto start=state_->offset-(frame.offset+frame.phase/dpr)*ratio;
-        painter.fillRect(rect(),state_->studio?state_->preferred("viewportcolor",QColor(232,239,236)):Background);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform);
-        painter.drawImage(QRectF(start,QSizeF(frame.pixels.size())*(ratio/dpr)),frame.pixels);
-        if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false,true);
-        else state_->drawShadeLegend(painter,rect(),false);
-        painter.setPen(QColor(215,222,228));painter.setBrush(Qt::NoBrush);
-        painter.drawRect(rect().adjusted(0,0,-1,-1));
-        state_->entrance.endFrame();
-        lastPaintMs=timer.nsecsElapsed()/1e6;++paintCount;
-        return;
+        const QRectF target(start,QSizeF(frame.pixels.size())*(ratio/dpr));
+        // If a panned or zoomed view exposes hull outside the retained frame,
+        // paint the new viewport instead of showing a clipped mesh.
+        const auto visibleHull=state_->inspection==State::Inspection::Faces
+            ? state_->projectedMeshBounds().adjusted(-8,-8,8,8).intersected(QRectF(rect())) : QRectF();
+        if(visibleHull.isEmpty() || target.contains(visibleHull)){
+            painter.fillRect(rect(),state_->studio?state_->preferred("viewportcolor",QColor(232,239,236)):Background);
+            painter.setRenderHint(QPainter::SmoothPixmapTransform);
+            painter.drawImage(target,frame.pixels);
+            if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false,true);
+            else state_->drawShadeLegend(painter,rect(),false);
+            painter.setPen(QColor(215,222,228));painter.setBrush(Qt::NoBrush);
+            painter.drawRect(rect().adjusted(0,0,-1,-1));
+            state_->entrance.endFrame();
+            lastPaintMs=timer.nsecsElapsed()/1e6;++paintCount;
+            return;
+        }
     }
     if(measureDragPaint)dragPaintTimings={{"paint_raster_key",dragRasterKey(state_->cameraRevision,size(),dpr,
         painter.deviceTransform().map(QPointF{})).evidence()}};
-    const bool capture=property("studio_view_divider_preview").toBool()&&state_->denseResizePreview()&&!measureDragPaint&&
-                       (state_->gesture==State::Gesture::None||state_->gesture==State::Gesture::Pan)&&
+    const bool capture=property("studio_view_divider_preview").toBool()&&state_->wantsDividerPreview()&&!measureDragPaint&&
+                       state_->gesture==State::Gesture::None&&
                        !state_->entrance.active()&&!state_->cameraMotion.active&&!state_->precise&&
                        !state_->previewSections&&state_->pendingPointPositions.isEmpty();
     const auto drawFrame=[&](QPainter& target,bool deferLegend){
@@ -3701,7 +4030,7 @@ void HullView::paintEvent(QPaintEvent*) {
 }
 void HullView::setViewDividerDragging(bool dragging){
     if(dragging){
-        state_->dividerDragging=state_->denseResizePreview();
+        state_->dividerDragging=state_->wantsDividerPreview();
         state_->shadedDividerDragging=state_->fillVisible&&state_->display&&
             !state_->display->mesh.triangles.isEmpty()&&!state_->entrance.active()&&!state_->cameraMotion.active;
         if(state_->fillRevision==state_->cameraRevision)state_->fillResizeRevision=state_->cameraRevision;
@@ -3749,6 +4078,8 @@ void HullView::resizeEvent(QResizeEvent* event) {
         state_->scheduleWire(size(),dpr,phase);
         state_->scheduleSections(size(),dpr,phase);
     }
+    positionNudgeEditor();
+    refreshTransformEditor();
     QWidget::resizeEvent(event);
 }
 #include "point_transform.inc"
@@ -3757,28 +4088,46 @@ void HullView::cancelGesture(bool committingPointMove) {
     repeatPoint_=0;
     if(!committingPointMove && (state_->precise||restorePointPreview) && onTransformPreview)onTransformPreview({});
     state_->precise=state_->soft=state_->fromHandle=false;state_->axis=state_->hoverAxis=0;state_->digits.clear();state_->weights.clear();
+    state_->dragTool=HullTransform::Move;
+    state_->axisDeltas={};
     state_->gesture=State::Gesture::None;state_->moved=false;
     state_->backgroundPreviewing=false;
     state_->backgroundStart={};state_->backgroundPreview={};
     state_->dragStarts.clear();state_->dragDelta={};state_->blockedReason.clear();
+    auto& nudge=state_->nudge;
+    nudge.keys.clear();nudge.delta={};nudge.initialPulse=false;nudge.preview=false;
+    nudge.pulse.stop();nudge.settle.stop();
     state_->boxBase.clear();state_->boxPreview.clear();state_->stroke.clear();state_->strokeFaces.clear();state_->strokeEdges.clear();
     state_->strokeFaceParts.clear();state_->strokePaint={};
     if(restorePointPreview&&onPointMovePreviewChanged)onPointMovePreviewChanged();
     unsetCursor();update();
 }
+void HullView::cancelTransformWithRightClick(){
+    state_->lastRightDragged=true;
+    state_->contextMenuOnRelease=false;
+    cancelGesture();
+    setFocus(Qt::OtherFocusReason);
+    refreshTransformEditor();
+}
 void HullView::mousePressEvent(QMouseEvent* event) {
+    if(!state_->nudge.keys.isEmpty())cancelGesture();
+    else if(state_->nudge.preview)commitNudge();
+    hideNudgeEditor();
     if (event->button()!=Qt::LeftButton && event->button()!=Qt::RightButton) {
         QWidget::mousePressEvent(event);return;
     }
     if(state_->precise){
-        if(event->button()==Qt::RightButton){cancelGesture();state_->lastRightDragged=true;}
-        else {auto &s=*state_;auto pos=event->position();const int hit=s.transformHandleAt(pos,s.movedPosition(s.pivot));
+        if(event->button()==Qt::RightButton)cancelTransformWithRightClick();
+        else if(!state_->fromHandle){auto &s=*state_;auto pos=event->position();const int hit=s.dragTool==HullTransform::Move
+                ?s.transformHandleAt(pos,s.movedPosition(s.pivot),s.dragTool):0;
             if(hit&&!s.moved){s.axis=hit;s.fromHandle=true;s.press=s.last=pos;s.digits.clear();update();}else if(s.axis)finishTransform();}
         event->accept();return;
     }
     if(event->button()==Qt::LeftButton && !event->modifiers() && canTransform()){
-        fs::Vec3 center;const int axis=state_->transformCenter(center)?state_->transformHandleAt(event->position(),center):0;
-        if(axis){updateInteractionHover(0);setFocus(Qt::MouseFocusReason);beginTransform(axis,event->position(),true);event->accept();return;}}
+        fs::Vec3 center;const int axis=state_->handleCenter(center)
+            ?state_->transformHandleAt(event->position(),center,state_->transformTool):0;
+        if(axis){updateInteractionHover(0);setFocus(Qt::MouseFocusReason);
+            beginTransform(axis,event->position(),true,state_->transformTool);event->accept();return;}}
     setFocus(Qt::MouseFocusReason);
     state_->sampleCamera(interactionTime());state_->cameraMotion.active=false;updateInteractionHover(0);
     finishPresentation();
@@ -3844,20 +4193,22 @@ void HullView::mousePressEvent(QMouseEvent* event) {
         state_->gesture=State::Gesture::Pan;setCursor(Qt::ClosedHandCursor);
     } else {
         const bool control=event->modifiers().testFlag(Qt::ControlModifier);
-        if(control&&state_->projection==HullProjection::Perspective)
+        const bool additive=event->modifiers().testFlag(Qt::ShiftModifier);
+        if(control&&!additive&&state_->projection==HullProjection::Perspective)
             state_->gesture=State::Gesture::PendingRotate;
         else if(usesControlSelectionInk(state_->kind)){
-            state_->gesture=State::Gesture::Stroke;state_->strokeAdditive=control;
-            state_->stroke.append(event->position());if(control)state_->boxPreview=state_->entities;
-        }else selectWithLeftButton(event->position(),control);
+            state_->gesture=State::Gesture::Stroke;state_->strokeAdditive=additive;
+            state_->stroke.append(event->position());if(additive&&state_->kind==state_->entityKind)state_->boxPreview=state_->entities;
+        }else selectWithLeftButton(event->position(),additive);
     }
     event->accept();
 }
 void HullView::selectWithLeftButton(QPointF position,bool additive) {
     if(state_->kind!=HullEntity::Point) {
         const auto id=entityAt(position);
-        const bool repeat=!additive&&id&&usesControlSelectionInk(state_->kind)&&state_->entities.size()==1&&state_->entities.contains(id);
-        auto ids=additive?state_->entities:QSet<fs::EntityId>{};
+        const bool sameKind=state_->kind==state_->entityKind;
+        const bool repeat=sameKind&&!additive&&id&&usesControlSelectionInk(state_->kind)&&state_->entities.size()==1&&state_->entities.contains(id);
+        auto ids=additive&&sameKind?state_->entities:QSet<fs::EntityId>{};
         if(id){if(ids.contains(id))ids.remove(id);else ids.insert(id);}
         setSelectedEntities(ids);
         if(onEntitySelectionChanged)onEntitySelectionChanged(state_->kind,state_->entities);
@@ -3891,7 +4242,10 @@ void HullView::selectWithLeftButton(QPointF position,bool additive) {
             if (state_->selection.contains(id)) state_->selection.remove(id);
             else state_->selection.insert(id);
         } else if (!state_->selection.contains(id)) state_->selection={id};
-        if (state_->selection.contains(id)) state_->selected=id;
+        if (state_->selection.contains(id)) {
+            state_->selected=id;
+            if(!state_->controlNetVisible&&onShowControlNet)onShowControlNet();
+        }
         state_->pruneSelection();
         notifySelectionChanged();
         // Modifier clicks toggle membership; they do not also start a move.
@@ -3905,14 +4259,11 @@ void HullView::selectWithLeftButton(QPointF position,bool additive) {
                     state_->blockedReason=QStringLiteral("所选点包含不可见点，不能整体移动。");break;
                 }
                 const auto& point=state_->display->points[found.value()];
-                if (point.locked) {
-                    state_->blockedReason=QStringLiteral("所选点包含锁定点，不能整体移动。");break;
-                }
-                if (ids.size()>1 && !point.batchMovable) {
-                    state_->blockedReason=QStringLiteral("所选点包含约束点，不能整体移动，请逐点编辑。");break;
-                }
+                if(point.locked||(ids.size()>1&&!point.batchMovable))continue;
                 state_->dragStarts.append({point.id,point.position});
             }
+            if(state_->blockedReason.isEmpty()&&state_->dragStarts.isEmpty())
+                state_->blockedReason=QStringLiteral("选区没有可自由移动的点。");
             if (state_->blockedReason.isEmpty()) {
                 const auto* anchor=state_->snapshot->point(id);
                 state_->dragBodySign=state_->splitBody()&&anchor&&anchor->position.x<=fs::presentation::splitLocation(*state_->snapshot)?-1:1;
@@ -3927,9 +4278,12 @@ void HullView::selectWithLeftButton(QPointF position,bool additive) {
     }
 }
 void HullView::mouseMoveEvent(QMouseEvent* event) {
+    if(state_->nudge.preview){event->accept();return;}
     if(repeatPoint_ && (event->position()-state_->press).manhattanLength()>=3)repeatPoint_=0;
-    if(state_->precise){if(state_->axis)previewTransform(event->position());else {state_->last=event->position();int axis=state_->transformHandleAt(state_->last,state_->pivot);
-        if(axis!=state_->hoverAxis){state_->hoverAxis=axis;update();}}event->accept();return;}
+    if(state_->precise){
+        if(state_->fromHandle&&event->buttons().testFlag(Qt::LeftButton))previewTransform(event->position());
+        event->accept();return;
+    }
     const auto delta=event->position()-state_->last;
     switch(state_->gesture) {
     case State::Gesture::Stroke:{
@@ -3948,15 +4302,14 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
     case State::Gesture::Rotate: {
         auto rotationDelta=delta;
         if(state_->gesture==State::Gesture::PendingRotate){
-            // Distinguish Ctrl-click selection from a drag without selecting
-            // the object underneath the start of a camera gesture.
+            // Ignore click-sized motion before starting a camera gesture.
             rotationDelta=event->position()-state_->press;
             if(rotationDelta.manhattanLength()<3)break;
             state_->gesture=State::Gesture::Rotate;setCursor(Qt::SizeAllCursor);
         }
         // Dampen both axes in proportion to magnification above the fitted view.
         // Keep the baseline through a drag; orbiting alone must not alter sensitivity.
-        const double radiansPerPixel=.008*std::min(1.,state_->orbitFitScale/state_->scale);
+        const double radiansPerPixel=fs::presentation::orbitRadiansPerPixel(state_->orbitFitScale,state_->scale);
         state_->yaw-=rotationDelta.x()*radiansPerPixel;
         state_->pitch=qBound(-Pi*0.48,state_->pitch+rotationDelta.y()*radiansPerPixel,Pi*0.48);
         state_->fitted=false;++state_->cameraRevision;update();break;
@@ -3972,9 +4325,7 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
         case HullProjection::Body:state_->dragDelta.y=state_->dragBodySign*total.x()/state_->scale;state_->dragDelta.z=-total.y()/state_->scale;break;
         case HullProjection::Perspective:break;
         }
-        if(onTransformPreview)onTransformPreview(transformMoves());
-        if(onPointMovePreviewChanged)onPointMovePreviewChanged();
-        update();break;
+        publishTransformPreview();break;
     }
     case State::Gesture::Box: {
         const auto total=event->position()-state_->press;
@@ -3995,8 +4346,8 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
     case State::Gesture::None:
         if(state_->backgroundMode!=BackgroundMode::None||state_->flowPlacement)setCursor(Qt::CrossCursor);
         else {
-            fs::Vec3 center;const int axis=!event->modifiers() && canTransform() && state_->transformCenter(center)
-                ?state_->transformHandleAt(event->position(),center):0;
+            fs::Vec3 center;const int axis=!event->modifiers() && canTransform() && state_->handleCenter(center)
+                ?state_->transformHandleAt(event->position(),center,state_->transformTool):0;
             if(axis!=state_->hoverAxis){state_->hoverAxis=axis;update();}
             if(axis){updateInteractionHover(0);setCursor(Qt::PointingHandCursor);break;}
             if(state_->pointPlacement){updateInteractionHover(0);setCursor(Qt::CrossCursor);break;}
@@ -4011,11 +4362,12 @@ void HullView::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button()!=Qt::LeftButton && event->button()!=Qt::RightButton) {
         QWidget::mouseReleaseEvent(event);return;
     }
-    if(state_->precise){if(state_->fromHandle && event->button()==Qt::LeftButton){previewTransform(event->position());finishTransform();}event->accept();return;}
+    if(state_->precise){if(state_->fromHandle && event->button()==Qt::LeftButton){
+            if(event->position()!=state_->last)previewTransform(event->position());
+            finishTransform();
+        }event->accept();return;}
     // Qt can compress move messages; use the actual release position as well.
     if (state_->gesture!=State::Gesture::None && event->position()!=state_->last) mouseMoveEvent(event);
-    if(event->button()==Qt::LeftButton&&state_->gesture==State::Gesture::PendingRotate)
-        selectWithLeftButton(state_->press,true);
     QVector<fs::PointMove> moves;
     QJsonObject backgroundChanges;
     if(state_->gesture==State::Gesture::Background&&state_->moved&&state_->editingEnabled){
@@ -4043,17 +4395,19 @@ void HullView::mouseReleaseEvent(QMouseEvent* event) {
         else selectWithLeftButton(start,add);event->accept();return;
     }
     const bool select=state_->gesture==State::Gesture::Box;
+    const bool editorWasDragged=state_->gesture==State::Gesture::Move&&state_->moved;
     const bool revealSelection=select&&state_->moved&&!state_->controlNetVisible&&
         state_->boxPreview.size()>state_->boxBase.size();
     const auto acceptedBackgroundPreview=state_->backgroundPreview;
     const bool openClickMenu=event->button()==Qt::RightButton && state_->contextMenuOnRelease &&
                              state_->gesture==State::Gesture::Pan && !state_->moved;
-    if(event->button()==Qt::RightButton){
+    if(event->button()==Qt::RightButton&&state_->gesture==State::Gesture::Pan){
         state_->lastRightDragged=state_->moved;
         state_->contextMenuOnRelease=false;
     }
     const auto repeat=event->button()==Qt::LeftButton&&!event->modifiers()&&!state_->moved && (event->position()-state_->press).manhattanLength()<3?repeatPoint_:0;
     if (select) {state_->selection=state_->boxPreview;state_->pruneSelection();}
+    if(!moves.isEmpty()&&(onPointsMoved||(moves.size()==1&&onPointMoved)))state_->rememberTransformDrag();
     cancelGesture(!moves.isEmpty());
     if(repeat && onRepeatPointClick)onRepeatPointClick(repeat);
     if(openClickMenu){
@@ -4075,49 +4429,141 @@ void HullView::mouseReleaseEvent(QMouseEvent* event) {
         else if (moves.size()==1 && onPointMoved) onPointMoved(moves[0].id,moves[0].position);
         else if (onEditRejected) onEditRejected(QStringLiteral("当前操作入口不支持多点移动。"));
     }
+    if(editorWasDragged)refreshTransformEditor();
     event->accept();
 }
 void HullView::mouseDoubleClickEvent(QMouseEvent* event) {
     if(state_->backgroundMode!=BackgroundMode::None||state_->flowPlacement||state_->pointPlacement){event->accept();return;}
-    if(event->button()==Qt::LeftButton&&state_->projection==HullProjection::Perspective&&
-        event->modifiers().testFlag(Qt::ControlModifier)){mousePressEvent(event);return;}
-    if (event->button()==Qt::LeftButton && !state_->hit(event->position())) {cancelGesture();fit();event->accept();}
-    else QWidget::mouseDoubleClickEvent(event);
+    if(event->button()==Qt::LeftButton){
+        const auto modifiers=event->modifiers();
+        if(modifiers.testFlag(Qt::ShiftModifier)||
+           (state_->projection==HullProjection::Perspective&&modifiers.testFlag(Qt::ControlModifier))){
+            mousePressEvent(event);
+            return;
+        }
+        if(!state_->hit(event->position())&&
+           (!usesControlSelectionInk(state_->kind)||!entityAt(event->position()))){
+            cancelGesture();fit();event->accept();return;
+        }
+    }
+    QWidget::mouseDoubleClickEvent(event);
 }
 void HullView::wheelEvent(QWheelEvent* event) {
-    const double delta=!event->pixelDelta().isNull()?event->pixelDelta().y()*2.0:event->angleDelta().y();
+    const double delta=fs::presentation::wheelDelta(*event);
     if(state_->precise){if(state_->soft&&delta!=0){const double extent=std::max(state_->display->mesh.extent,1e-6);
-            state_->radius=std::clamp(state_->radius*std::pow(1.25,delta/120.),extent*.00001,extent*10.);rebuildInfluence();previewTransform(state_->last);}event->accept();return;}
-    if (delta!=0) {cancelGesture();zoomAt(event->position(),std::pow(1.0015,delta));}
+            state_->radius=std::clamp(state_->radius*std::pow(1.25,delta/120.),extent*.00001,extent*10.);rebuildInfluence();publishTransformPreview();}event->accept();return;}
+    if (delta!=0) {cancelGesture();zoomAt(event->position(),fs::presentation::wheelZoomFactor(delta));}
     event->accept();
+}
+bool HullView::event(QEvent* event) {
+    if(event->type()==QEvent::ShortcutOverride&&!samePosition(state_->nudge.delta,{})&&
+       static_cast<QKeyEvent*>(event)->matches(QKeySequence::Undo)){
+        event->accept();
+        return true;
+    }
+    return QWidget::event(event);
+}
+bool HullView::eventFilter(QObject* watched,QEvent* event){
+    auto& editor=state_->transformEditor;
+    const auto type=event->type();
+    const bool press=type==QEvent::MouseButtonPress||type==QEvent::MouseButtonDblClick;
+    if(press||type==QEvent::MouseButtonRelease){
+        const bool right=static_cast<QMouseEvent*>(event)->button()==Qt::RightButton;
+        if(press){
+            editor.suppressRightMenu=right&&state_->precise;
+            if(editor.suppressRightMenu)cancelTransformWithRightClick();
+        }
+        if(right&&editor.suppressRightMenu){event->accept();return true;}
+    }
+    if(type==QEvent::ContextMenu&&static_cast<QContextMenuEvent*>(event)->reason()==QContextMenuEvent::Mouse&&
+       (state_->precise||editor.suppressRightMenu)){
+        if(state_->precise)cancelTransformWithRightClick();
+        editor.suppressRightMenu=true;
+        event->accept();return true;
+    }
+    return QWidget::eventFilter(watched,event);
 }
 void HullView::keyPressEvent(QKeyEvent* event) {
     const auto key=event->key();
-    if(state_->precise){auto &s=*state_;
-        if(key==Qt::Key_Escape){cancelGesture();}
-        else if(key==Qt::Key_Return||key==Qt::Key_Enter){if(s.axis)finishTransform();}
-        else if(key==Qt::Key_X||key==Qt::Key_Y||key==Qt::Key_Z){s.axis=key-Qt::Key_X+1;s.press=s.last;s.digits.clear();previewTransform(s.last);}
-        else if(key==Qt::Key_O){s.soft=!s.soft;rebuildInfluence();previewTransform(s.last);}
-        else if(s.axis){if(key==Qt::Key_Backspace)s.digits.chop(1);
-            else if(key>=Qt::Key_0&&key<=Qt::Key_9&&s.digits.size()<16)s.digits+=QChar('0'+key-Qt::Key_0);
-            else if((key==Qt::Key_Period||key==Qt::Key_Comma)&&!s.digits.contains('.'))s.digits+='.';
-            else if(!s.digits.isEmpty()&&s.digits.size()<18 && QStringLiteral("MCFTIN").contains(QChar(key)))s.digits+=QChar(key).toLower();
-            else if(key==Qt::Key_Minus){if(s.digits.startsWith('-'))s.digits.remove(0,1);else s.digits.prepend('-');}
-            previewTransform(s.last);}
+    if(!samePosition(state_->nudge.delta,{})&&event->matches(QKeySequence::Undo)){
+        cancelGesture();event->accept();return;
+    }
+    const bool bare=event->modifiers()==Qt::NoModifier;
+    if(bare&&(key==Qt::Key_G||key==Qt::Key_S||key==Qt::Key_R)&&
+       (state_->gesture==State::Gesture::None||(state_->precise&&!state_->fromHandle))&&
+       !state_->pointPlacement&&!state_->flowPlacement&&state_->backgroundMode==BackgroundMode::None){
+        if(!event->isAutoRepeat()){
+            const auto tool=key==Qt::Key_G?HullTransform::Move:key==Qt::Key_S?HullTransform::Scale:
+                state_->transformTool==HullTransform::Rotate?HullTransform::RotateMidship:HullTransform::Rotate;
+            if(state_->precise)cancelGesture();
+            setTransformTool(tool);
+            if(onViewAction)onViewAction(tool==HullTransform::Move?"gizmo_move":tool==HullTransform::Scale?"gizmo_scale":
+                                       tool==HullTransform::RotateMidship?"gizmo_rotate_midship":"gizmo_rotate");
+            refreshTransformEditor();
+        }
         event->accept();return;
     }
+    if(state_->precise){auto &s=*state_;
+        if(key==Qt::Key_Escape){cancelGesture();refreshTransformEditor();}
+        else if(!s.fromHandle&&(key==Qt::Key_Return||key==Qt::Key_Enter)){if(s.axis)finishTransform();}
+        else if(!s.fromHandle&&bare&&(key==Qt::Key_X||key==Qt::Key_Y||key==Qt::Key_Z)){
+            s.axis=key-Qt::Key_X+1;s.press=s.last;s.digits.clear();
+            applyTransformValue(s.dragTool==HullTransform::Scale?1.:0.);
+        }
+        else if(s.dragTool==HullTransform::Move&&bare&&key==Qt::Key_O){
+            s.soft=!s.soft;rebuildInfluence();publishTransformPreview();
+        }
+        else if(!s.fromHandle&&s.axis&&(event->modifiers()&~Qt::KeyboardModifiers(Qt::KeypadModifier))==Qt::NoModifier){
+            if(key==Qt::Key_Backspace)s.digits.chop(1);
+            else if(key>=Qt::Key_0&&key<=Qt::Key_9&&s.digits.size()<16)s.digits+=QChar('0'+key-Qt::Key_0);
+            else if((key==Qt::Key_Period||key==Qt::Key_Comma)&&!s.digits.contains('.'))s.digits+='.';
+            else if(s.dragTool==HullTransform::Move&&!s.digits.isEmpty()&&s.digits.size()<18 && QStringLiteral("MCFTIN").contains(QChar(key)))s.digits+=QChar(key).toLower();
+            else if(key==Qt::Key_Minus){if(s.digits.startsWith('-'))s.digits.remove(0,1);else s.digits.prepend('-');}
+            else{event->accept();return;}
+            if(s.digits.isEmpty())applyTransformValue(s.dragTool==HullTransform::Scale?1.:0.);
+            else {double amount;if(typedTransformValue(amount))applyTransformValue(amount);}
+        }
+        event->accept();return;
+    }
+    if(pressNudgeKey(event)){event->accept();return;}
     if((key==Qt::Key_X||key==Qt::Key_Y||key==Qt::Key_Z) && event->modifiers()==Qt::NoModifier &&
        state_->gesture==State::Gesture::None && canTransform()){
         beginTransform(key-Qt::Key_X+1,mapFromGlobal(QCursor::pos()),false);event->accept();return;
     }
     if(key==Qt::Key_Escape){
-        const bool cancelling=state_->gesture!=State::Gesture::None||state_->backgroundMode!=BackgroundMode::None||state_->flowPlacement||state_->pointPlacement;
+        const bool cancelling=!state_->nudge.keys.isEmpty()||!samePosition(state_->nudge.delta,{})||
+            state_->gesture!=State::Gesture::None||state_->backgroundMode!=BackgroundMode::None||state_->flowPlacement||state_->pointPlacement;
+        hideNudgeEditor();
         setBackgroundMode(BackgroundMode::None);setFlowPlacement(false);setPointPlacement(false);
         if(onFlowPlacementEnded)onFlowPlacementEnded();
         if(onPointPlacementEnded)onPointPlacementEnded();
+        refreshTransformEditor();
         if(!cancelling&&onViewAction)onViewAction("clear_selection");
         event->accept();
     }else QWidget::keyPressEvent(event);
 }
-void HullView::focusOutEvent(QFocusEvent* event) {cancelGesture();QWidget::focusOutEvent(event);}
+void HullView::keyReleaseEvent(QKeyEvent* event) {
+    auto& nudge=state_->nudge;
+    if(!nudge.keys.contains(event->key())){QWidget::keyReleaseEvent(event);return;}
+    if(!event->isAutoRepeat()){
+        if(nudge.initialPulse)advanceNudge();
+        nudge.keys.remove(event->key());
+        if(nudge.keys.isEmpty()){
+            nudge.pulse.stop();
+            nudge.settle.start(180);
+        }
+    }
+    event->accept();
+}
+void HullView::focusOutEvent(QFocusEvent* event) {
+    // A completed tap may still be waiting out the interval between key presses.
+    if(!state_->transformEditorContains(QApplication::focusWidget())&&
+       (!state_->nudge.keys.isEmpty()||(!state_->nudge.preview&&samePosition(state_->nudge.delta,{}))))cancelGesture();
+    QTimer::singleShot(0,this,[this]{refreshTransformEditor();});
+    QWidget::focusOutEvent(event);
+}
+void HullView::focusInEvent(QFocusEvent* event) {
+    QWidget::focusInEvent(event);
+    refreshTransformEditor();
+}
 void HullView::leaveEvent(QEvent* event){if(state_->hoverAxis){state_->hoverAxis=0;unsetCursor();update();}updateInteractionHover(0);QWidget::leaveEvent(event);}

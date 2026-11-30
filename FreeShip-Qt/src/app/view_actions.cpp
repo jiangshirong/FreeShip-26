@@ -4,6 +4,7 @@
 #include "studio_ui.h"
 #include "preferences_store.h"
 #include "light_dialog.h"
+#include <QAction>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QPainter>
@@ -12,6 +13,14 @@
 #include <QStatusBar>
 
 void MainWindow::viewAction(HullView* view,const QString& action){
+    const char* transform=action=="gizmo_move"?"StudioTransformMove":
+                          action=="gizmo_scale"?"StudioTransformScale":
+                          action=="gizmo_rotate"?"StudioTransformRotateCW":
+                          action=="gizmo_rotate_midship"?"StudioTransformRotateMidship":nullptr;
+    if(transform){
+        if(auto* tool=findChild<QAction*>(QString::fromLatin1(transform)))tool->trigger();
+        return;
+    }
     if(!session_.ready()||!view||view->snapshot()!=session_.model())return;
     if(action=="clear_selection"){modelingAction(action);return;}
     if(action=="light_settings"){openLightDialog(view);return;}

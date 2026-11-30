@@ -51,6 +51,7 @@ DevelopedPlates DevelopedPlates::parse(const QJsonObject& root){
         auto o=value.toObject();DevelopedPlate p;p.name=o["name"].toString();if(p.name.isEmpty())invalid();
         const auto nameFields=o["name_fields"].toObject();
         p.layerName=nameFields["layer"].toString();
+        p.layerId=quint64(nameFields["layer_id"].toInteger());
         p.partNumber=nameFields["part"].toInt();
         p.sideSuffix=nameFields["side"].toString();
         p.color=color(o["color"]);p.dxfColor=index(o["dxf_color"],256);p.joinedMirror=o["joined_mirror"].toBool();

@@ -85,24 +85,40 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             int total=0;for(auto* view:views_)total+=view->viewSettingsEvidence()["fill_renders"].toInt();
             return total;
         };
+        const auto faceProjections=[&]{
+            int total=0;
+            for(auto* view:views_)total+=view->viewSettingsEvidence()["face_projection_builds"].toInt();
+            return total;
+        };
         const auto anchors=[&]{
             QVector<QPointF> pixels;for(auto* view:views_)pixels<<view->project(original->minimum)<<view->project(original->maximum);
             return pixels;
         };
-        const std::array<QString,4> modes{"fill","shade_1","shade_2","shade_3"};
+        const std::array<QString,5> modes{"fill","shade_1","shade_2","shade_3","inspect_faces"};
         QJsonObject modesEvidence;
         for(const auto& mode:modes){
             for(auto* view:views_){
                 if(!view->selectDisplayMode(mode))throw std::runtime_error("Display mode unavailable");
                 view->fit();
             }
+            QSet<fs::EntityId> selected;
+            if(mode=="inspect_faces"){
+                for(const auto& face:original->faces)selected.insert(face.id);
+                selectEntities(HullEntity::Face,selected);
+            }
+            const auto selectionPreserved=[&]{
+                return selected.isEmpty()||std::all_of(views_.begin(),views_.end(),[&](const auto* view){
+                    return view->selectedEntities()==selected;
+                });
+            };
             wait(280);
             const QPoint start=handle->geometry().center();
             const int shadeBefore=renders();
+            const int facesBefore=faceProjections();
             const QPoint excursion(std::max(12,canvas->width()/13),std::max(8,canvas->height()/16));
             send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
-            QJsonArray timings;
-            bool complete=true,tracks=true;
+            QJsonArray timings,layoutTimings;
+            bool complete=true,tracks=true,keepsSelection=selectionPreserved();
             QPoint at=start;
             for(int step=1;step<=24;++step){
                 at=start+(step<=12?excursion*step/12:excursion-excursion*(step-12)/18);
@@ -110,13 +126,16 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
                 for(int j=0;j<4;++j)paints[j]=views_[j]->paintCount;
                 QElapsedTimer elapsed;elapsed.start();
                 send(QEvent::MouseMove,at,Qt::NoButton,Qt::LeftButton);
+                layoutTimings.append(elapsed.nsecsElapsed()/1e6);
                 QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                 timings.append(elapsed.nsecsElapsed()/1e6);
                 for(int j=0;j<4;++j)complete&=paints[j]!=views_[j]->paintCount;
                 tracks&=(handle->geometry().center()-at).manhattanLength()<=4;
+                keepsSelection&=selectionPreserved();
             }
             const auto beforeRelease=anchors();
             const int duringRenders=renders()-shadeBefore;
+            const int duringFaceProjections=faceProjections()-facesBefore;
             QElapsedTimer release;release.start();
             send(QEvent::MouseButtonRelease,at,Qt::LeftButton,Qt::NoButton);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
@@ -130,14 +149,64 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
                 if(!view->image(view->devicePixelRatioF()).save(path))throw std::runtime_error("Cannot capture settled shade");
                 finalImages.append(path);
             }
-            modesEvidence[mode]=QJsonObject{{"frame_ms",timings},{"fill_renders",duringRenders},
-                {"release_ms",releaseMs},{"final_images",finalImages},{"legends",legends}};
+            modesEvidence[mode]=QJsonObject{{"frame_ms",timings},{"layout_ms",layoutTimings},{"fill_renders",duringRenders},
+                {"face_projection_builds",duringFaceProjections},{"release_ms",releaseMs},{"final_images",finalImages},
+                {"legends",legends},{"selected_faces",selected.size()}};
             workflowCase("shaded-divider."+mode+".layout",complete&&tracks&&sameProjection);
+            if(mode=="inspect_faces"){
+                workflowCase("shaded-divider.inspect_faces.selection",!selected.isEmpty()&&keepsSelection&&selectionPreserved());
+                workflowCase("shaded-divider.inspect_faces.reuses-frame",duringFaceProjections==0,
+                             QString::number(duringFaceProjections));
+            }
+        }
+        const auto pan=[&](HullView* view, const QString& tag){
+            const QPoint start=view->rect().center();
+            const auto anchor=view->project(original->minimum);
+            auto sendPan=[&](QEvent::Type type,QPoint position,Qt::MouseButton button,Qt::MouseButtons buttons){
+                QMouseEvent event(type,position,view->mapToGlobal(position),button,buttons,Qt::NoModifier);
+                QApplication::sendEvent(view,&event);
+            };
+            sendPan(QEvent::MouseButtonPress,start,Qt::RightButton,Qt::RightButton);
+            QJsonArray frames, movingPaints, eventCosts;
+            bool follows=true;
+            QPoint position=start;
+            const int builds=view->viewSettingsEvidence()["face_projection_builds"].toInt();
+            const int controlBuilds=view->viewSettingsEvidence()["inspection_control_projection_builds"].toInt();
+            for(int step=1;step<=40;++step){
+                position=start+QPoint(step<=20?step*5:(40-step)*5,
+                                      step<=20?step*2:(40-step)*2);
+                const auto count=view->paintCount;
+                QElapsedTimer elapsed;elapsed.start();
+                sendPan(QEvent::MouseMove,position,Qt::NoButton,Qt::RightButton);
+                eventCosts.append(elapsed.nsecsElapsed()/1e6);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                frames.append(elapsed.nsecsElapsed()/1e6);
+                movingPaints.append(view->paintCount!=count);
+                follows&=QLineF(view->project(original->minimum),anchor+position-start).length()<.01;
+            }
+            const auto during=view->viewSettingsEvidence();
+            sendPan(QEvent::MouseButtonRelease,position,Qt::RightButton,Qt::NoButton);
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            const bool paints=std::all_of(movingPaints.begin(),movingPaints.end(),[](auto value){return value.toBool();});
+            workflowCase("shaded-divider.pan."+tag,paints&&follows&&view->selectedEntities().size()==original->faces.size());
+            const int controlProjections=during["inspection_control_projection_builds"].toInt()-controlBuilds;
+            if(tag.startsWith("grid-"))
+                workflowCase("shaded-divider.pan-reuses-control-projection."+tag,
+                             controlBuilds>0&&controlProjections==0,QString::number(controlProjections));
+            return QJsonObject{{"view",tag},{"frame_ms",frames},{"event_ms",eventCosts},
+                {"face_projection_builds",during["face_projection_builds"].toInt()-builds},
+                {"control_projection_builds",controlProjections}};
+        };
+        QJsonArray panEvidence;
+        for(const bool net:{false,true}){
+            for(auto* view:views_)view->setControlNetVisible(net);
+            wait(100);
+            for(int i=0;i<4;++i)panEvidence.append(pan(views_[i],(net?"grid-":"mesh-")+QString::number(i)));
         }
         workflowCase("shaded-divider.document-unmodified",session_.model()==original&&session_.modified()==modified);
-        workflowArtifacts_["shaded_divider"]=QJsonObject{{"modes",modesEvidence},
+        workflowArtifacts_["shaded_divider"]=QJsonObject{{"modes",modesEvidence},{"selected_face_pan",panEvidence},
             {"control_faces",int(original->faces.size())},{"triangles",int(original->triangles.size())},
-            {"dpr",views_[0]->devicePixelRatioF()}};
+            {"dpr",views_[0]->devicePixelRatioF()},{"canvas",QJsonArray{canvas->width(),canvas->height()}}};
         return;
     }
     if(exchangeWorkflow_){
@@ -289,7 +358,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
         selectEntities(HullEntity::Face,faces);
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         const auto sendStroke=[&](QEvent::Type type,QPoint at,Qt::MouseButton button,Qt::MouseButtons buttons){
-            QMouseEvent event(type,at,faceView->mapToGlobal(at),button,buttons,Qt::ControlModifier);
+            QMouseEvent event(type,at,faceView->mapToGlobal(at),button,buttons,Qt::ShiftModifier);
             QApplication::sendEvent(faceView,&event);
         };
         const QPoint origin(30,35),lineEnd(130,35);

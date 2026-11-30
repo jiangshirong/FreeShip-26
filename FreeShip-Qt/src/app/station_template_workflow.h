@@ -308,6 +308,41 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
     if(cmd["measure_station_shell"].toBool())dialog->setProperty("measure_station_shell",true);
     dialog->findChild<QComboBox*>("FrameContourType")->setCurrentIndex(cmd.contains("kit")?2:cmd["thickness"].toDouble()>0?1:0);
     QJsonObject evidence;
+    if(cmd["exercise_check_sweep"].toBool()){
+        auto* list=dialog->findChild<QListWidget*>("FrameStations");
+        if(!list||list->count()<3||!list->isVisibleTo(dialog))throw std::runtime_error("Missing checkable stations");
+        auto* viewport=list->viewport();
+        const auto states=[list]{
+            QJsonArray values;
+            for(int row=0;row<list->count();++row)values.append(list->item(row)->checkState()==Qt::Checked);
+            return values;
+        };
+        const auto mouse=[viewport](QEvent::Type type,QPoint at){
+            QMouseEvent event(type,at,viewport->mapToGlobal(at),
+                type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(viewport,&event);
+        };
+        const int checkX=list->style()->pixelMetric(QStyle::PM_IndicatorWidth,nullptr,list)/2+3;
+        const QPoint first(checkX,list->visualItemRect(list->item(0)).center().y());
+        const QPoint third(checkX,list->visualItemRect(list->item(2)).center().y());
+        const auto sweep=[&]{
+            mouse(QEvent::MouseButtonPress,first);
+            mouse(QEvent::MouseMove,third);
+            mouse(QEvent::MouseMove,first);
+            mouse(QEvent::MouseButtonRelease,third);
+        };
+        evidence["station_checks_before"]=states();
+        sweep();
+        evidence["station_checks_after"]=states();
+        sweep();
+        evidence["station_checks_restored"]=states();
+        mouse(QEvent::MouseButtonPress,first);
+        mouse(QEvent::MouseButtonRelease,first);
+        evidence["station_single_click"]=states();
+        mouse(QEvent::MouseButtonPress,first);
+        mouse(QEvent::MouseButtonRelease,first);
+    }
     if(cmd.contains("kit")||cmd.contains("mould")){
         const bool kit=cmd.contains("kit");
         const auto key=kit?QStringLiteral("kit"):QStringLiteral("mould");
@@ -355,18 +390,22 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             expected.removeAt(row);
             if(captureStations()!=expected)throw std::runtime_error("Station row action did not remove its own row");
         };
-        const auto insert=[&](int row,double x){
+        const auto insert=[&](int after,double x){
             const int count=grid->rowCount();
-            if(count>0)grid->setCurrentCell(row-1,1);
+            const auto original=captureStations();
+            if(count>0)grid->setCurrentCell(after,1);
             add->click();
             if(grid->rowCount()!=count+1)throw std::runtime_error("Station insertion failed");
-            commit(row,x);
+            auto existing=captureStations();
+            existing.removeLast();
+            evidence[key+"_new_station_appended"]=existing==original && grid->currentRow()==count;
+            commit(count,x);
         };
         if(edits.contains("remove_row"))remove(edits["remove_row"].toInt());
-        if(edits.contains("insert_x"))insert(edits["insert_row"].toInt(),edits["insert_x"].toDouble());
+        if(edits.contains("insert_x"))insert(edits["insert_row"].toInt()-1,edits["insert_x"].toDouble());
         if(edits.contains("positions")){
             while(grid->rowCount()>0)remove(grid->rowCount()-1);
-            for(const auto x:positions)insert(grid->rowCount(),x.toDouble());
+            for(const auto x:positions)insert(grid->rowCount()-1,x.toDouble());
         }
         const auto beforeSwitch=captureStations();
         evidence[key+"_stations_after"]=beforeSwitch;

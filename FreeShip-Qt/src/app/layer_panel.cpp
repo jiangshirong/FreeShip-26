@@ -171,12 +171,20 @@ protected:
     void mousePressEvent(QMouseEvent* e)override{
         const auto point=e->position().toPoint();
         stopReorder();
-        if(e->button()==Qt::LeftButton)if(auto* rowItem=itemAt(point)){
-            source_=rowItem->data(Qt::UserRole).toULongLong();sourceRow_=row(rowItem);start_=point;
+        if(e->button()==Qt::LeftButton){
+            auto* rowItem=itemAt(point);
+            source_=rowItem?rowItem->data(Qt::UserRole).toULongLong():0;
+            blankPress_=!source_;
+            if(blankPress_){e->accept();return;}
+            sourceRow_=row(rowItem);start_=point;
         }
         QListWidget::mousePressEvent(e);
     }
     void mouseMoveEvent(QMouseEvent* e)override{
+        if(blankPress_){
+            if(e->buttons().testFlag(Qt::LeftButton)){e->accept();return;}
+            blankPress_=false;
+        }
         if(source_&&e->buttons().testFlag(Qt::LeftButton)){
             pointer_=e->position().toPoint();
             if(canReorder&&!canReorder()){stopReorder();QListWidget::mouseMoveEvent(e);return;}
@@ -188,6 +196,7 @@ protected:
         QListWidget::mouseMoveEvent(e);
     }
     void mouseReleaseEvent(QMouseEvent* e)override{
+        if(blankPress_&&e->button()==Qt::LeftButton){blankPress_=false;e->accept();return;}
         const auto id=source_;const bool dragging=dragging_;
         const int slot=dragging?insertionSlot(e->position().toPoint()):-1;
         const int destination=slot>sourceRow_?slot-1:slot;
@@ -201,6 +210,14 @@ protected:
             e->accept();return;
         }
         QListWidget::mouseReleaseEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent* e)override{
+        const auto* item=itemAt(e->position().toPoint());
+        if(e->button()==Qt::LeftButton&&(!item||!item->data(Qt::UserRole).toULongLong())){
+            mousePressEvent(e);
+            return;
+        }
+        QListWidget::mouseDoubleClickEvent(e);
     }
     void paintEvent(QPaintEvent* e)override{
         QListWidget::paintEvent(e);
@@ -237,6 +254,7 @@ private:
     fs::EntityId source_=0;
     int sourceRow_=0;
     bool dragging_=false;
+    bool blankPress_=false;
     QPoint start_,pointer_;
 };
 
@@ -326,6 +344,7 @@ LayerPanel::LayerPanel(QWidget* parent) : QWidget(parent), state_(std::make_uniq
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 8, 8, 8);
     s.empty = new StudioMessage(StudioMessageRole::Explanation,uiText("未打开船模"));
+    s.empty->setObjectName("LayerNoDocument");
     s.empty->setWordWrap(true); layout->addWidget(s.empty);
     s.list = new LayerList;
     s.list->canReorder=[this]{return state_->editingEnabled;};
@@ -398,9 +417,18 @@ LayerPanel::LayerPanel(QWidget* parent) : QWidget(parent), state_(std::make_uniq
     connect(s.list, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* current) {
         auto& state = *state_;
         if (state.loading) return;
+        const auto id=current?current->data(Qt::UserRole).toULongLong():fs::EntityId{};
+        if(!id){
+            if(state.layer(state.selected)){
+                const QSignalBlocker block(state.list);
+                setSelectedLayerId(state.selected);
+            }
+            return;
+        }
+        if(id==state.selected)return;
         state.list->stopNameEditing();
         commitText();
-        state.selected = current ? current->data(Qt::UserRole).toULongLong() : 0;
+        state.selected = id;
         loadSelected();
         if(onSelectionChanged)onSelectionChanged();
     });
@@ -618,6 +646,7 @@ void LayerPanel::insertRow(int index,const fs::Layer& layer){
     auto* row=rowContainer(item);
     auto* visibility=rowButton(row,layer.visible?"LayerVisible":"LayerHidden","显示图层",new LayerVisibilityButton);
     visibility->setCheckable(true);visibility->setChecked(layer.visible);
+    visibility->setProperty("studio_sweep_toggle",true);
     visibility->setProperty("layer_action","visibility");visibility->setProperty("layer_id",QVariant::fromValue(layer.id));
     s.visibility.insert(layer.id,visibility);
     visibility->setProperty("layer_visible",layer.visible);
@@ -698,7 +727,7 @@ void LayerPanel::loadSelected() {
 void LayerPanel::updateEnabledState() {
     auto& s = *state_;
     const bool selected = s.snapshot && s.layer(s.selected);
-    s.empty->setVisible(!selected); s.list->setVisible(s.snapshot && !s.rows.isEmpty());
+    s.empty->setVisible(!s.snapshot); s.list->setVisible(s.snapshot && !s.rows.isEmpty());
     s.properties->setEnabled(selected && (s.editingEnabled||s.listAllowed));
     const bool editable=s.editingEnabled;
     s.list->setEnabled(editable||s.listAllowed);

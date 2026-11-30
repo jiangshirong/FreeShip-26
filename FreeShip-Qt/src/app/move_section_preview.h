@@ -37,9 +37,10 @@ public:
     using RasterLayers=std::array<std::shared_ptr<const HullView::DragShellRaster>,4>;
     using RasterJobs=std::array<HullView::DragRasterJob,4>;
 private:
-    struct Input {Source source;QVector<fs::PointMove> moves;quint64 generation=0;int kind=0;double coordinate=0;bool full=false;Sections baseline;std::shared_ptr<Cache> cache;QSet<fs::EntityId> seeds;bool profile=false;RasterJobs rasterJobs;Cancel cancelled;RasterLayers originalRaster;};
+    struct Input {Source source;QVector<fs::PointMove> moves;quint64 generation=0;int kind=0;double coordinate=0;bool full=false;Sections baseline;std::shared_ptr<Cache> cache;QSet<fs::EntityId> seeds;bool profile=false;RasterJobs rasterJobs;Cancel cancelled;RasterLayers originalRaster;bool fullContext=true;};
     struct Result {Sections display,baseline;DragSections pairs;DragShell shell;QJsonObject timings;RasterLayers raster;};
     QTimer delay;QFutureWatcher<Result> watcher;Input latest{},active{};bool running=false,queued=false;quint64 epoch=0;
+    QElapsedTimer lastKeyboardPreview;
     struct Warmed { bool ok=false; double ms=0; };
     QTimer warmDelay;
     QFutureWatcher<Warmed> warmWatcher;
@@ -211,7 +212,9 @@ private:
             mark("prepare_points_ms");
             QVector<fs::Section> current;
             if(specs.isEmpty())cache.geometry->updatePreviewPoints(geom);else current=slice(input,std::move(specs),cache);
-            auto shell=std::make_shared<QVector<DragShellEdge>>();shell->reserve(cache.traces.size());
+            auto shell=std::make_shared<DragShellFrame>();
+            shell->fullContext=req.fullContext;
+            shell->edges.reserve(cache.traces.size());
             const auto& mesh=cache.geometry->mesh();
             mark("refine_and_slice_ms");
             for(auto& t:cache.traces){
@@ -220,8 +223,12 @@ private:
                 const auto& knots=std::as_const(t.last.points);
                 for(qsizetype j=0;j<knots.size();++j){auto p=mesh.points[indices[first+j]].position;const auto& q=knots[j];
                     if(p.x!=q.x||p.y!=q.y||p.z!=q.z){t.last=traceShape(mesh,t);t.lastCubics=fs::presentation::splineCubics(t.last);break;}}
-                const bool focus=req.seeds.contains(t.a)||req.seeds.contains(t.b);
-                shell->append({t.a,t.b,t.symmetric,focus?t.rest:fs::SectionSpline{},t.last,!focus,
+                // Keyboard steps retain the base drawing and emphasize every
+                // subdivided edge that actually changed, including neighbors.
+                const bool focus=req.fullContext?(req.seeds.contains(t.a)||req.seeds.contains(t.b)):
+                    !std::equal(t.rest.points.cbegin(),t.rest.points.cend(),t.last.points.cbegin(),t.last.points.cend(),
+                        [](auto a,auto b){return a.x==b.x&&a.y==b.y&&a.z==b.z;});
+                shell->edges.append({t.a,t.b,t.symmetric,focus?t.rest:fs::SectionSpline{},t.last,!focus,
                                focus?t.restCubics:QVector<fs::presentation::Cubic>{},t.lastCubics});}
 
             mark("shell_splines_ms");
@@ -243,11 +250,25 @@ private:
         }
         if(warmDelay.isActive()){warmDelay.stop();warmPhase="on-demand";}
         active=latest;active.cache=gestureCache;queued=false;running=true;
+        if(!active.fullContext)lastKeyboardPreview.start();
         if(active.kind==originalKind&&active.coordinate==originalCoordinate)active.baseline=original;
         active.rasterJobs=prepareRaster(false);
-        if(active.seeds==originalSelection)active.originalRaster=preparedOriginal;
+        if(active.fullContext&&active.seeds==originalSelection)active.originalRaster=preparedOriginal;
         auto promise=std::make_shared<QPromise<Result>>();promise->start();watcher.setFuture(promise->future());
         QThreadPool::globalInstance()->start([promise,req=active]{promise->addResult(cut(req));promise->finish();});}
+    void scheduleStart(){
+        if(!queued||running||delay.isActive())return;
+        // Keep input and control-net paints responsive during a burst. The
+        // worker always samples the newest keyboard position at this cadence.
+        constexpr qint64 keyboardPreviewInterval=120;
+        const int wait=latest.fullContext?0:lastKeyboardPreview.isValid()
+            ?int(std::max<qint64>(0,keyboardPreviewInterval-lastKeyboardPreview.elapsed())):24;
+        delay.start(wait);
+    }
+    void startNext(){
+        if(queued&&latest.fullContext)start();
+        else scheduleStart();
+    }
     void scheduleWarm(){
         if(warmWanted&&!reusable&&!warmCancelled&&!queued&&!running&&warmPhase.isEmpty()){
             warmPhase="scheduled";warmDelay.start();
@@ -279,11 +300,11 @@ private:
         if(std::none_of(jobs.begin(),jobs.end(),[](const auto& job){return bool(job);}))return;
         // Copy only shared, immutable baseline cubics, before the interactive
         // worker can mutate the evaluator. Retain a single selection per window.
-        auto shell=std::make_shared<QVector<DragShellEdge>>();
-        shell->reserve(reusable->traces.size());
+        auto shell=std::make_shared<DragShellFrame>();
+        shell->edges.reserve(reusable->traces.size());
         for(const auto& trace:std::as_const(reusable->traces)){
             const bool focus=originalSelection.contains(trace.a)||originalSelection.contains(trace.b);
-            shell->append({trace.a,trace.b,trace.symmetric,{},{},!focus,
+            shell->edges.append({trace.a,trace.b,trace.symmetric,{},{},!focus,
                            focus?trace.restCubics:QVector<fs::presentation::Cubic>{},{}});
         }
         struct OriginalPool:QThreadPool{OriginalPool(){setMaxThreadCount(1);setThreadPriority(QThread::LowPriority);}};
@@ -309,7 +330,7 @@ private:
 public:
     MoveSectionPreview(QObject *parent,Publish publish,std::function<RasterJobs(bool)> capture)
         :QObject(parent),show(std::move(publish)),prepareRaster(std::move(capture)){
-        delay.setSingleShot(true);delay.setInterval(0);connect(&delay,&QTimer::timeout,this,[this]{start();});
+        delay.setSingleShot(true);connect(&delay,&QTimer::timeout,this,[this]{start();});
         warmDelay.setSingleShot(true);warmDelay.setInterval(120);connect(&warmDelay,&QTimer::timeout,this,[this]{startWarm();});
         originalDelay.setSingleShot(true);originalDelay.setInterval(100);
         connect(&originalDelay,&QTimer::timeout,this,[this]{startOriginal();});
@@ -325,10 +346,18 @@ public:
                 const auto result=warmWatcher.result();if(result.ok)reusable=std::move(preparing);warmMs=result.ms;
                 warmPhase=reusable?"ready":"unavailable";
             }
-            warming={};preparing.reset();warmCancelled.reset();start();scheduleWarm();scheduleOriginal();
+            warming={};preparing.reset();warmCancelled.reset();startNext();scheduleWarm();scheduleOriginal();
         });
         connect(&watcher,&QFutureWatcher<Result>::finished,this,[this]{running=false;
-            if(active.generation==epoch){auto result=watcher.result();if(result.display){original=result.baseline;originalKind=active.kind;originalCoordinate=active.coordinate;show(active.source.model,result.display,result.pairs,result.shell,result.timings,result.raster);}}active={};start();scheduleWarm();scheduleOriginal();});}
+            if(active.generation==epoch){
+                auto result=watcher.result();
+                if(result.display){
+                    original=result.baseline;originalKind=active.kind;originalCoordinate=active.coordinate;
+                    if(active.fullContext||!queued)show(active.source.model,result.display,result.pairs,result.shell,result.timings,result.raster);
+                }
+            }
+            active={};startNext();scheduleWarm();scheduleOriginal();
+        });}
     ~MoveSectionPreview() override {originalWanted=false;invalidateOriginal(true);hold();if(warmCancelled)warmCancelled->store(true,std::memory_order_relaxed);}
     void setSource(QString path,Model model,bool prepareAhead,bool prepareOriginal=false){
         const Source source{std::move(path),std::move(model)};
@@ -351,9 +380,9 @@ public:
     void hold(){
         ++epoch;queued=false;latest={};original.reset();
         if(gestureCancelled)gestureCancelled->store(true,std::memory_order_relaxed);
-        gestureCancelled.reset();gestureCache.reset();delay.stop();scheduleOriginal();
+        gestureCancelled.reset();gestureCache.reset();delay.stop();lastKeyboardPreview.invalidate();scheduleOriginal();
     }
-    void request(QString path,Model model,const QVector<fs::PointMove>& moves,int kind,double coordinate,bool full,const QSet<fs::EntityId>& seeds,bool profile){
+    void request(QString path,Model model,const QVector<fs::PointMove>& moves,int kind,double coordinate,bool full,const QSet<fs::EntityId>& seeds,bool profile,bool fullContext){
         if(moves.isEmpty()||!model||(!kind&&(!full||model->sections.isEmpty()))){hold();show({},{},{},{},{},{});return;}
         setSource(std::move(path),std::move(model),false);
         // If the gesture gets here first, don't let a scheduled warmup jump the queue.
@@ -362,7 +391,7 @@ public:
             gestureCancelled=std::make_shared<std::atomic_bool>(false);
             if(originalCancelled||originalDelay.isActive())invalidateOriginal(false);
         }
-        latest={current,moves,epoch,kind,coordinate,full,{},{},seeds,profile,{},gestureCancelled,{}};queued=true;
-        if(!running&&!delay.isActive())delay.start();
+        latest={current,moves,epoch,kind,coordinate,full,{},{},seeds,profile,{},gestureCancelled,{},fullContext};queued=true;
+        scheduleStart();
     }
 };

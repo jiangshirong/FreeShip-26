@@ -272,10 +272,10 @@ public:
         for (size_t i=0;i<net_.faces.size();++i) {const auto &p=net_.faces[i].points;for (size_t j=0;j<p.size();++j) {pointFaces_[size_t(p[j])].push_back(int(i));const int e=edge(p[j],p[(j+1)%p.size()]);if (e>=0) edgeFaces_[size_t(e)].push_back(int(i));}}
     }
     void autoGroup(const QJsonObject &request) {
-        std::vector<bool> chosen(net_.faces.size(),false),visited(net_.faces.size(),false);
+        std::vector<bool> chosen(net_.faces.size(),!request.contains("ids")),visited(net_.faces.size(),false);
         if (request.contains("ids")) {
             for (int face:selectedFaces(request)) chosen[size_t(face)]=true;
-        } else for (size_t i=0;i<net_.faces.size();++i) chosen[i]=layers_[size_t(layerOf(int(i)))].visible();
+        }
         for (int seed:stableOrder_) if (chosen[size_t(seed)] && !visited[size_t(seed)]) {
             std::vector<int> queue{seed};visited[size_t(seed)]=true;
             for (size_t head=0;head<queue.size();++head) {const int f=queue[head];const auto &p=net_.faces[size_t(f)].points;
@@ -297,7 +297,7 @@ public:
         // Many isolated faces/layers must not repeatedly clear O(all faces).
         std::vector<bool> todo(net_.faces.size(),false),check(net_.faces.size(),false),remaining(net_.faces.size(),false);
         std::vector<int> filtered;
-        for (size_t layer=0;layer<count;++layer) if (hasSelection || layers_[layer].visible()) {
+        for (size_t layer=0;layer<count;++layer) {
             const auto &layerFaces=layers_[layer].faces;
             if (hasSelection) {
                 filtered.clear();

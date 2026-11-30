@@ -135,6 +135,7 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
         const double density=(input.imperial?m.waterDensity/(1000*.3048*.3048*.3048/.45359237):m.waterDensity)*1000;
         const double depth=option(o,"depth",10000,T,10000);auto field=[&](const QString& label,const QString& value){out<<"# "<<label<<'\n'<<value<<'\n';};
         auto rows=[&](QChar separator){for(const auto& row:offsets){for(size_t j=0;j<row.size();++j){if(j)out<<separator;out<<n(row[j]);}out<<'\n';}};
+        QJsonObject waveDefaults;
         if(format=="michlet"){
             // Michlet 9.33 manual sections 8/8.1: a nonzero first row is parsed
             // as a mathematical hull-series selector, not as a blunt bow.
@@ -144,10 +145,13 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
             for(auto label:{"Input type","Input subtype","Output type","Output subtype","Course"})field(label,"0");field("Number of hulls",n(hulls));field("Gravity",n(option(o,"gravity",9.80665,9.6,9.9)));field("Density kg/m3",n(density));field("Kinematic viscosity x 10^-6",n(option(o,"viscosity",1.18831,.8,1.31)));field("Eddy viscosity","10");field("Water depth",n(depth));
             field("Air density","1.26");field("Air viscosity","14.4");field("Wind speed","0");field("Wind direction","0");field("Minimum speed m/s",n(speed0));field("Maximum speed m/s",n(speed1));field("Number of speeds",n(ns));field("Leeway","0");field("Wave drag Ntheta","1024");
             double friction=option(o,"friction",1,0,2),form=option(o,"form_factor",0,0,3);if(friction!=std::floor(friction)||(form!=0&&form!=3))bad("阻力方法参数无效。");field("Skin friction method",n(friction));field("Form factor method",n(form));field("Viscous form factor","1");field("Wave form factor","1");field("Pressure method","1");field("Stations",n(nx));field("Waterlines",n(nz));field("Loading type","3");field("Loading parameters","1.0,0.0,0.0");
-            double r0=option(o,"r0",1.5*length,0,1e9),r1=option(o,"r1",5*length,r0,1e9);if(r1==r0)bad("波形半径区间不能为零。");
+            const double near=1.5*length, far=5*length, side=far*std::tan(std::acos(-1.)/6);
+            waveDefaults = {{"r0", near}, {"r1", far}, {"wave_x0", near}, {"wave_x1", far},
+                            {"wave_y0", -side}, {"wave_y1", side}};
+            double r0=option(o,"r0",near,0,1e9),r1=option(o,"r1",far,r0,1e9);if(r1==r0)bad("波形半径区间不能为零。");
             int nr=samples(o,"nr"),nb=samples(o,"nbeta"),wx=samples(o,"wave_nx"),wy=samples(o,"wave_ny");if(qint64(nr)*nb>1000000||qint64(wx)*wy>1000000)bad("每个波形区域最多一百万个采样点。");
-            double x0=option(o,"wave_x0",1.5*length,-1e9,1e9),x1=option(o,"wave_x1",5*length,x0,1e9);
-            double y0=option(o,"wave_y0",-5*length*std::tan(std::acos(-1.)/6),-1e9,1e9),y1=option(o,"wave_y1",5*length*std::tan(std::acos(-1.)/6),y0,1e9);
+            double x0=option(o,"wave_x0",near,-1e9,1e9),x1=option(o,"wave_x1",far,x0,1e9);
+            double y0=option(o,"wave_y0",-side,-1e9,1e9),y1=option(o,"wave_y1",side,y0,1e9);
             if(x1==x0||y1==y0)bad("矩形波形区域的长度和宽度必须大于零。");
             field("R0",n(r0));field("R1",n(r1));field("Beta",n(option(o,"beta",22.5,.01,90)));field("Nr",n(nr));field("Nbeta",n(nb));
             field("Wave x0",n(x0));field("Wave x1",n(x1));field("Wave y0",n(y0));field("Wave y1",n(y1));field("Nwx",n(wx));field("Nwy",n(wy));
@@ -175,6 +179,7 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
             *preview={{"format","FreeShipOffsetPreview"},{"version",1},{"document_id",m.documentId},{"revision",qint64(m.revision)},
                 {"stations",nx},{"waterlines",nz},{"hulls",hulls},{"hull_mode",mode},{"separation_m",separation},
                 {"length_m",length},{"draft_m",T},{"half_breadths_m",table}};
+            if (!waveDefaults.isEmpty()) preview->insert("automatic_wave_bounds", waveDefaults);
         }
     }else bad("未知网格输出格式。");
     out.flush();diagnostics["stations"]=stations;diagnostics["points"]=points;return {bytes,diagnostics};

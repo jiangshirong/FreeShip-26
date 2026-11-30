@@ -44,6 +44,7 @@
 #include <QSaveFile>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
 #include "station_comparison_dialog.h"
@@ -71,10 +72,10 @@ QByteArray contents(const QString& path) {
     return file.readAll();
 }
 bool samePoint(fs::Vec3 a, fs::Vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
-struct SelectionLimits {qsizetype found=0,lockedCount=0;bool locked=false,constrained=false;};
+struct SelectionLimits {qsizetype found=0,lockedCount=0,movableCount=0;bool locked=false,constrained=false;};
 SelectionLimits selectionLimits(const fs::ModelSnapshot* model,const QSet<fs::EntityId>& ids){
     SelectionLimits result;if(!model||ids.isEmpty())return result;
-    auto visit=[&](const auto& p){++result.found;result.lockedCount+=p.locked;result.locked|=p.locked;result.constrained|=!p.batchMovable;};
+    auto visit=[&](const auto& p){++result.found;result.lockedCount+=p.locked;result.movableCount+=!p.locked&&p.batchMovable;result.locked|=p.locked;result.constrained|=!p.batchMovable;};
     if(ids.size()==1){if(auto* p=model->point(*ids.cbegin()))visit(*p);}
     else for(const auto& p:model->points)if(ids.contains(p.id))visit(p);
     return result;
@@ -322,11 +323,25 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         view->onTransformPreview=[this,view,sectionPreview](const QVector<fs::PointMove>& points){
             const auto p=view->pointMoveAnchor();const auto projection=view->projection();
             const int kind=projection==HullProjection::Profile?2:projection==HullProjection::Plan?3:1;
-            sectionPreview->request(QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),view->snapshot(),points,kind,kind==2?p.y:kind==3?p.z:p.x,view->axisPointMove(),view->selectedPoints(),property("measure_drag_preview").toBool());
+            sectionPreview->request(QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),view->snapshot(),points,kind,kind==2?p.y:kind==3?p.z:p.x,view->axisPointMove(),view->selectedPoints(),property("measure_drag_preview").toBool(),!view->keyboardPointMove());
             for(auto *other:views_)if(other && other!=view)other->setPendingPointMoves(points);
         };
         view->onDragRasterTargetChanged=[sectionPreview]{sectionPreview->originalTargetChanged();};
         view->onPointMovePreviewChanged=[this]{followPointPopup();};
+        view->canSubmitPointNudge=[this]{return session_.ready()&&!session_.busy()&&documentExit_==DocumentExit::None;};
+        view->onPointNudgeStepChanged=[this](double metres){
+            for(auto* canvas:views_)canvas->setPointNudgeStep(metres);
+            if(!preferencesStore_)return;
+            QSettings settings(preferencesStore_->filename()+".views.ini",QSettings::IniFormat);
+            settings.setValue("modeling/nudge_step_metres",metres);
+            settings.sync();
+            if(settings.status()!=QSettings::NoError)
+                showStatusMessage(uiText("无法保存微调步长。"),StudioMessageRole::Warning);
+        };
+        view->pointNudgeObstruction=[this,view]{
+            return pointPopup_&&pointPopup_->isVisible()
+                ?QRect(view->mapFromGlobal(pointPopup_->mapToGlobal(QPoint())),pointPopup_->size()):QRect{};
+        };
         view->onPointsMoved = [this,view,sectionPreview](QVector<fs::PointMove> moves) {
             if(session_.busy()||!session_.ready()||!view->snapshot()||view->snapshot()->documentId!=session_.model()->documentId ||
                view->snapshot()->revision!=session_.model()->revision){sectionPreview->hold();for(auto *v:views_){v->setPendingPointMoves({});v->setMoveSectionPreview({});}followPointPopup();return;}
@@ -487,15 +502,17 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     };
     session_.onStateChanged = [this] {
         if(!suspendedExitUi_)updateState();
+        if(!session_.busy())for(auto* view:views_)view->resumePointNudge();
         if(!session_.busy()&&(documentExit_==DocumentExit::Save||documentExit_==DocumentExit::Discard))
             QTimer::singleShot(0,this,&MainWindow::continueDocumentExit);
     };
     session_.onError = [this,sectionPreview](const QString& message) {
+        appendageSource_.reset();
         if(auto done=std::exchange(faceRepairResult_,{}))done(false);
         if(historyPreview_){updateModel();}
         sectionPreview->hold();
         releasedCurvePositions_.clear();
-        for(auto* view:views_){view->setPendingPointMoves({});view->setMoveSectionPreview({});}
+        for(auto* view:views_){view->cancelPointNudge();view->setPendingPointMoves({});view->setMoveSectionPreview({});}
         followPointPopup();
         const bool restoreUndoPopup=placementUndos_&&pointPopup_&&pointPopup_->property("placement_undo_hidden").toBool()&&pointPopup_->pointId()==selected_;
         placedTail_.clear();placementUndos_=0;placementUndoRunning_=false;
@@ -630,6 +647,7 @@ void MainWindow::updateModel() {
     if(createdPoint&&pendingPointView_){selectedPointView_.clear();if(!placementUndos_&&waitingPlacements_.isEmpty()&&pendingPointView_->pointPlacement()){selectedPointView_=pendingPointView_;showPointPopup(pendingPointView_,createdPoint);}pendingPointView_.clear();}
     else followPointPopup();
     if(selectionKind_!=HullEntity::Point)selectEntities(selectionKind_,fresh?QSet<fs::EntityId>{}:entitySelection_);
+    if(appendageSource_)selectGeneratedAppendage(*model);
     if(preferencesPending_){for(size_t i=0;i<3;++i){QSignalBlocker block(coordinates_[i]);coordinates_[i]->setValue(draft[i]);}coordinatesChanged_=changed;}
     if(startCurveMotion)curveEditMotion_->start();
 }
@@ -674,20 +692,20 @@ void MainWindow::updateState() {
     updateDisplayControls();
     if(addCurve_)addCurve_->setEnabled(ready&&idle&&selectionKind_==HullEntity::Edge&&!entitySelection_.isEmpty());
     if(addFlow_)addFlow_->setEnabled(ready&&idle);
-    const auto transformed=transformPoints();bool transformable=ready&&idle&&!transformed.isEmpty();
+    const auto transformed=transformPoints();
     updateModelingActions();
     const auto limits=selectionLimits(ready&&idle?session_.model().get():nullptr,selection_);
-    if(transformable){const auto group=selectionKind_==HullEntity::Point?limits:selectionLimits(session_.model().get(),transformed);
-        transformable=group.found==transformed.size()&&!group.locked&&!group.constrained;}
-    for(int i=0;i<5;++i)if(auto* action=advancedActions_[i])action->setEnabled(transformable&&(i<3||(i==3&&selectionKind_==HullEntity::Edge)||(i==4&&selectionKind_==HullEntity::Face)));
+    const auto group=selectionKind_==HullEntity::Point?limits:selectionLimits(ready&&idle?session_.model().get():nullptr,transformed);
+    for(int i=0;i<5;++i)if(auto* action=advancedActions_[i])action->setEnabled(
+        ready&&idle&&group.movableCount>0&&(i<3||(group.movableCount==transformed.size()&&
+        ((i==3&&selectionKind_==HullEntity::Edge)||(i==4&&selectionKind_==HullEntity::Face)))));
     undo_->setEnabled(session_.canUndoMovingBatch()||canUndoPlacement()||(idle&&session_.canUndo())||session_.editingSections()||session_.editingLayerList());
     redo_->setEnabled((idle&&session_.canRedo())||session_.editingSections()||session_.editingLayerList());
     if(linesAction_)linesAction_->setEnabled(bool(session_.model()));
     linesPng_->setEnabled(ready&&idle); dxf_->setEnabled(ready && idle);
     linesLayers_->setEnabled(ready&&idle);
     if(ready&&idle&&linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
-    const bool editable=ready&&idle&&!selection_.isEmpty()&&limits.found==selection_.size()&&!limits.locked&&
-        (selection_.size()==1||!limits.constrained);
+    const bool editable=ready&&idle&&(selection_.size()==1?limits.found==1&&!limits.locked:limits.movableCount>0);
     for (auto* coordinate : coordinates_) coordinate->setEnabled(editable);
     if(pointPopup_){const auto* p=ready?session_.model()->point(pointPopup_->pointId()):nullptr;pointPopup_->setEditingEnabled(idle&&p,p&&!p->locked,p&&p->batchMovable);}
     apply_->setEnabled(editable);
@@ -782,7 +800,7 @@ void MainWindow::updateCoordinates() {
     const bool multiple = selection_.size() > 1;
     const auto limits=selectionLimits(model.get(),selection_);
     const bool locked=limits.locked,constrained=limits.constrained;
-    const QString restriction = locked ? uiText(" · 含锁定点") : constrained ? uiText(" · 含约束点，请逐点编辑") : "";
+    const QString restriction = locked ? uiText(" · 含锁定点") : constrained ? uiText(" · 含约束点") : "";
     pointLabel_->setMessage(multiple ? QString(uiText("已选 %1 个控制点%2")).arg(selection_.size()).arg(restriction) :
         point ? QString(uiText("控制点 %1%2")).arg(selected_).arg(point->locked ? uiText(" · 已锁定") : "") : uiText("在视图中点击或框选控制点"),
         locked||constrained?StudioMessageRole::Warning:point||multiple?StudioMessageRole::Feedback:StudioMessageRole::Explanation);
@@ -804,14 +822,14 @@ void MainWindow::applyCoordinates() {
     if (selection_.size() > 1) {
         QVector<fs::PointMove> moves; auto ids = selection_.values(); std::sort(ids.begin(), ids.end());
         for (auto id : ids) {
-            const auto* p = session_.model()->point(id); if (!p || p->locked || !p->batchMovable) return;
+            const auto* p = session_.model()->point(id); if (!p || p->locked || !p->batchMovable) continue;
             auto position = p->position;
             if (coordinatesChanged_[0]) position.x += coordinates_[0]->value();
             if (coordinatesChanged_[1]) position.y += coordinates_[1]->value();
             if (coordinatesChanged_[2]) position.z += coordinates_[2]->value();
             moves.append({id, position});
         }
-        session_.movePoints(moves); return;
+        if(!moves.isEmpty())session_.movePoints(moves); return;
     }
     const auto* point = session_.model()->point(selected_); if (!point || point->locked) return;
     auto position = point->position;

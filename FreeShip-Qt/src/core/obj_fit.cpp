@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "obj_fit.h"
+#include "curve_import.h"
 #include "native/subdivision.h"
 
 #include <QHash>
@@ -515,6 +516,29 @@ private:
     std::vector<std::array<double,2>> weights_;
 };
 
+struct CurveFitTargets {
+    const std::vector<Primitive> primitives;
+    const SurfaceIndex index;
+
+    static std::vector<Primitive> build(const subdivision::SubdivisionLevel& mesh,bool chines) {
+        std::vector<Primitive> result;
+        if(chines){
+            for(Index c=0;c<mesh.curves.size();++c){
+                const auto& points=mesh.curves[c].points;
+                for(Index i=1;i<points.size();++i)result.push_back({{points[i-1],points[i],points[i]},c});
+            }
+        }else{
+            for(const auto& face:mesh.faces)
+                for(Index i=1;i+1<face.points.size();++i)
+                    result.push_back({{face.points[0],face.points[i],face.points[i+1]},0});
+        }
+        return result;
+    }
+
+    CurveFitTargets(const subdivision::SubdivisionLevel& mesh,const Vector& positions,bool chines)
+        : primitives(build(mesh,chines)),index(positions,primitives,chines?mesh.curves.size():1) {}
+};
+
 struct Candidate {
     Vector controls;
     Quality quality;
@@ -810,6 +834,105 @@ Candidate fit(const ModelSnapshot& model,const Topology& topology,const Referenc
     for(Index i=0;i<best.controls.size();++i)best.controls[i]=widened(input.points[i].position);
     return best;
 }
+}
+
+QVector<TextCurveComparison> compareCurveSamples(const Document& document,const QVector<QVector<Vec3>>& curves,
+                                                 bool chines,const QHash<int,int>& attached,const std::atomic_bool* cancel) {
+    const auto& model=document.model;
+    const unsigned level=unsigned(model.precision+1);
+    const auto cannotVerify=[](int index,const QString& reason){
+        fail(QString("第 %1 条曲线未能固定。%2").arg(index+1).arg(reason));
+    };
+    auto input=geometry(model,level);
+    QHash<quint64,Index> edgeIndex;
+    for(Index i=0;i<input.edges.size();++i){
+        const auto& edge=input.edges[i].points;
+        edgeIndex.insert(key(edge[0]+1,edge[1]+1),i);
+    }
+    for(const auto& control:document.controlCurves){
+        auto& curve=input.curves.emplace_back();
+        for(qsizetype i=0;i<control.size();++i){
+            curve.points.push_back(Index(control[i]-1));
+            if(i)input.edges[edgeIndex.value(key(control[i-1],control[i]))].curve=int(input.curves.size()-1);
+        }
+    }
+    if(chines&&Index(curves.size())!=input.curves.size())fail("有折角线未形成有效的船体边。");
+    checkCancelled(cancel);
+    const subdivision::SubdivisionSurface surface(std::move(input));
+    const auto& mesh=surface.level(level);
+    const double mmPerUnit=model.units=="imperial"?304.8:1000.;
+    Vector positions;
+    positions.reserve(mesh.points.size());
+    for(const auto& p:mesh.points)positions.push_back(widened(p.position));
+    const CurveFitTargets targets(mesh,positions,chines);
+    QSet<int> verifiedPaths;
+    for(auto index:attached)verifiedPaths.insert(index);
+    QHash<quint64,int> surfaceEdges;
+    if(!attached.isEmpty())for(const auto& edge:mesh.edges)
+        if(verifiedPaths.contains(edge.curve)&&edge.crease&&!edge.faces.empty())
+            surfaceEdges.insert(key(edge.points[0]+1,edge.points[1]+1),edge.curve);
+
+    QVector<TextCurveComparison> compared;
+    for(int c=0;c<curves.size();++c){
+        checkCancelled(cancel);
+        const auto& source=curves[c];
+        TextCurveComparison result;
+        const auto fixed=attached.constFind(c);
+        if(fixed!=attached.cend()){
+            const auto& path=mesh.curves.at(*fixed).points;
+            const auto step=Index(1)<<level;
+            result.fixed=true;
+            for(Index i=0;i<path.size();++i){
+                if(i&&surfaceEdges.value(key(path[i-1]+1,path[i]+1),-1)!=*fixed)
+                    cannotVerify(c,"有线段未与细分船面相连。");
+                result.fitted.append(positions[path[i]]);
+            }
+            const auto matches=[](Vec3 reference,Vec3 actual){
+                const auto rounded=widened(narrowed(reference));
+                return squared(rounded-actual)==0;
+            };
+            if(path.empty()||!matches(source.front(),result.fitted.front()))
+                cannotVerify(c,"原始端点未能保留。");
+            Index after=0;
+            for(int i=1;i<source.size();++i){
+                const auto a=source[i-1],b=source[i];
+                const auto magnitude=std::max({std::abs(a.x),std::abs(a.y),std::abs(a.z),std::abs(b.x),std::abs(b.y),std::abs(b.z),1e-6});
+                const auto guard=4*std::numeric_limits<float>::epsilon()*magnitude;
+                const Index start=after;
+                // Every original corner must survive as a vertex. Between
+                // corners, verify every derived edge vertex and its on-face
+                // adjacency, not just a set of points sampled from the line.
+                do{
+                    after+=step;
+                    if(after>=path.size())cannotVerify(c,"原始坐标未能全部保留。");
+                    for(Index j=after-step+1;j<=after;++j)
+                        if(closest(positions[path[j]],a,b,b).distance>guard*guard)
+                            cannotVerify(c,"细分船面偏离了原始线段。");
+                }while(!matches(b,positions[path[after]]));
+                for(const auto& pair:{std::pair{a,positions[path[start]]},std::pair{b,positions[path[after]]}}){
+                    const double mm=std::sqrt(squared(pair.first-pair.second))*mmPerUnit;
+                    result.maximumMm=std::max(result.maximumMm,mm);
+                }
+            }
+            if(after+1!=path.size())cannotVerify(c,"细分边与原始曲线的范围不一致。");
+        }else{
+            if(chines)for(auto index:mesh.curves.at(c).points)result.fitted.append(positions[index]);
+            for(qsizetype i=0;i<source.size();++i){
+                if(i%128==0)checkCancelled(cancel);
+                const auto hit=targets.index.nearest(source[i],chines?Index(c):0);
+                if(hit.primitive==missing)fail("未找到曲线对应的船面。");
+                if(!chines){
+                    if(i==1&&source.size()==2)for(int j=1;j<12;++j)
+                        result.fitted.append(targets.index.nearest(source[0]+(source[1]-source[0])*(j/12.),0).point);
+                    result.fitted.append(hit.point);
+                }
+                const double mm=std::sqrt(hit.distance)*mmPerUnit;
+                result.maximumMm=std::max(result.maximumMm,mm);
+            }
+        }
+        compared.append(std::move(result));
+    }
+    return compared;
 }
 
 void reconstructObj(Document& document,const std::vector<ObjTriangle>& input,const Options& options,

@@ -39,7 +39,8 @@ void MainWindow::auditObjectLifetime(){
             for(auto* m:view->findChildren<QMenu*>(QString{},Qt::FindDirectChildrenOnly))if(m->isVisible())menu=m;
             return menu;
         };
-        const QStringList transforms{"translate","scale","rotate","rotate_midship","lackenby"};
+        const QStringList transforms{"translate","scale","rotate","rotate_midship","lackenby",
+                                     "gizmo_move","gizmo_scale","gizmo_rotate","gizmo_rotate_midship"};
         const auto menuItems=[](QMenu* menu){
             QStringList found;
             if(menu)for(auto* entry:menu->actions())if(entry->isVisible()&&!entry->isSeparator())
@@ -66,26 +67,25 @@ void MainWindow::auditObjectLifetime(){
         workflowArtifacts_["viewport_menus"]=popups;
         studioBar_->setStartupLayoutWidth(1920);
         const auto buttons=studioBar_->buttons();
-        workflowCase("no-transform-toolbar-button",std::none_of(buttons.begin(),buttons.end(),[](auto* button){
-            auto* action=button->defaultAction();return action&&action->objectName()=="StudioTransform";
-        }));
-        QToolButton* platesButton=nullptr;
-        for(auto* button:buttons)if(button->defaultAction()==platesAction_)platesButton=button;
-        const auto index=buttons.indexOf(platesButton);
-        workflowCase("plates-next-to-lines-in-top-bar",index>=2&&
-            buttons[index-2]->defaultAction()==sectionsAction_&&buttons[index-1]->defaultAction()==linesAction_&&
-            studioBar_->isAncestorOf(platesButton)&&platesButton->parentWidget()==buttons[index-1]->parentWidget()&&
-            platesButton->x()-buttons[index-1]->geometry().right()<=3&&
-            platesButton->x()>buttons[index-1]->geometry().right()&&!platesButton->menu());
-        if(platesButton)platesButton->click();
+        const auto toolsEntries=menuItems(toolsMenu_);
+        const bool toolsOnToolbar=std::any_of(buttons.begin(),buttons.end(),[this](const auto* button){
+            const auto* action=button->defaultAction();
+            return studioBar_->isAncestorOf(button)&&action&&action->menu()==toolsMenu_;
+        });
+        workflowCase("transform-toolbar-removed",!findChild<QAction*>("StudioTransformTools")&&
+                     !toolsEntries.contains("gizmo_rotate_midship"));
+        workflowCase("tools-menu-offers-lackenby",toolsOnToolbar&&toolsEntries.count("lackenby")==1);
+        const bool platesInTools=toolsOnToolbar&&toolsEntries.contains("develop_plates");
+        workflowCase("plates-in-tools-menu",platesInTools);
+        if(platesInTools)platesAction_->trigger();
         QElapsedTimer elapsed;elapsed.start();
-        while(!platesDialog_&&elapsed.elapsed()<10000)QApplication::processEvents(QEventLoop::AllEvents,20);
+        while(platesInTools&&!platesDialog_&&elapsed.elapsed()<10000)QApplication::processEvents(QEventLoop::AllEvents,20);
         const bool opened=platesDialog_&&platesDialog_->isVisible();
         if(platesDialog_)platesDialog_->reject();
-        workflowCase("plates-toolbar-opens-and-closes-dialog",opened&&!platesDialog_);
+        workflowCase("plates-tools-menu-opens-and-closes-dialog",opened&&!platesDialog_);
         studioBar_->setStartupLayoutWidth(0);
 
-        // Exercise the real menu entries and dismiss their parameter windows.
+        // Exercise the four actual context menus with each selectable entity.
         if(original->points.isEmpty()||original->edges.isEmpty()||original->faces.isEmpty()||original->controlCurves.isEmpty())
             throw std::runtime_error("Transform menu fixture requires a point, edge, face and control curve");
         const auto completed=session_.onCompleted;
@@ -104,39 +104,25 @@ void MainWindow::auditObjectLifetime(){
             if(kind==HullEntity::Point)selectPoints({id});else selectEntities(kind,{id});
             for(auto* view:views_){
                 const auto menu=viewportMenu(view);
-                const auto observed=menuItems(menu);
-                workflowCase("transform-only-menu-"+type+"-"+QString::number(int(view->projection())),observed==transforms,
-                    observed.join('|'));
-                if(menu)menu->hide();
-            }
-            const auto clicks=kind==HullEntity::Point?QStringList{"translate"}:
-                kind==HullEntity::Edge?QStringList{"scale"}:kind==HullEntity::Face?QStringList{"rotate","rotate_midship","lackenby"}:QStringList{};
-            for(const auto& operation:clicks){
-                const auto menu=viewportMenu(views_[0]);
-                QAction* entry=nullptr;
-                if(menu)for(auto* item:menu->actions())if(item->property("operation")==operation)entry=item;
-                if(!entry||!entry->isEnabled())throw std::runtime_error("Transform action is missing or disabled");
-                bool shown=false;
-                QTimer close;close.setInterval(5);
-                connect(&close,&QTimer::timeout,this,[&]{
-                    auto* dialog=qobject_cast<QDialog*>(frontStudioDialog());
-                    if(!dialog)return;
-                    shown=dialog->property("advanced_operation")==operation||dialog->property("modeling_operation")==operation;
-                    dialog->reject();close.stop();
-                });
-                close.start();elapsed.restart();
-                const QPointF local=menu->actionGeometry(entry).center(),global=menu->mapToGlobal(local.toPoint());
-                QMouseEvent press(QEvent::MouseButtonPress,local,global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
-                QMouseEvent release(QEvent::MouseButtonRelease,local,global,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
-                QApplication::sendEvent(menu,&press);QApplication::sendEvent(menu,&release);
-                const bool deferred=!shown;
-                while(close.isActive()&&elapsed.elapsed()<10000)QApplication::processEvents(QEventLoop::AllEvents,20);
-                workflowCase("viewport-transform-opens-"+operation,deferred&&shown&&session_.model()==original);
+                workflowCase("ordinary-menu-with-"+type+"-"+QString::number(int(view->projection())),standardMenu(menu));
                 if(menu)menu->hide();
             }
             if(kind==HullEntity::Point)selectPoints({});else selectEntities(kind,{});
         }
         setSelectionKind(HullEntity::Point);
+        for(auto* entry:toolsMenu_->actions())if(entry->property("operation")=="lackenby"){
+            bool shown=false;
+            QTimer close;close.setInterval(5);
+            connect(&close,&QTimer::timeout,this,[&]{
+                auto* dialog=qobject_cast<QDialog*>(frontStudioDialog());
+                if(!dialog)return;
+                shown=dialog->property("modeling_operation")=="lackenby";
+                dialog->reject();close.stop();
+            });
+            close.start();elapsed.restart();entry->trigger();
+            while(close.isActive()&&elapsed.elapsed()<10000)QApplication::processEvents(QEventLoop::AllEvents,20);
+            workflowCase("tools-menu-lackenby-opens-without-selection",shown&&session_.model()==original);
+        }
         for(auto* view:views_){
             const auto menu=viewportMenu(view);
             workflowCase("ordinary-menu-after-clearing-selection-"+QString::number(int(view->projection())),standardMenu(menu));

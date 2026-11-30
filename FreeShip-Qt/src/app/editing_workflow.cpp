@@ -102,6 +102,99 @@ void MainWindow::editingStep(const QString& method) {
             }
             return count==3;
         };
+        const auto deltaPanelClear=[this](const HullView* view){
+            const auto* panel=view->findChild<QWidget*>("TransformValueEditor");
+            if(!panel||!panel->isVisible()||!view->rect().contains(panel->geometry()))return false;
+            if(!pointPopup_||!pointPopup_->isVisible())return true;
+            const QRect coordinates(view->mapFromGlobal(pointPopup_->mapToGlobal(QPoint{})),pointPopup_->size());
+            return !panel->geometry().intersects(coordinates);
+        };
+        const auto transformReadout=[](const HullView* view)->std::optional<std::array<double,3>>{
+            std::array<double,3> values{};
+            for(int i=0;i<3;++i){
+                const auto* field=view->findChild<QDoubleSpinBox*>(QStringLiteral("TransformDelta")+QChar('X'+i));
+                if(!field||!field->isVisible())return std::nullopt;
+                values[i]=field->value();
+            }
+            return values;
+        };
+        const auto readoutIs=[&](const HullView* view,const std::array<double,3>& expected){
+            const auto actual=transformReadout(view);
+            return actual&&std::equal(actual->begin(),actual->end(),expected.begin(),
+                [](double a,double b){return std::abs(a-b)<1e-6;});
+        };
+        const auto readoutDetails=[&](const HullView* view){
+            const auto actual=transformReadout(view);
+            return actual?QString("%1,%2,%3").arg((*actual)[0]).arg((*actual)[1]).arg((*actual)[2]):
+                QString("hidden (view focus: %1)").arg(view->hasFocus());
+        };
+        const auto dragGizmo=[&](bool rotate,bool midship=false){
+            auto* view=views_.front();
+            QApplication::setActiveWindow(this);
+            view->setFocus(Qt::MouseFocusReason);
+            for(auto* canvas:views_)canvas->finishPresentation();
+            if(!view->selectDisplayMode(rotate?"inspect_faces":"inspect_lines"))
+                throw std::runtime_error("Inspection view unavailable");
+            const auto actions=findChildren<QAction*>();
+            const auto wanted=midship?"gizmo_rotate_midship":rotate?"gizmo_rotate":"gizmo_scale";
+            const auto tool=std::find_if(actions.cbegin(),actions.cend(),[&](auto* action){
+                return action->property("operation")==wanted;
+            });
+            if(tool==actions.cend()||!(*tool)->isEnabled()||editingMoves_.isEmpty())
+                throw std::runtime_error("Transform tool or selection unavailable");
+            if(midship){
+                workflowPointKey(view,Qt::Key_G);
+                workflowPointKey(view,Qt::Key_R);
+                workflowPointKey(view,Qt::Key_R);
+            }else (*tool)->trigger();
+            fs::Vec3 center{};
+            for(auto& target:editingMoves_){
+                target.position=model->point(target.id)->position;
+                center.x+=target.position.x;center.y+=target.position.y;center.z+=target.position.z;
+            }
+            const auto count=editingMoves_.size();
+            center={center.x/count,center.y/count,center.z/count};
+            if(midship)center={model->useDefaultSplitSectionLocation?double(float(model->length*.5)):model->splitSectionLocation,0,0};
+            auto origin=view->project(center);
+            view->panBy(QPointF(view->rect().center())-origin);
+            origin=view->project(center);
+            const auto screenUnit=[&](fs::Vec3 p){
+                const auto d=view->project(p)-origin;
+                return d/QLineF(QPointF{},d).length();
+            };
+            const auto x=screenUnit({center.x+1.,center.y,center.z});
+            const auto z=screenUnit({center.x,center.y,center.z+1.});
+            const double angle=.24;
+            const double factor=std::sqrt(2.);
+            const double start=midship?.34:0.;
+            const auto atAngle=[&](double a){return (z*std::cos(a)+x*std::sin(a))*57.;};
+            const auto handle=origin+(rotate?atAngle(start):x*59.);
+            const auto finish=origin+(rotate?atAngle(start+angle):x*91.);
+            for(auto& target:editingMoves_){
+                const double dx=target.position.x-center.x,dz=target.position.z-center.z;
+                target.position.x=center.x+(rotate?dx*std::cos(angle)+dz*std::sin(angle):dx*factor);
+                if(rotate)target.position.z=center.z+dz*std::cos(angle)-dx*std::sin(angle);
+            }
+            const auto shot=midship?"midship-rotation":rotate?"rotation-rings":"scale-handles";
+            (midship?view:views_.back())->grab().save(workflowOutput_+"/views/"+shot+".png");
+            workflowPointMouse(view,QEvent::MouseButtonPress,handle);
+            workflowPointMouse(view,QEvent::MouseMove,finish);
+            const std::array<double,3> expected{rotate?0.:(factor-1.)*100.,rotate?angle*180./std::acos(-1.):0.,0.};
+            const bool readout=readoutIs(view,expected);
+            workflowCase(midship?"midship-rotation-shows-live-angle":rotate?"mesh-inspection-shows-live-rotation-angle":"line-inspection-shows-live-scale-delta",readout);
+            view->grab().save(workflowOutput_+"/views/"+shot+"-value.png");
+            bool live=(*tool)->isChecked()&&!session_.busy();
+            for(const auto* canvas:views_)for(const auto& target:editingMoves_){
+                const auto p=canvas->displayedControlPoint(target.id);
+                live&=p&&std::hypot(p->x-target.position.x,p->y-target.position.y,p->z-target.position.z)<1e-8;
+            }
+            workflowCase(midship?"midship-rotation-uses-fixed-pivot-in-four-views":rotate?"rotate-tool-drags-with-four-view-preview":"scale-tool-drags-with-four-view-preview",live);
+            editingOriginal_=model;
+            workflowOriginalDigest_=bytes(session_.scenePath());
+            workflowPointMouse(view,QEvent::MouseButtonRelease,finish);
+            workflowCase(QString(shot)+"-keeps-delta-on-release",readoutIs(view,expected),readoutDetails(view));
+            if(!session_.busy())throw std::runtime_error("Transform handle did not submit");
+        };
         switch (workflowStage_++) {
         case 90: {
             if(method!="load")throw std::runtime_error("Expected a private hull");
@@ -149,6 +242,32 @@ void MainWindow::editingStep(const QString& method) {
                 const auto baseBlue=bluePixels(net);
                 workflowCase("real-hull-control-edge-and-face-use-distinct-selection-ink",saved&&edgeId&&faceId&&
                     bluePixels(edge)>baseBlue+8&&bluePixels(face)>baseBlue+8,QString("edge=%1 face=%2").arg(edgeId).arg(faceId));
+
+                preview.setProjection(HullProjection::Profile);
+                preview.installDisplayModeButton([](const QString&){return QIcon{};});
+                preview.setDisplayModeButtonCorner(Qt::BottomLeftCorner);
+                const auto checkLegend=[&](const QString& mode,fs::EntityId id,int width,const QString& label){
+                    preview.resize(width,340);
+                    preview.selectDisplayMode(mode);
+                    preview.setSelectedEntities({id});
+                    preview.fit();
+                    const auto before=preview.grab();
+                    QKeyEvent move(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier);
+                    QApplication::sendEvent(&preview,&move);
+                    const auto after=preview.grab();
+                    const auto afterRepaint=preview.grab();
+                    const auto dpr=after.devicePixelRatio();
+                    const QRect strip(0,after.height()-qRound(35*dpr),after.width(),qRound(35*dpr));
+                    const QRect hintRegion(0,0,qRound(30*dpr),strip.top());
+                    const bool unchanged=before.copy(strip).toImage()==after.copy(strip).toImage()&&
+                        before.copy(strip).toImage()==afterRepaint.copy(strip).toImage();
+                    workflowCase("transform-hint-clears-corner-"+label,before.copy(hintRegion).toImage()!=after.copy(hintRegion).toImage()&&unchanged&&
+                        after.save(workflowOutput_+"/views/transform-hint-"+label+".png"));
+                    QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                    QApplication::sendEvent(&preview,&cancel);
+                };
+                checkLegend("inspect_faces",faceId,530,"faces");
+                checkLegend("inspect_lines",edgeId,220,"wrapped-lines");
             }
             auto *view=views_[3];view->setControlNetVisible(true);view->setFillVisible(false);
             const fs::ControlPoint *seed=nullptr;
@@ -205,30 +324,72 @@ void MainWindow::editingStep(const QString& method) {
         case 92:{bool restored=method=="undo";for(const auto &p:editingOriginal_->points){const auto *q=model->point(p.id);restored&=q&&same(p.position,q->position);}
             workflowCase("one_undo_restores_every_point",restored);workflowCase("undo_restores_shape",bytes(session_.scenePath())==workflowOriginalDigest_);
             setAttribute(Qt::WA_DontShowOnScreen);show();QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-            selectPoints({});auto *v=views_[3];v->setFillVisible(true);auto at=v->projectControlPoint(editingMoves_.first().id);
+            selectPoints({});auto *v=views_[3];v->setFillVisible(true);
+            QApplication::setActiveWindow(this);v->setFocus();v->finishPresentation();
+            auto at=v->projectControlPoint(editingMoves_.first().id);
             QMouseEvent press(QEvent::MouseButtonPress,at,at,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(v,&press);
             QMouseEvent release(QEvent::MouseButtonRelease,at,at,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(v,&release);
             workflowCase("click-opens-coordinate-editor-clear-of-axes",pointPopup_&&pointPopup_->isVisible()&&pointPopup_->property("avoids_handles").toBool()&&selection_.contains(pointPopup_->pointId()),QString("selected=%1 hit=%2 popup=%3 visible=%4 clear=%5").arg(selected_).arg(v->entityAt(at)).arg(pointPopup_?pointPopup_->pointId():0).arg(pointPopup_&&pointPopup_->isVisible()).arg(pointPopup_&&pointPopup_->property("avoids_handles").toBool()));
             auto* name=pointPopup_?pointPopup_->findChild<QLineEdit*>("PointName"):nullptr;
             workflowCase("first-click-shows-coordinates",name&&!name->isVisible()&&pointPopup_->isVisible());
+            workflowCase("single-click-in-focused-view-reveals-deltas",v->hasFocus()&&deltaPanelClear(v));
             auto click=[&]{QApplication::sendEvent(v,&press);QApplication::sendEvent(v,&release);};
             click();workflowCase("second-click-shows-properties",name&&name->isVisible()&&pointPopup_->property("avoids_handles").toBool());
             click();workflowCase("third-click-returns-to-coordinates",name&&!name->isVisible()&&pointPopup_->isVisible());
             const auto id=editingMoves_.first().id;const auto original=model->point(id)->position;
             new PopupHideCounter(pointPopup_);
+            bool switchesTools=true;
+            for(const auto& [shortcut,tool]:std::array{
+                std::pair{Qt::Key_S,"StudioTransformScale"},std::pair{Qt::Key_R,"StudioTransformRotateCW"},
+                std::pair{Qt::Key_R,"StudioTransformRotateMidship"},std::pair{Qt::Key_R,"StudioTransformRotateCW"},
+                std::pair{Qt::Key_G,"StudioTransformMove"}}){
+                workflowPointKey(v,shortcut);
+                const auto* action=findChild<QAction*>(QLatin1String(tool));
+                const QPointF cursor=at+QPointF(36,-28);
+                QMouseEvent hover(QEvent::MouseMove,cursor,cursor,Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+                QApplication::sendEvent(v,&hover);
+                switchesTools&=action&&action->isChecked()&&!v->axisPointMove()&&!session_.busy()&&
+                    same(v->displayedControlPoint(id).value_or(fs::Vec3{}),original);
+            }
+            workflowCase("shortcut-selects-toolbar-tool-without-transform",switchesTools);
             workflowPointKey(v,Qt::Key_Shift,Qt::ShiftModifier);workflowPointKey(v,Qt::Key_F8);
             workflowCase("ordinary-keys-keep-coordinate-popup",popupFollows(v,id,original));
             workflowPointKey(v,Qt::Key_Y);workflowPointKey(v,Qt::Key_1);
             const auto preview=v->displayedControlPoint(id);
             workflowCase("axis-key-keeps-popup-and-previews-coordinate",preview&&!same(*preview,original)&&popupFollows(v,id,*preview));
+            const auto* delta=v->findChild<QDoubleSpinBox*>("TransformDeltaY");
+            const auto* panel=v->findChild<QWidget*>("TransformValueEditor");
+            const auto bounds=[](const QWidget* widget){return QRect(widget->mapToGlobal(QPoint{}),widget->size());};
+            workflowCase("single-point-absolute-coordinates-and-deltas-visible-together",
+                preview&&popupFollows(v,id,*preview)&&delta&&delta->isVisible()&&
+                std::abs(delta->value()-1.)<1e-8&&panel&&!bounds(panel).intersects(bounds(pointPopup_)));
             workflowPointKey(v,Qt::Key_Escape);
             workflowCase("escape-cancels-move-and-restores-coordinate-popup",!session_.busy()&&popupFollows(v,id,original));
             const auto direction=workflowAxisDirection(v,original,1);
             const auto handle=at+direction*36.;const auto target=handle+direction*18.;
-            workflowPointMouse(v,QEvent::MouseButtonPress,handle);workflowPointMouse(v,QEvent::MouseMove,target);
+            workflowPointMouse(v,QEvent::MouseButtonPress,handle);
+            int obstructed=0,samples=0;
+            for(int px=-210;px<=210;px+=14){
+                const auto mouse=handle+direction*px;
+                if(!v->rect().contains(mouse.toPoint()))continue;
+                workflowPointMouse(v,QEvent::MouseMove,mouse);
+                ++samples;
+                if(!deltaPanelClear(v))++obstructed;
+            }
+            workflowCase("axis-delta-panel-clear-during-perspective-sweep",
+                samples>=12&&obstructed==0,QString("%1 obscured positions out of %2").arg(obstructed).arg(samples));
+            workflowPointMouse(v,QEvent::MouseMove,target);
             const auto moved=v->displayedControlPoint(id);
             workflowCase("axis-drag-keeps-popup-at-preview",moved&&!same(*moved,original)&&popupFollows(v,id,*moved));
+            const auto liveDelta=transformReadout(v);
             workflowStage_=97;workflowPointMouse(v,QEvent::MouseButtonRelease,target);
+            const auto releasedDelta=transformReadout(v);
+            const auto showDeltas=[](const auto& values){
+                return values?QString("%1,%2,%3").arg((*values)[0]).arg((*values)[1]).arg((*values)[2]):QString("hidden");
+            };
+            workflowCase("axis-move-keeps-delta-on-release",liveDelta&&
+                std::any_of(liveDelta->begin(),liveDelta->end(),[](double value){return value!=0.;})&&releasedDelta==liveDelta,
+                QString("before %1, after %2, focused %3").arg(showDeltas(liveDelta),showDeltas(releasedDelta)).arg(v->hasFocus()));
             workflowCase("axis-release-keeps-popup-and-rendered-axis-while-busy",session_.busy()&&moved&&popupFollows(v,id,*moved)&&workflowAxisInk(v,id,1));
             if(!session_.busy())finishWorkflow("Axis drag did not submit a point move");
             break;}
@@ -246,6 +407,17 @@ void MainWindow::editingStep(const QString& method) {
             workflowPointMouse(view,QEvent::MouseButtonPress,at);workflowPointMouse(view,QEvent::MouseMove,target);
             const auto moved=view->displayedControlPoint(id);
             workflowCase("direct-drag-keeps-popup-at-preview",moved&&!same(*moved,position)&&popupFollows(view,id,*moved));
+            bool readout=bool(moved);
+            if(moved){
+                const double factor=model->units=="imperial"?1.:1000.;
+                const double expected[]{moved->x-position.x,moved->y-position.y,moved->z-position.z};
+                for(int i=0;i<3;++i){
+                    const auto* field=view->findChild<QDoubleSpinBox*>(QStringLiteral("TransformDelta")+QChar('X'+i));
+                    readout&=field&&field->isVisible()&&std::abs(field->value()-expected[i]*factor)<1e-6;
+                }
+            }
+            workflowCase("direct-drag-updates-delta-rows",readout);
+            workflowCase("direct-drag-deltas-clear-of-coordinate-popup",deltaPanelClear(view));
             waitForDragSections(view);auto pairs=view->dragSectionComparison();
             workflowCase("direct-mouse-drag-shows-nearby-cuts",pairs&&!pairs->isEmpty()&&pairs->size()<=2&&
                 std::any_of(pairs->begin(),pairs->end(),[](const auto& pair){return differentSection(pair.before,pair.after);}),[&]{QStringList details;
@@ -253,8 +425,8 @@ void MainWindow::editingStep(const QString& method) {
                     for(const auto& s:model->sections)details<<QString("s%1:%2 (%3)").arg(s.kind).arg(s.distance).arg(s.paths.size());
                     if(pairs)for(const auto& p:*pairs)details<<QString("cut %1@%2 %3->%4").arg(p.before.kind).arg(p.before.distance).arg(p.before.paths.size()).arg(p.after.paths.size());else details<<"no cuts";
                     return details.join("; ");}());
-            const auto shell=view->dragShellComparison();bool onSurface=shell&&!shell->isEmpty();double bow=0,travel=0;
-            if(shell)for(const auto& e:*shell){
+            const auto shell=view->dragShellComparison();bool onSurface=shell&&!shell->edges.isEmpty();double bow=0,travel=0;
+            if(shell)for(const auto& e:shell->edges){
                 if(e.context)continue;
                 onSurface&=(e.a==id||e.b==id)&&e.before.points.size()==e.after.points.size();
                 if(e.before.points.size()!=e.after.points.size()||e.before.points.isEmpty())continue;
@@ -266,8 +438,8 @@ void MainWindow::editingStep(const QString& method) {
                     travel=std::max(travel,QLineF(view->project(p),view->project(e.after.points[i])).length());
                 }
             }
-            if(shell){auto local=std::make_shared<QVector<DragShellEdge>>();double lo=model->maximum.x,hi=model->minimum.x;
-                for(const auto& edge:*shell){if(!edge.context){local->append(edge);continue;}
+            if(shell){auto local=std::make_shared<DragShellFrame>();double lo=model->maximum.x,hi=model->minimum.x;
+                for(const auto& edge:shell->edges){if(!edge.context){local->edges.append(edge);continue;}
                     for(auto p:edge.after.points){lo=std::min(lo,p.x);hi=std::max(hi,p.x);}}
                 auto* perspective=views_[3];auto full=perspective->grab().toImage();perspective->setDragSectionComparison(pairs,local);
                 auto localOnly=perspective->grab().toImage();perspective->setDragSectionComparison(pairs,shell);
@@ -277,10 +449,14 @@ void MainWindow::editingStep(const QString& method) {
                 full.save(workflowOutput_+"/views/whole-shell-perspective.png");}
             auto withShell=view->grab();view->setDragSectionComparison(pairs);auto oldDisplay=view->grab();view->setDragSectionComparison(pairs,shell);
             oldDisplay.save(workflowOutput_+"/views/direct-drag-section-only.png");
-            workflowCase("ordinary-drag-traces-real-shell-with-no-authored-curves",model->controlCurves.isEmpty()&&onSurface&&travel>2&&withShell.toImage()!=oldDisplay.toImage(),QString("%1 edges, bow %2 px, travel %3 px").arg(shell?shell->size():0).arg(bow).arg(travel));
+            workflowCase("ordinary-drag-traces-real-shell-with-no-authored-curves",model->controlCurves.isEmpty()&&onSurface&&travel>2&&withShell.toImage()!=oldDisplay.toImage(),QString("%1 edges, bow %2 px, travel %3 px").arg(shell?shell->edges.size():0).arg(bow).arg(travel));
             withShell.save(workflowOutput_+"/views/direct-drag-overlay.png");
             workflowStage_=98;workflowPointMouse(view,QEvent::MouseButtonRelease,target);
             const auto releasedImage=view->grab().toImage();
+            const double units=model->units=="imperial"?1.:1000.;
+            const std::array<double,3> movedBy=moved?std::array{
+                (moved->x-position.x)*units,(moved->y-position.y)*units,(moved->z-position.z)*units}:std::array<double,3>{};
+            workflowCase("direct-drag-keeps-deltas-on-release",moved&&readoutIs(view,movedBy));
             const auto tealPixels=[](const QImage& image){int n=0;for(int y=0;y<image.height();++y)for(int x=0;x<image.width();++x)if(image.pixelColor(x,y)==QColor(19,115,107))++n;return n;};
             workflowCase("release-clears-teal-ink",tealPixels(withShell.toImage())>0&&tealPixels(releasedImage)==0);
             workflowCase("mouse-release-clears-comparison-in-all-views",std::none_of(views_.begin(),views_.end(),[](auto* v){return v->dragSectionComparison()||v->dragShellComparison();}));
@@ -318,7 +494,8 @@ void MainWindow::editingStep(const QString& method) {
                 exact=a.x==0&&b.x==0&&std::abs(a.y+sign*.64)<1e-5&&std::abs(b.y-sign*.83)<1e-5&&std::abs(a.z-1.25)<1e-5&&std::abs(b.z-1.55)<1e-5;}
             workflowCase("both-body-clicks-keep-screen-side-and-zero-x",exact);
             bool clean=true;for(auto* action:findChildren<QAction*>()){
-                const auto op=action->property("operation").toString();if(op=="add_point"||op=="extrude_points")clean=false;
+                const auto op=action->property("operation").toString();
+                if(op=="add_point"||(op=="extrude_points"&&action->isEnabled()))clean=false;
             }
             workflowCase("redundant-point-actions-removed",clean&&placePoint_&&placePoint_->isEnabled());
             if(!pointPopup_||!pointPopup_->isVisible()||pointPopup_->pointId()!=model->points.last().id)throw std::runtime_error("Missing placed-point coordinate editor");
@@ -374,7 +551,7 @@ void MainWindow::editingStep(const QString& method) {
             for(const auto& pt:model->points){const auto at=plan->projectControlPoint(pt.id);
                 if(pt.locked||!pt.batchMovable||pt.position.y<.3||plan->entityAt(at)!=pt.id||!plan->rect().adjusted(25,40,-25,-40).contains(at.toPoint()))continue;
                 selectPoints({pt.id},plan);workflowPointMouse(plan,QEvent::MouseButtonPress,at);workflowPointMouse(plan,QEvent::MouseMove,at+QPointF(14,38));
-                waitForDragSections(plan);auto traces=plan->dragShellComparison();if(traces)for(const auto& e:*traces){++planEdges;
+                waitForDragSections(plan);auto traces=plan->dragShellComparison();if(traces)for(const auto& e:traces->edges){++planEdges;
                     for(const auto& shape:{e.before,e.after}){if(shape.points.size()<3)continue;
                         const auto start=plan->project(shape.points.front()),span=plan->project(shape.points.back())-start;
                         for(auto v:shape.points){auto u=plan->project(v)-start;planBow=std::max(planBow,std::abs(u.x()*span.y()-u.y()*span.x())/std::max(.001,std::hypot(span.x(),span.y())));}}}
@@ -403,7 +580,102 @@ void MainWindow::editingStep(const QString& method) {
         case 106:case 107:case 108:break;
         case 109:workflowCase("queued-undo-preserves-earlier-geometry-and-redo",method=="undo"&&model->points.size()==editingOriginal_->points.size()+5&&model->point(workflowPoint_)&&session_.canRedo()&&placementUndos_==0);redo_->trigger();break;
         case 110:workflowCase("queued-redo-first-placement",same(model->points.last().position,{9.25,double(float(.51)),double(float(1.24))}));redo_->trigger();break;
-        case 111:workflowCase("queued-redo-second-placement",same(model->points.last().position,{9.25,double(float(.59)),double(float(1.43))}));finishWorkflow();break;
+        case 111:{
+            workflowCase("queued-redo-second-placement",same(model->points.last().position,{9.25,double(float(.59)),double(float(1.43))}));
+            editingOriginal_=model;
+            auto* view=views_.front();
+            view->setControlNetVisible(true);
+            view->setPointNudgeStep(.025);
+            setSelectionKind(HullEntity::Edge);
+            QSet<fs::EntityId> edges,vertices;
+            for(const auto& edge:model->edges){
+                const auto* a=model->point(edge.a);
+                const auto* b=model->point(edge.b);
+                if(!a||!b||a->locked||b->locked||!a->batchMovable||!b->batchMovable)continue;
+                if(!edges.isEmpty()&&!vertices.contains(edge.a)&&!vertices.contains(edge.b))continue;
+                edges.insert(edge.id);vertices.insert(edge.a);vertices.insert(edge.b);
+                if(edges.size()==2)break;
+            }
+            if(edges.size()!=2||vertices.size()!=3)throw std::runtime_error("No adjacent movable edges for nudge");
+            selectEntities(HullEntity::Edge,edges);
+            editingMoves_.clear();
+            for(auto id:vertices)editingMoves_.append({id,model->point(id)->position});
+            workflowCase("nudge-step-is-contextual",!view->findChild<QWidget*>("NudgeStepEditor"));
+            const auto actions=findChildren<QAction*>();
+            workflowCase("nudge-step-is-absent-from-modeling-menus",
+                std::none_of(actions.cbegin(),actions.cend(),[](auto* action){return action->property("operation")=="nudge_step";}));
+            const auto send=[&](QEvent::Type type,int key){QKeyEvent event(type,key,Qt::NoModifier);QApplication::sendEvent(view,&event);};
+            send(QEvent::KeyPress,Qt::Key_Up);
+            waitForDragSections(view);
+            const auto nudgeShell=view->dragShellComparison();
+            const auto changed=nudgeShell?std::count_if(nudgeShell->edges.cbegin(),nudgeShell->edges.cend(),
+                [](const auto& edge){return !edge.context;}):0;
+            workflowCase("nudge-uses-affected-curves-without-restyling-the-hull",nudgeShell&&!nudgeShell->fullContext&&
+                changed>0&&changed<nudgeShell->edges.size());
+            workflowPointKey(view,Qt::Key_Escape);
+            send(QEvent::KeyRelease,Qt::Key_Up);
+            send(QEvent::KeyPress,Qt::Key_Right);send(QEvent::KeyPress,Qt::Key_Up);
+            send(QEvent::KeyRelease,Qt::Key_Right);send(QEvent::KeyRelease,Qt::Key_Up);
+            auto* field=view->findChild<QDoubleSpinBox*>("NudgeStep");
+            const double unit=model->units=="imperial"?.3048:1.;
+            workflowCase("nudge-shows-editable-step-with-model-unit",field&&field->isVisible()&&field->isEnabled()&&
+                std::abs(field->value()-.025/unit)<1e-9&&field->suffix()==(unit==1.?" m":" ft"));
+            auto* panel=view->findChild<QWidget*>("NudgeStepEditor");
+            if(panel&&panel->isVisible()) view->grab().save(workflowOutput_+"/views/nudge-step.png");
+            if(field)field->setValue(.05/unit);
+            send(QEvent::KeyPress,Qt::Key_Left);send(QEvent::KeyRelease,Qt::Key_Left);
+            send(QEvent::KeyPress,Qt::Key_Up);send(QEvent::KeyRelease,Qt::Key_Up);
+            bool preview=true;
+            for(const auto& move:editingMoves_){
+                const auto p=view->displayedControlPoint(move.id);
+                preview&=p&&std::abs(p->x-move.position.x+.025/unit)<1e-8&&std::abs(p->z-move.position.z-.075/unit)<1e-8;
+            }
+            workflowCase("nudge-fast-turns-and-edited-step-show-in-preview",preview&&!session_.busy());
+            break;}
+        case 112:{
+            const double unit=model->units=="imperial"?.3048:1.;
+            auto before=editingOriginal_;
+            bool exact=method=="move_points"&&model->revision==before->revision+1;
+            for(const auto& point:model->points){
+                const auto* source=before->point(point.id);
+                const bool selected=std::any_of(editingMoves_.cbegin(),editingMoves_.cend(),[&](auto move){return move.id==point.id;});
+                exact&=source&&(selected?
+                    std::abs(point.position.x-source->position.x+.025/unit)<1e-6&&point.position.y==source->position.y&&
+                    std::abs(point.position.z-source->position.z-.075/unit)<1e-6:same(point.position,source->position));
+            }
+            workflowCase("nudge-adjacent-edges-commit-once-through-document-service",exact);
+            const auto* panel=views_.front()->findChild<QWidget*>("NudgeStepEditor");
+            workflowCase("nudge-step-stays-accessible-after-commit",panel&&panel->isVisible());
+            undo_->trigger();break;}
+        case 113:{
+            bool sameHull=method=="undo"&&model->points.size()==editingOriginal_->points.size();
+            for(const auto& point:editingOriginal_->points){
+                const auto* restored=model->point(point.id);
+                sameHull&=restored&&same(point.position,restored->position);
+            }
+            workflowCase("undo-restores-nudged-edges-with-one-action",sameHull);
+            dragGizmo(true);break;}
+        case 114:case 116:case 118:{
+            bool exact=method=="move_points"&&model->revision==editingOriginal_->revision+1;
+            for(const auto& point:model->points){
+                const auto target=std::find_if(editingMoves_.cbegin(),editingMoves_.cend(),[&](const auto& m){return m.id==point.id;});
+                const auto expected=target==editingMoves_.cend()?editingOriginal_->point(point.id)->position:target->position;
+                exact&=std::hypot(point.position.x-expected.x,point.position.y-expected.y,point.position.z-expected.z)<1e-5;
+            }
+            workflowCase(workflowStage_==119?"midship-rotation-commits-once":workflowStage_==115?"rotate-handle-commits-once":"scale-handle-commits-once",exact);
+            const bool scale=workflowStage_==117;
+            const std::array<double,3> expected{scale?(std::sqrt(2.)-1.)*100.:0.,scale?0.:.24*180./std::acos(-1.),0.};
+            const auto tool=workflowStage_==119?"midship-rotation":scale?"scale-handles":"rotation-rings";
+            workflowCase(QString(tool)+"-keeps-delta-after-commit",readoutIs(views_.front(),expected),readoutDetails(views_.front()));
+            undo_->trigger();break;}
+        case 115:case 117:case 119:{
+            const bool rotation=workflowStage_==116;
+            const bool restored=method=="undo"&&bytes(session_.scenePath())==workflowOriginalDigest_&&
+                std::all_of(model->points.cbegin(),model->points.cend(),[&](const auto& point){
+                    return same(point.position,editingOriginal_->point(point.id)->position);
+                });
+            workflowCase(workflowStage_==120?"midship-rotation-one-undo-restores-hull":rotation?"rotate-handle-one-undo-restores-hull":"scale-handle-one-undo-restores-hull",restored);
+            if(rotation)dragGizmo(false);else if(workflowStage_==118)dragGizmo(true,true);else finishWorkflow();break;}
         case 0: {
             if (method != "load") throw std::runtime_error("Expected editing model load");
             captureWorkflow("original"); editingOriginal_ = model;

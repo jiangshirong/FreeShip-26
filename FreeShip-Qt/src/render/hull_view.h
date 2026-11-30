@@ -10,6 +10,7 @@
 #include <QPointF>
 #include <QSet>
 #include <QWidget>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -23,6 +24,7 @@ enum class HullProjection { Profile, Plan, Body, Perspective };
 namespace fs::curveEdit {class Motion;}
 enum class HullEntity { Point, Edge, Face, Curve, Flowline };
 enum class BackgroundMode { None, Origin, Scale, Frame, TransparentColor };
+enum class HullTransform { Move, Rotate, Scale, RotateMidship };
 
 // A camera onto an immutable model snapshot. Editing is requested through the
 // callback; the view never changes the model or regenerates its derived mesh.
@@ -48,6 +50,11 @@ public:
     DragSections dragSectionComparison()const;
     fs::Vec3 pointMoveAnchor()const;
     bool axisPointMove()const;
+    bool keyboardPointMove()const;
+    void setTransformTool(HullTransform tool);
+    void setPointNudgeStep(double metres);
+    void resumePointNudge();
+    void cancelPointNudge();
     void setPendingPointMoves(const QVector<fs::PointMove>& moves);
     void setPlateDiagnosticFaces(const QString& document, quint64 revision, QVector<QVector<fs::Vec3>> faces);
     void setFaceOrientationPreview(QSet<fs::EntityId> conflicts, QSet<fs::EntityId> flipped = {});
@@ -64,6 +71,7 @@ public:
     void setSelectionKind(HullEntity kind);
     HullEntity selectionKind() const;
     void setSelectedEntities(QSet<fs::EntityId> ids);
+    void setSelectedEntities(HullEntity kind,QSet<fs::EntityId> ids);
     QSet<fs::EntityId> selectedEntities() const;
     fs::EntityId entityAt(QPointF pixel) const;
     void setStudioAppearance(bool enabled);
@@ -152,6 +160,9 @@ public:
     std::function<void(QVector<fs::PointMove>)> onPointsMoved;
     std::function<void(const QVector<fs::PointMove>&)> onTransformPreview;
     std::function<void()> onPointMovePreviewChanged;
+    std::function<bool()> canSubmitPointNudge;
+    std::function<void(double)> onPointNudgeStepChanged;
+    std::function<QRect()> pointNudgeObstruction;
     std::function<void(QString)> onEditRejected;
     std::function<void(HullEntity,QSet<fs::EntityId>)> onEntitySelectionChanged;
     std::function<void(HullEntity,fs::EntityId,QPoint)> onRepeatEntityClick;
@@ -163,11 +174,12 @@ public:
     std::function<void()> onPointPlacementEnded;
     std::function<void(QString)> onViewAction;
     std::function<void(const QString&)> onViewSettingsChanged;
-    std::function<bool(QMenu&)> onPopulateSelectionMenu;
     std::function<void(QMenu&)> onPopulateContextMenu;
     std::function<void()> onShowControlNet;
 
 protected:
+    bool event(QEvent*) override;
+    bool eventFilter(QObject*, QEvent*) override;
     void paintEvent(QPaintEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
@@ -176,7 +188,9 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
+    void keyReleaseEvent(QKeyEvent*) override;
     void focusOutEvent(QFocusEvent*) override;
+    void focusInEvent(QFocusEvent*) override;
     void hideEvent(QHideEvent*) override;
     void showEvent(QShowEvent*) override;
     void leaveEvent(QEvent*) override;
@@ -196,8 +210,20 @@ private:
     void fitToViewport(bool resizing);
     bool showsTransformHandles()const;
     bool canTransform()const;
-    bool beginTransform(int axis,QPointF origin,bool handle);
+    bool beginTransform(int axis,QPointF origin,bool handle,HullTransform tool=HullTransform::Move);
+    void refreshTransformEditor();
+    void applyTransformValue(double amount);
+    void applyTransformDeltas(const std::array<double,3>& deltas);
+    void publishTransformPreview();
+    void cancelTransformWithRightClick();
+    bool typedTransformValue(double& amount)const;
     void rebuildInfluence();void previewTransform(QPointF cursor);void finishTransform();
+    bool pressNudgeKey(QKeyEvent*);
+    void advanceNudge();
+    void previewNudge();
+    void commitNudge();
+    void positionNudgeEditor(bool show=false);
+    void hideNudgeEditor();
     QVector<fs::PointMove> transformMoves()const;void drawTransform(QPainter&)const;
     void cancelGesture(bool committingPointMove=false);
     void selectWithLeftButton(QPointF position,bool additive);

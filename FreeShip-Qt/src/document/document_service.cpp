@@ -851,6 +851,7 @@ public:
                 if(operation=="point_properties"&&!request["name"].toString().isEmpty())minimumVersion=41;
                 if(operation=="create_group"||operation=="update_group")minimumVersion=42;
                 if(operation=="add_markers")minimumVersion=11;
+                if(operation=="appendage")minimumVersion=9;
                 const bool project=fs::document::nativeProjectCommand(request);
                 const bool definitions=fs::document::nativeDefinitionCommand(request);
                 const bool auxiliary=fs::document::nativeAuxiliaryCommand(request);

@@ -40,13 +40,13 @@ inline QVector<StudioKeyPart> studioKeyParts(const QString& text,const QFont& fo
     QFontMetricsF metrics(font);const qreal space=6,line=std::ceil(metrics.height()+14),limit=qMax(80,width-24);
     QVector<StudioKeyPart> parts;qreal x=12,y=7,rowHeight=line;bool first=true;
     for(const auto& combination:text.split('/')){
-        auto tokens=QRegularExpression("[^+]+|[+]").globalMatch(combination);QStringList group;
+        auto tokens=QRegularExpression(QStringLiteral("[^+→]+|[+→]")).globalMatch(combination);QStringList group;
         qreal groupWidth=0;
-        while(tokens.hasNext()){const auto token=tokens.next().captured().trimmed();if(token.isEmpty())continue;group.append(token);groupWidth+=qMin(limit,std::ceil(metrics.horizontalAdvance(token))+(token=="+"?8:20))+space;}
+        while(tokens.hasNext()){const auto token=tokens.next().captured().trimmed();if(token.isEmpty())continue;group.append(token);groupWidth+=qMin(limit,std::ceil(metrics.horizontalAdvance(token))+(token=="+"||token=="→"?8:20))+space;}
         if(x>12&&groupWidth<=limit&&x+groupWidth+(first?0:18)>limit+12){x=12;y+=rowHeight+6;rowHeight=line;}
         if(!first){parts.append({"/",{x,y,12,line},false});x+=18;}first=false;
         for(const auto& token:group){
-        const bool key=token!="+"&&token!="/";const qreal w=qMin(limit,std::ceil(metrics.horizontalAdvance(token))+(key?20:8));
+        const bool key=token!="+"&&token!="/"&&token!="→";const qreal w=qMin(limit,std::ceil(metrics.horizontalAdvance(token))+(key?20:8));
         if(x>12&&x+w>limit+12){x=12;y+=rowHeight+6;rowHeight=line;}
         const qreal h=key?qMax(line,metrics.boundingRect(QRectF(0,0,qMax(1.,w-16),1000),Qt::TextWordWrap,token).height()+12):line;
         rowHeight=qMax(rowHeight,h);parts.append({token,{x,y,w,h},key});x+=w+space;
@@ -81,6 +81,7 @@ public:
     void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index)const override{
         auto base=option;initStyleOption(&base,index);base.text.clear();base.state&=~QStyle::State_HasFocus;
         table_->style()->drawControl(QStyle::CE_ItemViewItem,&base,painter,table_);
+        if(table_->cellWidget(index.row(),index.column()))return;
         painter->save();painter->setRenderHint(QPainter::Antialiasing);painter->setFont(option.font);
         for(const auto& part:studioKeyParts(index.data().toString(),option.font,option.rect.width())){
             const auto rect=part.rect.translated(option.rect.topLeft());
@@ -88,14 +89,35 @@ public:
         }painter->restore();
     }
     QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index)const override{
+        if(table_->cellWidget(index.row(),index.column()))return {100,40};
         qreal height=40;for(const auto& part:studioKeyParts(index.data().toString(),option.font,table_->columnWidth(index.column())))height=qMax(height,part.rect.bottom()+7);
         return {100,int(std::ceil(height))};
+    }
+    void updateEditorGeometry(QWidget* editor,const QStyleOptionViewItem& option,
+                              const QModelIndex& index)const override{
+        if(table_->cellWidget(index.row(),index.column())==editor)
+            editor->setGeometry(option.rect);
+        else QStyledItemDelegate::updateEditorGeometry(editor,option,index);
     }
 private:QTableWidget* table_;
 };
 class StudioShortcutTable final:public QTableWidget{
 public:using QTableWidget::QTableWidget;
-protected:void resizeEvent(QResizeEvent* event)override{
+protected:
+    int sizeHintForRow(int row) const override {
+        int height = QTableWidget::sizeHintForRow(row);
+        for (const int column : {0, 2}) {
+            const auto* text = item(row, column);
+            if (!text || cellWidget(row, column)) continue;
+            const QRect available(0, 0, qMax(1, columnWidth(column)-12), QWIDGETSIZE_MAX);
+            const int wrapped = fontMetrics().boundingRect(available, Qt::TextWordWrap, text->text()).height();
+            height = qMax(height, wrapped + 14);
+        }
+        if (auto* gesture = cellWidget(row, 1); gesture && gesture->layout()->hasHeightForWidth())
+            height = qMax(height, gesture->layout()->totalHeightForWidth(columnWidth(1)) + 8);
+        return height;
+    }
+    void resizeEvent(QResizeEvent* event)override{
         QTableWidget::resizeEvent(event);const int width=viewport()->width();
         setColumnWidth(0,width*30/100);setColumnWidth(1,width*45/100);resizeRowsToContents();
     }

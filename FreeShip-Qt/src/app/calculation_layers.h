@@ -14,7 +14,7 @@
 
 class CalculationLayers final:public QFrame{
 public:
-    enum Purpose {Hydro, Plates, LinesPlan};
+    enum Purpose {Hydro, LinesPlan};
     explicit CalculationLayers(Purpose purpose,QWidget* parent=nullptr):QFrame(parent),purpose_(purpose){
         setObjectName("CalculationLayerSelection");
         setStyleSheet(QStringLiteral(
@@ -39,8 +39,6 @@ public:
         QSet<fs::EntityId> occupied;
         if(model_)for(const auto& face:model_->faces)occupied.insert(face.layer);
         occupied_=std::move(occupied);
-        bool marked=false;
-        if(model_&&purpose_==Plates)for(const auto& l:model_->layers)marked|=l.developable&&occupied_.contains(l.id);
         while(list_->count()>1){
             auto* item=list_->takeAt(0);delete item->widget();delete item;
         }
@@ -49,8 +47,7 @@ public:
         for(const auto& layer:model_->layers){
             auto* check=new QCheckBox;check->setProperty("calculation_layer_id",qulonglong(layer.id));
             const bool hasFaces=occupied_.contains(layer.id);
-            const bool initial=purpose_==Hydro?layer.useInHydrostatics:!marked||layer.developable;
-            check->setChecked(purpose_==LinesPlan?layer.showInLinesplan:overrides_.value(layer.id,hasFaces&&initial));
+            check->setChecked(purpose_==LinesPlan?layer.showInLinesplan:overrides_.value(layer.id,hasFaces&&layer.useInHydrostatics));
             rows_.append(check);list_->insertWidget(list_->count()-1,check);
             connect(check,&QCheckBox::toggled,this,[this,id=layer.id,hasFaces](bool checked){
                 if(purpose_==LinesPlan){

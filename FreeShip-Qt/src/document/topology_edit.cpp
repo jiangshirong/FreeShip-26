@@ -2,6 +2,7 @@
 // FreeSubdivisionControl{Point,Edge,Face,Curve}. Geometry remains in FBM Singles.
 // Mutations happen on a private net. Only a fully serialized candidate is returned.
 #include "topology_edit.h"
+#include "definition_edit.h"
 #include "attribute_edit.h"
 #include "group_fixes.h"
 #include "point_edit.h"
@@ -358,7 +359,7 @@ void intersectLayers(Net& net,const Fbm& source,int target,int other){
 bool nativeTopologyCommand(const QJsonObject&r){
     if(r["method"]=="topology")return true;
     if(r["method"]=="advanced")return r["operation"]=="extrude"||r["operation"]=="mirror";
-    static const QSet<QString> operations{"split_edges","connect_points","flip_faces","remove_unused","delete_negative","collapse_points","collapse_edges","extrude_points","anchor","linear_constraint","clear_constraints","align","coincide","unlock_all","grid_panel","cylinder","insert_plane","intersect_layers"};
+    static const QSet<QString> operations{"split_edges","connect_points","flip_faces","remove_unused","delete_negative","collapse_points","collapse_edges","extrude_points","anchor","linear_constraint","clear_constraints","align","coincide","unlock_all","grid_panel","cylinder","insert_plane","intersect_layers","appendage"};
     return r["method"]=="modeling"&&operations.contains(r["operation"].toString());
 }
 
@@ -378,7 +379,26 @@ TopologyEdit constructHullNet(const Fbm& source,const QJsonObject& bindings,
 TopologyEdit editTopology(const Fbm& source,const QJsonObject& bindings,const QJsonObject& r){
     static const QSet<QString> basic{"add_point","split_edge","set_crease","set_locked","add_face","assign_layer","delete"};
     if(!nativeTopologyCommand(r)||(r["method"]=="topology"&&!basic.contains(r["operation"].toString())))bad("Unsupported native topology operation");
-    Net net(source,bindings);auto& n=net.n;const auto op=r["operation"].toString();
+    const auto op=r["operation"].toString();
+    if(op=="appendage"){
+        const auto mesh=appendageGeometry(r);
+        const QJsonObject layerFields{{"name",mesh.rudder?"Rudder":"Keel"},{"symmetric",false},
+                                      {"use_in_hydrostatics",false},{"developable",false}};
+        const auto layer=editDefinitions(source,bindings,{{"method","manage_layers"},
+            {"operation","create"},{"changes",layerFields}});
+        Net target(layer.document,layer.bindings);
+        const int first=int(target.n.points.size());
+        const int layerIndex=int(layer.bindings["layers"].toArray().size())-1;
+        for(const auto position:mesh.points)target.addPoint(at(position));
+        for(auto face:mesh.faces){
+            for(auto &index:face)index+=first;
+            target.addFace(face,layerIndex,false);
+        }
+        for(const auto edge:mesh.creases)target.crease(target.edge(first+edge[0],first+edge[1]),true);
+        target.changed=true;
+        return target.finish(layer.document);
+    }
+    Net net(source,bindings);auto& n=net.n;
     if(r["method"]=="advanced"&&r.contains("pivot"))vector(r,"pivot");
     if(op=="grid_panel"||op=="cylinder"){
         int layer=net.layer(r["layer_id"]);net.importGrid(constructionGrid(r),layer);
@@ -424,8 +444,13 @@ TopologyEdit editTopology(const Fbm& source,const QJsonObject& bindings,const QJ
             else if(p.anchor>=0||p.hardAnchor||p.lineA>=0||p.lineB>=0){p.anchor=p.lineA=p.lineB=-1;p.hardAnchor=false;net.changed=true;}}
     }else if(op=="extrude_points"){
         auto selected=net.selection(0,r);auto d=vector(r,"position");if(d.x==0&&d.y==0&&d.z==0)return net.finish(source);
-        for(int i:selected){net.editable(i);auto&p=n.points[i].value;for(double v:{double(p.x)+d.x,double(p.y)+d.y,double(p.z)+d.z})if(!std::isfinite(v)||std::abs(v)>1e9)bad("Invalid extruded coordinate");}
-        for(int i:selected)net.weldPoint(offset(n.points[i].value,d));net.changed=true;
+        for(int i:selected){
+            const auto& p=n.points[i].value;
+            const FbmPosition target{p.x+d.x,p.y+d.y,p.z+d.z};
+            check(target);
+            net.addPoint(at(target));
+        }
+        net.changed=true;
     }else if(op=="extrude"){
         if(r["kind"]!="edge")bad("Extrusion requires edges");auto edges=net.selection(1,r);int layer=net.layer(r["layer_id"]);auto d=vector(r,"vector");
         std::vector<int> points,adjacent;for(int e:edges){auto value=n.edges[e];net.editable(value.a);net.editable(value.b);if(!contains(points,value.a))points.push_back(value.a);if(!contains(points,value.b))points.push_back(value.b);}

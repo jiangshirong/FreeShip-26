@@ -126,10 +126,15 @@ Fbm editTransforms(const Fbm &source, const QJsonObject &bindings, const QJsonOb
     }
     const auto selection = request["ids"].toArray();
     if (!request["ids"].isArray() || selection.isEmpty() || selection.size() > 100000) invalid("Invalid transform selection size");
+    if(request.contains("skip_protected")&&!request["skip_protected"].isBool())invalid("Invalid protected point policy");
+    const bool skipProtected=request["skip_protected"].toBool();
     QSet<quint64> seen; std::vector<bool> wanted(net.points.size(), false); size_t count = 0;
     const auto include = [&](int index) {
         const auto &p = net.points.at(size_t(index)).value;
-        if (p.locked || p.hardAnchor || p.constrained) invalid("Transform selection contains a locked or constrained point");
+        if (p.locked || p.hardAnchor || p.constrained) {
+            if(skipProtected)return;
+            invalid("Transform selection contains a locked or constrained point");
+        }
         if (!wanted[size_t(index)]) { wanted[size_t(index)] = true; ++count; }
     };
     for (const auto value : selection) {

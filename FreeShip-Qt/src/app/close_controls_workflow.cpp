@@ -38,11 +38,14 @@
 #include <QEnterEvent>
 #include <QMessageBox>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QLabel>
 #include <QPushButton>
 #include <QTimer>
+#include <QStyleOptionButton>
 #include <QToolButton>
 #include <QToolTip>
+#include <QTreeWidget>
 #include <QWheelEvent>
 #include <QAbstractItemView>
 #include <algorithm>
@@ -81,7 +84,16 @@ void MainWindow::auditCloseControls(){
         if(qobject_cast<QMessageBox*>(dialog)&&
             (scope=="confirmation"||scope.startsWith("message-")))
             workflowCase("short-message-default-width-"+scope,dialog->width()>=400);
-        if(scope.startsWith("hydro-")||scope=="calculation-addmass"||scope=="plates"){
+        if(scope=="plates"){
+            auto* tree=dialog->findChild<QTreeWidget*>("PlateLayerTree");
+            QSet<qulonglong> listed;
+            if(tree)for(int i=0;i<tree->topLevelItemCount();++i)
+                listed.insert(tree->topLevelItem(i)->data(0,Qt::UserRole).toULongLong());
+            workflowCase("selection-layers-plates",tree&&tree->isVisible()&&listed.size()==original->layers.size()&&
+                !listed.contains(0)&&tree->findChildren<QToolButton*>().isEmpty());
+            dialog->grab().save(workflowOutput_+"/views/"+scope+"-layer-selection.png");
+        }
+        if(scope.startsWith("hydro-")||scope=="calculation-addmass"){
             auto* panel=dynamic_cast<CalculationLayers*>(dialog->findChild<QFrame*>("CalculationLayerSelection"));
             const auto checksOnPage=panel?panel->findChildren<QCheckBox*>():QList<QCheckBox*>{};
             QSet<qulonglong> listed;
@@ -89,6 +101,36 @@ void MainWindow::auditCloseControls(){
                 listed.insert(check->property("calculation_layer_id").toULongLong());
             workflowCase("selection-layers-"+scope,panel&&panel->isVisible()&&listed.size()==original->layers.size()&&
                 !listed.contains(0)&&panel->findChildren<QPushButton*>().isEmpty()&&panel->findChildren<QToolButton*>().isEmpty());
+            if(scope=="hydro-single"&&checksOnPage.size()>=2){
+                auto* first=checksOnPage[0];
+                auto* second=checksOnPage[1];
+                const auto indicator=[](QCheckBox* check){
+                    QStyleOptionButton option;
+                    option.initFrom(check);
+                    return check->mapToGlobal(check->style()->subElementRect(
+                        QStyle::SE_CheckBoxIndicator,&option,check).center());
+                };
+                const auto start=indicator(first),end=indicator(second);
+                const auto send=[first](QEvent::Type type,QPoint at){
+                    QMouseEvent event(type,first->mapFromGlobal(at),at,
+                        type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                        type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                    QApplication::sendEvent(first,&event);
+                };
+                const auto sweep=[&]{
+                    send(QEvent::MouseButtonPress,start);
+                    send(QEvent::MouseMove,end);
+                    send(QEvent::MouseButtonRelease,end);
+                };
+                const bool a=first->isChecked(),b=second->isChecked();
+                second->setEnabled(false);
+                sweep();
+                workflowCase("checkbox-sweep-skips-disabled",first->isChecked()!=a&&second->isChecked()==b);
+                second->setEnabled(true);
+                sweep();
+                workflowCase("checkbox-sweep-inverts-mixed-states",first->isChecked()==a&&second->isChecked()!=b);
+                second->click();
+            }
             QSet<fs::EntityId> occupied;
             for(const auto& face:original->faces)occupied.insert(face.layer);
             for(auto* check:checksOnPage){
@@ -102,7 +144,7 @@ void MainWindow::auditCloseControls(){
                     panel->selected()==before&&check->toolTip().contains(uiText("无控制面")));
                 break;
             }
-            if(scope!="plates")for(auto* check:checksOnPage)
+            for(auto* check:checksOnPage)
                 if(check->isEnabled()&&occupied.contains(check->property("calculation_layer_id").toULongLong())){
                 const auto request=[&]{
                     if(auto* hydro=dynamic_cast<HydroDialog*>(dialog))return hydro->inputs();
