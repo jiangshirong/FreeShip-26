@@ -35,8 +35,6 @@
     "曲率接近零": "Kelengkungan mendekati nol",
     "负曲率": "Kelengkungan negatif",
     "无法评估": "Tidak dapat dievaluasi",
-    "角亏接近零": "Defisit sudut mendekati nol",
-    "角亏非零": "Defisit sudut tidak nol",
     "斑马纹底色": "Latar pola zebra",
     "斑马纹条带": "Pita zebra",
     "控制网格边线": "Rusuk jaring kontrol",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "Indonesia",
     "language-name\u0004繁体中文（台湾）": "Tionghoa Mandarin (Tradisional) (Taiwan)",
     "language-name\u0004捷克语": "Cheska",
-    "language-name\u0004芬兰语": "Suomi"
+    "language-name\u0004芬兰语": "Suomi",
+    "选择船模文字编码": "Pilih Pengodean Teks Model",
+    "文字编码": "Pengodean teks",
+    "文字预览": "Pratinjau teks",
+    "西里尔文（Windows-1251）": "Kiril (Windows-1251)",
+    "西欧（Windows-1252）": "Eropa Barat (Windows-1252)",
+    "简体中文（GBK）": "Tionghoa Sederhana (GBK)",
+    "（自动识别）": " (terdeteksi otomatis)",
+    "（推荐）": " (disarankan)",
+    "正在识别文字编码…": "Mendeteksi pengodean teks…",
+    "无法读取船模文字。": "Teks model tidak dapat dibaca.",
+    "此文件已标记为 UTF-8。": "Berkas ini ditandai sebagai UTF-8.",
+    "此编码无法读取文件中的文字。": "Teks dalam berkas tidak dapat dibaca dengan pengodean ini.",
+    "无法用可选编码读取船模文字。": "Tidak ada pengodean yang tersedia yang dapat membaca teks model.",
+    "可用编码的文字预览相同。": "Semua pengodean yang tersedia menampilkan pratinjau teks yang sama.",
+    "请选择编码并核对文字预览。": "Pilih pengodean dan periksa pratinjau teks.",
+    "无法完整读取船模文件。": "Berkas model tidak dapat dibaca seluruhnya."
   }
 }

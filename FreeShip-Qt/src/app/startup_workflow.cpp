@@ -33,6 +33,7 @@
 #include <QMenu>
 #include <QDialog>
 #include <QListWidget>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QMessageBox>
 #include <QStatusBar>
@@ -70,6 +71,19 @@
 #include <QProcess>
 
 namespace {
+void answerFbmEncodingDialog(QDialog& dialog,const QString& encoding={}){
+    auto* choices=dialog.findChild<QListWidget*>("FbmEncodingChoices");
+    auto* open=dialog.findChild<QPushButton*>("FbmEncodingOpen");
+    if(!choices||!open)return;
+    for(int i=0;i<choices->count();++i){
+        if(!choices->item(i)->flags().testFlag(Qt::ItemIsEnabled))continue;
+        if(encoding.isEmpty()?choices->currentRow()<0:choices->item(i)->data(Qt::UserRole)==encoding){
+            choices->setCurrentRow(i);break;
+        }
+    }
+    if(open->isEnabled())open->click();
+}
+
 // Installed only by the queued-edit close probe, immediately before its decision.
 class CloseDialogObserver final : public QObject {
 public:
@@ -164,6 +178,112 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
         if(!enter.isAccepted())return false;
         QDropEvent drop(QPointF(1,1),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(host,&drop);return drop.isAccepted();};
     auto wait=[](auto predicate){QElapsedTimer timer;timer.start();while(!predicate()&&timer.elapsed()<20000){QCoreApplication::processEvents(QEventLoop::AllEvents,30);QThread::msleep(5);}return predicate();};
+    bool testingEncoding=false;
+    QTimer confirmEncoding;confirmEncoding.setInterval(30);
+    connect(&confirmEncoding,&QTimer::timeout,this,[&]{
+        auto* dialog=frontStudioDialog();
+        if(!testingEncoding&&dialog&&dialog->objectName()=="FbmEncodingDialog")answerFbmEncodingDialog(*dialog);
+    });
+    confirmEncoding.start();
+    for(const auto& value:p["encoding_samples"].toArray()){
+        const auto sample=value.toObject();
+        const auto path=sample["file"].toString(),name=sample["case"].toString();
+        const auto expected=sample["expected"].toString(),expectedPreview=sample["preview"].toString();
+        const auto recommended=sample["recommended"].toString();
+        DocumentWorkspace sampleHost(false);
+        auto* doc=sampleHost.addDocument();sampleHost.resize(920,650);sampleHost.show();
+        const auto expectedEncoding=sample["choose"].toString();
+        const bool cancel=sample["cancel"].toBool();
+        bool sawDialog=false;
+        QElapsedTimer scanWait;scanWait.start();
+        QTimer inspect;inspect.setInterval(25);
+        connect(&inspect,&QTimer::timeout,this,[&]{
+            auto* dialog=frontStudioDialog();
+            if(!dialog||dialog->objectName()!="FbmEncodingDialog"||dialog->property("fbm_path")!=path)return;
+            if(scanWait.elapsed()>12000){inspect.stop();dialog->reject();return;}
+            auto* choices=dialog->findChild<QListWidget*>("FbmEncodingChoices");
+            auto* preview=dialog->findChild<QPlainTextEdit*>("FbmEncodingPreview");
+            auto* open=dialog->findChild<QPushButton*>("FbmEncodingOpen");
+            if(const auto failure=sample["failure"].toString();!failure.isEmpty()){
+                auto* status=dialog->findChild<QLabel*>("FbmEncodingStatus");
+                if(!status||status->text()!=uiText(failure))return;
+                sawDialog=true;inspect.stop();
+                const auto previousLanguage=uiLanguage();
+                for(const auto& locale:supportedUiLanguageIds()){
+                    const bool loaded=setUiLanguage(locale).isEmpty();
+                    workflowCase(name+"-failure-language-"+locale,loaded&&status->text()==uiText(failure)
+                        &&preview&&preview->toPlainText().isEmpty()&&open&&!open->isEnabled());
+                }
+                setUiLanguage(previousLanguage);
+                dialog->reject();
+                return;
+            }
+            if(!choices||choices->count()!=4||!preview||!open)return;
+            sawDialog=true;inspect.stop();
+            const auto* first=choices->item(0);
+            QSet<qint64> icons;
+            for(int i=0;i<choices->count();++i)if(!choices->item(i)->icon().isNull())icons.insert(choices->item(i)->icon().cacheKey());
+            workflowCase(name+"-four-icons",icons.size()==4);
+            workflowCase(name+"-non-modal-no-tab-yet",dialog->windowModality()==Qt::NonModal
+                         &&sampleHost.tabBar()->count()==1&&!doc->session_.model());
+            const bool isIdentified=first->data(Qt::UserRole+2).toBool();
+            const bool markOk=isIdentified==!expected.isEmpty()&&(!isIdentified||
+                (first->data(Qt::UserRole)==expected&&first->text().contains(uiText("（自动识别）"))));
+            workflowCase(name+"-auto-label-and-order",markOk,first->text());
+            if(!recommended.isEmpty())workflowCase(name+"-recommended-and-selected",
+                first->data(Qt::UserRole)==recommended&&first->text().contains(uiText("（推荐）"))
+                &&choices->currentItem()==first&&open->isEnabled(),first->text());
+            if(!expectedPreview.isEmpty())workflowCase(name+"-preview",preview->toPlainText().contains(expectedPreview));
+            if(sample["manual_required"].toBool())workflowCase(name+"-explicit-choice-required",!open->isEnabled());
+            if(sample["verify_localization"].toBool()){
+                const auto previousLanguage=uiLanguage();
+                const auto initialPreview=preview->toPlainText();
+                const auto current=choices->currentItem();
+                auto* status=dialog->findChild<QLabel*>("FbmEncodingStatus");
+                for(const auto& locale:supportedUiLanguageIds()){
+                    const bool loaded=setUiLanguage(locale).isEmpty();
+                    const QHash<QString,QString> titles{
+                        {"cp1251",uiText("西里尔文（Windows-1251）")},{"cp1252",uiText("西欧（Windows-1252）")},
+                        {"cp936",uiText("简体中文（GBK）")},{"utf-8","UTF-8"}};
+                    bool choicesLocalized=true;
+                    for(int i=0;i<choices->count();++i){
+                        const auto* item=choices->item(i);
+                        const auto code=item->data(Qt::UserRole).toString();
+                        auto label=titles.value(code);
+                        if(i==0&&!expected.isEmpty())label+=uiText("（自动识别）");
+                        if(i==0&&!recommended.isEmpty())label+=uiText("（推荐）");
+                        const auto tooltip=item->flags().testFlag(Qt::ItemIsEnabled)?label:uiText("此文件已标记为 UTF-8。");
+                        choicesLocalized&=item->text()==label&&(expected!="utf-8"||item->toolTip()==tooltip);
+                    }
+                    const bool statusLocalized=recommended.isEmpty()||(status&&status->text()==uiText("可用编码的文字预览相同。"));
+                    workflowCase(name+"-live-language-"+locale,loaded&&choicesLocalized&&statusLocalized
+                        &&dialog->windowTitle()==uiText("选择船模文字编码")&&open->text()==uiText("打开")
+                        &&choices->currentItem()==current&&preview->toPlainText()==initialPreview);
+                }
+                setUiLanguage(previousLanguage);
+            }
+            if(sample["screenshot"].toBool())dialog->grab().save(output+"/fbm-encoding-"+name+".png");
+            if(cancel)dialog->reject();
+            else answerFbmEncodingDialog(*dialog,expectedEncoding);
+            if(dialog->isVisible())dialog->reject();
+        });
+        testingEncoding=true;inspect.start();doc->openDocument(path);inspect.stop();testingEncoding=false;
+        workflowCase(name+"-dialog-observed",sawDialog);
+        if(cancel)workflowCase(name+"-cancel-keeps-empty-tab",!doc->session_.busy()&&!doc->session_.model()&&sampleHost.tabBar()->count()==1);
+        else{
+            const bool loaded=wait([&]{return !doc->session_.busy();})&&doc->session_.ready();
+            const auto actual=loaded?doc->session_.model()->textEncoding:QString{};
+            const auto defaultEncoding=recommended.isEmpty()?expected:recommended;
+            const bool correct=actual.compare(expectedEncoding.isEmpty()?defaultEncoding:expectedEncoding,Qt::CaseInsensitive)==0;
+            workflowCase(name+"-chosen-encoding-opens",loaded&&correct,actual);
+            if(!expectedPreview.isEmpty()){
+                const auto model=doc->session_.model();
+                workflowCase(name+"-preview-matches-opened-model",model&&(model->name==expectedPreview||
+                    std::any_of(model->layers.begin(),model->layers.end(),[&](const auto& layer){return layer.name==expectedPreview;})));
+            }
+        }
+        sampleHost.close();
+    }
     for(const QString mode:{"explicit","restored","blank"}){
         DocumentWorkspace startupHost(false);
         auto* doc=startupHost.addDocument();
@@ -1565,7 +1685,15 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             if(found.size()!=1){finishWorkflow("About action missing");return;}found[0]->trigger();
             if(!requestedLanguage.isEmpty())setUiLanguage(previousLanguage);
         }
-        else if(kind=="startup")startSession(path);
+        else if(kind=="startup"||kind=="open_document"){
+            QTimer choose;choose.setInterval(25);
+            connect(&choose,&QTimer::timeout,this,[]{
+                if(auto* dialog=frontStudioDialog();dialog&&dialog->objectName()=="FbmEncodingDialog")answerFbmEncodingDialog(*dialog);
+            });
+            choose.start();
+            if(kind=="startup")startSession(path);
+            else openDocument(path);
+        }
         else if(kind=="canvas_notice_check"){
             auto* split=qobject_cast<QSplitter*>(centralWidget());
             if(!split){finishWorkflow("Workspace splitter missing");return;}
@@ -1649,7 +1777,6 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
         }
         else if(kind=="open")openModel(path);
-        else if(kind=="open_document")openDocument(path);
         else if(kind=="toggle_lines_layer"){
             linesDialog_->setAttribute(Qt::WA_DontShowOnScreen);
             linesAction_->trigger();

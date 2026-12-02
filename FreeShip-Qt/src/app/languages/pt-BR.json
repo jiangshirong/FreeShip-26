@@ -35,8 +35,6 @@
     "曲率接近零": "Curvatura próxima de zero",
     "负曲率": "Curvatura negativa",
     "无法评估": "Não foi possível avaliar",
-    "角亏接近零": "Defeito angular próximo de zero",
-    "角亏非零": "Defeito angular diferente de zero",
     "斑马纹底色": "Fundo do padrão zebrado",
     "斑马纹条带": "Faixas do padrão zebrado",
     "控制网格边线": "Arestas da malha de controle",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "indonésio",
     "language-name\u0004繁体中文（台湾）": "chinês tradicional (Taiwan)",
     "language-name\u0004捷克语": "tcheco",
-    "language-name\u0004芬兰语": "finlandês"
+    "language-name\u0004芬兰语": "finlandês",
+    "选择船模文字编码": "Escolher a codificação do texto do modelo",
+    "文字编码": "Codificação do texto",
+    "文字预览": "Prévia do texto",
+    "西里尔文（Windows-1251）": "Cirílico (Windows-1251)",
+    "西欧（Windows-1252）": "Europa Ocidental (Windows-1252)",
+    "简体中文（GBK）": "Chinês simplificado (GBK)",
+    "（自动识别）": " (detectada automaticamente)",
+    "（推荐）": " (recomendada)",
+    "正在识别文字编码…": "Detectando a codificação do texto…",
+    "无法读取船模文字。": "Não foi possível ler o texto do modelo.",
+    "此文件已标记为 UTF-8。": "O arquivo está marcado como UTF-8.",
+    "此编码无法读取文件中的文字。": "Esta codificação não permite ler o texto do arquivo.",
+    "无法用可选编码读取船模文字。": "Nenhuma das codificações disponíveis permite ler o texto do modelo.",
+    "可用编码的文字预览相同。": "As codificações disponíveis exibem a mesma prévia do texto.",
+    "请选择编码并核对文字预览。": "Escolha uma codificação e confira a prévia do texto.",
+    "无法完整读取船模文件。": "Não foi possível ler o arquivo do modelo por completo."
   }
 }

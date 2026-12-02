@@ -16,15 +16,45 @@
 #include <algorithm>
 
 using fs::Vec3;
-static std::shared_ptr<fs::ModelSnapshot> mesh(QVector<Vec3> points,QVector<QVector<int>> faces,int type=0,QVector<int> regions={}){
+static std::shared_ptr<fs::ModelSnapshot> mesh(QVector<Vec3> points,QVector<QVector<int>> faces,int type=0,
+                                              QVector<int> regions={},QVector<fs::SurfaceCrease> creases={}){
     auto m=std::make_shared<fs::ModelSnapshot>();m->documentId="independent-analysis";m->revision=1;m->units="metric";m->length=m->beam=2;m->draft=1;m->bothSides=false;m->shadeUnderwater=false;
     m->useDefaultSplitSectionLocation=false;m->splitSectionLocation=0;
     m->layers={{1,"Surface",0x78b4dc,true,false}};auto topology=std::make_shared<fs::SurfaceTopology>();topology->points=points;topology->faces=faces;topology->types.fill(type,points.size());m->surfaceTopology=topology;
     topology->plateRegions=std::move(regions);
+    topology->creases=std::move(creases);
     for(int i=0;i<points.size();++i)m->points.append({fs::EntityId(i+1),points[i]});
     for(const auto& face:faces)for(int i=2;i<face.size();++i)m->triangles.append({1,{{points[face[0]],points[face[i-1]],points[face[i]]}}});return m;
 }
 static std::shared_ptr<fs::ModelSnapshot> fan(bool saddle){return mesh({{0,0,0},{1,0,saddle?1.:0.},{0,1,saddle?-1.:0.},{-1,0,saddle?1.:0.},{0,-1,saddle?-1.:0.}},{{0,1,2},{0,2,3},{0,3,4},{0,4,1}});}
+static std::shared_ptr<fs::ModelSnapshot> sphericalPatch(double radius,int cells,bool imperial){
+    QVector<Vec3> points;
+    QVector<QVector<int>> faces;
+    const int stride=cells+1;
+    const double step=.08/cells,fromMeters=imperial?1./.3048:1.;
+    for(int i=0;i<stride;++i)for(int j=0;j<stride;++j){
+        const double x=(i-cells/2)*step,y=(j-cells/2)*step;
+        const double r2=x*x+y*y;
+        const double z=-r2/(radius+std::sqrt(radius*radius-r2));
+        points.append({x*fromMeters,y*fromMeters,z*fromMeters});
+    }
+    for(int i=0;i<cells;++i)for(int j=0;j<cells;++j){
+        const int p=i*stride+j;
+        faces.append({p,p+stride,p+stride+1,p+1});
+    }
+    auto patch=mesh(points,faces);
+    patch->units=imperial?"imperial":"metric";
+    return patch;
+}
+static bool uniformDevelopability(const SurfaceAnalysis& analysis,ShadeClass kind){
+    const auto color=developableDisplayColor(kind);
+    return !analysis.triangles.isEmpty()&&std::all_of(analysis.triangles.cbegin(),analysis.triangles.cend(),
+        [color,kind](const SurfaceShadeTriangle& triangle){
+            return std::all_of(triangle.cbegin(),triangle.cend(),[color,kind](const SurfaceShadeVertex& vertex){
+                return vertex.developable==color&&vertex.developableClasses==shadeBit(kind);
+            });
+        });
+}
 static QJsonObject compare(const QImage& a,const QImage& b){
     int samples=0,error=0,differences=0;QPoint worst;QJsonArray errors;const auto background=a.pixelColor(2,40);
     for(int y=35;y<a.height()-55;y+=2)for(int x=4;x<a.width()-4;x+=2){const auto p=a.pixelColor(x,y);if(p==background)continue;bool inside=true;
@@ -91,6 +121,22 @@ int main(int argc,char** argv){
               cut->triangles[2][2].developable==green&&cut->triangles[4][1].developable==green);
         check("curved-chine-two-plate-interiors-are-developable",
               cut->triangles[0][2].developable==green&&cut->triangles[4][2].developable==green);
+        const QVector<fs::SurfaceCrease> chineCreases{{{2,7},{1}},{{7,12},{1}}};
+        const auto markedChine=analyzeSurface(*mesh(chinePoints,chineFaces,0,{},chineCreases));
+        check("same-layer-crease-keeps-two-developable-plates-green",
+              markedChine->angleDefect==joined->angleDefect&&!markedChine->developableEvaluated[7]&&
+              uniformDevelopability(*markedChine,ShadeClass::NearZero));
+        const auto partialChine=analyzeSurface(*mesh(chinePoints,chineFaces,0,{},{{{2,7},{1}}}));
+        check("crease-without-separate-regions-stays-unknown-at-fold",
+              !partialChine->developableEvaluated[7]&&partialChine->triangles[2][2].developable==gray&&
+              partialChine->triangles[4][1].developable==gray);
+        auto twistedBottom=chinePoints;
+        for(int x=0;x<3;++x)for(int strip=0;strip<2;++strip)
+            twistedBottom[x*5+strip].z+=.5*(strip-2)*(x-1);
+        const auto mixedChine=analyzeSurface(*mesh(twistedBottom,chineFaces,0,{},chineCreases));
+        check("curved-plate-color-does-not-spill-across-crease",
+              mixedChine->triangles[0][2].developable==red&&mixedChine->triangles[2][2].developable==red&&
+              mixedChine->triangles[4][1].developable==green&&mixedChine->triangles[4][2].developable==green);
         auto seamPoints=planar->surfaceTopology->points;
         auto seamFaces=planar->surfaceTopology->faces;
         seamPoints.append({1,1,0});
@@ -112,6 +158,37 @@ int main(int argc,char** argv){
         auto cylinder=mesh(cylinderPoints,cylinderFaces);auto round=analyzeSurface(*cylinder);bool developable=true;
         for(int j=16;j<32;++j)developable&=round->valid[j]&&std::abs(round->angleDefect[j])<1e-10;
         check("cylinder-interior-is-developable",developable);
+        check("cylinder-colors-stay-green",uniformDevelopability(*round,ShadeClass::NearZero));
+        QJsonArray resolutionComparison;
+        for(double radius:{10.,5.}){
+            const auto kind=radius==10.?ShadeClass::NearZero:ShadeClass::Nonzero;
+            for(int cells:{4,16}){
+                const auto metric=sphericalPatch(radius,cells,false);
+                const auto imperial=sphericalPatch(radius,cells,true);
+                const auto analysis=analyzeSurface(*metric);
+                const int center=(cells/2)*(cells+2);
+                const double defect=analysis->angleDefect[center];
+                const auto sample=QStringLiteral("sphere-r%1-cells%2").arg(radius).arg(cells);
+                check(sample+"-legacy-angle-threshold-flips-with-density",
+                      analysis->valid[center]&&(std::abs(defect)>=1e-4)==(cells==4));
+                check(sample+"-normalized-color",analysis->developableEvaluated[center]&&uniformDevelopability(*analysis,kind));
+                check(sample+"-same-color-in-feet",uniformDevelopability(*analyzeSurface(*imperial),kind));
+                resolutionComparison.append(QJsonObject{{"radius_m",radius},{"cell_width_m",.08/cells},
+                    {"center_angle_defect_degrees",defect},{"analytic_curvature_per_m2",1./(radius*radius)},
+                    {"expected_color",kind==ShadeClass::NearZero?"green":"red"}});
+            }
+        }
+        report["developability_resolution_comparison"]=resolutionComparison;
+        const auto metricPatch=sphericalPatch(10.,4,false);
+        const auto metricAnalysis=analyzeSurface(*metricPatch);
+        // The same numeric coordinates interpreted as feet describe a smaller,
+        // more curved sphere. The cached metric result must not be reused.
+        auto relabeled=*metricPatch;
+        relabeled.units="imperial";
+        const auto imperialAnalysis=analyzeSurface(relabeled);
+        check("analysis-cache-distinguishes-length-units",
+              metricAnalysis!=imperialAnalysis&&uniformDevelopability(*metricAnalysis,ShadeClass::NearZero)&&
+              uniformDevelopability(*imperialAnalysis,ShadeClass::Nonzero));
         auto points=planar->surfaceTopology->points;points+=saddle->surfaceTopology->points;auto faces=planar->surfaceTopology->faces;
         for(auto f:saddle->surfaceTopology->faces){for(int& i:f)i+=5;faces.append(f);}auto disconnected=mesh(points,faces);auto separate=analyzeSurface(*disconnected);
         check("coincident-disconnected-vertices-stay-distinct",separate->valid[0]&&separate->valid[5]&&std::abs(separate->angleDefect[0])<1e-10&&std::abs(separate->angleDefect[5]+120)<1e-10);
@@ -164,6 +241,48 @@ int main(int argc,char** argv){
         check("viewport-fill-keeps-water-and-layer-colors-without-legend",legend().isEmpty()&&fillColors(viewportFill));
         check("settled-frame-supersampling",view.viewSettingsEvidence().value("shade_sample_dpr").toDouble()==2);
         view.setLight(originalLight);
+        const auto sheets=mesh({{0,0,1},{3,0,1},{3,3,1},{0,3,1},
+                                {0,0,0},{5,0,0},{5,3,0},{0,3,0}},{{0,1,2,3},{4,5,6,7}});
+        fs::Section lines;
+        lines.kind=3;
+        lines.color=0xff0020;
+        lines.paths={{{.5,1,0},{4.5,1,0}},{{.5,2,1},{2.5,2,1}}};
+        sheets->sections.append(lines);
+        view.setSnapshot(sheets);
+        view.setProjection(HullProjection::Plan);
+        view.fit();
+        for(const bool gpu:{false,true})for(const qreal dpr:{1.,1.25}){
+            const QString tag=QString("%1-%2").arg(gpu?"viewport":"software").arg(dpr);
+            const auto capture=[&]{return gpu?view.image(dpr):view.softwareImage(dpr);};
+            const auto changedNear=[&](const QImage& a,const QImage& b,Vec3 point){
+                const QPoint center=(view.project(point)*dpr).toPoint();
+                for(int y=-2;y<=2;++y)for(int x=-2;x<=2;++x){
+                    const QPoint pixel=center+QPoint(x,y);
+                    if(a.rect().contains(pixel)&&a.pixel(pixel)!=b.pixel(pixel))return true;
+                }
+                return false;
+            };
+            for(const auto mode:{HullShade::Flat,HullShade::Gaussian,HullShade::Developable,HullShade::Zebra}){
+                if(mode==HullShade::Flat)view.setFillVisible(true);
+                else view.setShadeMode(mode);
+                view.setSectionVisible(3,false);
+                const auto baseline=capture();
+                view.setSectionVisible(3,true);
+                const auto sectioned=capture();
+                auto resultTag=tag+"-mode-"+QString::number(int(mode));
+                check("opaque-panel-hides-occluded-part-"+resultTag,
+                      !changedNear(baseline,sectioned,{1.5,1,0}));
+                check("opaque-panel-keeps-exposed-part-"+resultTag,
+                      changedNear(baseline,sectioned,{4.0,1,0}));
+                check("opaque-panel-keeps-on-surface-section-"+resultTag,
+                      changedNear(baseline,sectioned,{1.5,2,1}));
+            }
+            view.setFillVisible(false);
+            view.setSectionVisible(3,false);
+            const auto baseline=capture();
+            view.setSectionVisible(3,true);
+            check("wireframe-keeps-rear-section-"+tag,changedNear(baseline,capture(),{1.5,1,0}));
+        }
         view.setSnapshot(saddle);view.setProjection(HullProjection::Perspective);view.fit();
         view.setShadeMode(HullShade::Gaussian);view.image();
         const auto saddleColors=legend();

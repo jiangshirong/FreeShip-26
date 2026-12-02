@@ -346,8 +346,8 @@ void ModelSession::startProcess() {
     process_.start();
 }
 
-bool ModelSession::load(const QString& file) {
-    return loadInput(file,false,QStringLiteral("cp1252"));
+bool ModelSession::load(const QString& file,const QString& encoding,const fs::ModelFileVersion* requiredVersion) {
+    return loadInput(file,false,encoding,requiredVersion);
 }
 bool ModelSession::calculationQueued()const{return calculationScheduler_->position(this)>0;}
 int ModelSession::calculationQueuePosition()const{return calculationScheduler_->position(this);}

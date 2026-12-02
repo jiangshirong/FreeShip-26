@@ -146,6 +146,97 @@ QPolygonF screenStroke(const QPolygonF& points,double tolerance){
     for(int start=0;start<points.size()-1;start+=96)reduce(reduce,start,std::min(start+96,int(points.size()-1)));
     return result;
 }
+struct Projected { QPointF pixel;double depth,reciprocalW; };
+
+struct FillDepth {
+    std::vector<float> pixels;
+    QSize size;
+    bool flipped=false;
+    double scale=1.,offset=0.;
+
+    bool available() const { return !pixels.empty(); }
+};
+
+struct SectionOcclusion {
+    const FillDepth& depth;
+    QRectF fill,viewport;
+
+    bool visible(QPointF point,double z) const {
+        // Compare at the same camera and pixel scale as the opaque hull. Allow
+        // the neighboring pixel centers for a line running along a steep face.
+        if(!fill.contains(point))return true;
+        const auto width=depth.size.width(),height=depth.size.height();
+        const double x=(point.x()-fill.x())*width/fill.width()-.5;
+        const double y=(point.y()-fill.y())*height/fill.height()-.5;
+        const int left=std::clamp(int(std::floor(x)),0,width-1);
+        const int top=std::clamp(int(std::floor(y)),0,height-1);
+        const int right=std::min(left+1,width-1),bottom=std::min(top+1,height-1);
+        const auto row=[&](int index){
+            const int mapped=depth.flipped?height-1-index:index;
+            return depth.pixels.data()+size_t(mapped)*size_t(width);
+        };
+        const auto a=row(top),b=row(bottom);
+        const float surface=std::max({a[left],a[right],b[left],b[right]});
+        return depth.offset+depth.scale*z<=surface+2e-6;
+    }
+
+    void paint(QPainter& painter,const QVector<Projected>& points) const {
+        if(points.size()<2)return;
+        const QPen pen=painter.pen();
+        const bool dashed=pen.style()!=Qt::SolidLine;
+        const double sampleScale=std::max(depth.size.width()/fill.width(),depth.size.height()/fill.height());
+        QPolygonF run;
+        double length=0.,runStart=0.;
+        const auto flush=[&]{
+            if(run.size()>=2){
+                if(dashed){
+                    auto stroke=pen;
+                    stroke.setDashOffset(pen.dashOffset()+runStart/std::max(1.,pen.widthF()));
+                    painter.setPen(stroke);
+                }
+                painter.drawPolyline(run);
+            }
+            run.clear();
+        };
+        for(qsizetype i=1;i<points.size();++i){
+            const auto& a=points[i-1];
+            const auto& b=points[i];
+            const QPointF delta=b.pixel-a.pixel;
+            const double span=std::hypot(delta.x(),delta.y());
+            if(!std::isfinite(span)||span==0.)continue;
+            double first=0.,last=1.;
+            const auto clip=[&](double origin,double direction,double minimum,double maximum){
+                if(direction==0.)return origin>=minimum&&origin<=maximum;
+                const double lo=(minimum-origin)/direction,hi=(maximum-origin)/direction;
+                first=std::max(first,std::min(lo,hi));last=std::min(last,std::max(lo,hi));
+                return first<last;
+            };
+            if(clip(a.pixel.x(),delta.x(),viewport.left(),viewport.right())&&
+               clip(a.pixel.y(),delta.y(),viewport.top(),viewport.bottom())){
+                if(first>0.)flush();
+                const int steps=qMax(1,qCeil(span*(last-first)*sampleScale));
+                const auto pixel=[&](double t){return a.pixel+delta*t;};
+                for(int step=0;step<steps;++step){
+                    const double start=first+(last-first)*step/steps;
+                    const double end=first+(last-first)*(step+1)/steps;
+                    const double middle=(start+end)*.5;
+                    if(visible(pixel(middle),a.depth+(b.depth-a.depth)*middle)){
+                        if(run.isEmpty()){runStart=length+span*start;run.append(pixel(start));}
+                        if(step+1==steps)run.append(pixel(end));
+                    }else if(!run.isEmpty()){
+                        run.append(pixel(start));
+                        flush();
+                    }
+                }
+                if(last<1.)flush();
+            }else flush();
+            length+=span;
+        }
+        flush();
+        if(dashed)painter.setPen(pen);
+    }
+};
+
 struct MotionKnot {
     QPointF numerator;
     double weight=1;
@@ -843,7 +934,7 @@ struct HullView::State {
     struct AnimatedSectionProjection {
         quint64 camera=~quint64(0);
         qreal dpr=0;
-        bool grid=false;
+        bool grid=false,fill=false;
         std::array<bool,4> visible{};
         QVector<AnimatedSectionStroke> strokes;
         QVector<std::pair<fs::curveEdit::Key,const fs::curveEdit::Motion::Track*>> exact;
@@ -877,6 +968,7 @@ struct HullView::State {
     mutable QSize fillSize;
     mutable qreal fillDpr=0;
     mutable QImage fillImage;
+    mutable FillDepth fillDepth;
     mutable qreal fillSampleDpr=1;
     mutable QJsonArray shadeLegendEvidence;
     mutable QPointF fillOrigin;
@@ -1002,7 +1094,7 @@ struct HullView::State {
     void scheduleSections(QSize size,qreal dpr,QPointF phase){
         resizeLayer={};
         const QSize pixels(qCeil(size.width()*dpr+phase.x()),qCeil(size.height()*dpr+phase.y()));
-        if(!snapshot||snapshot->sections.size()<8||pixels.isEmpty()||qint64(pixels.width())*pixels.height()>4*1024*1024||
+        if(fillVisible||!snapshot||snapshot->sections.size()<8||pixels.isEmpty()||qint64(pixels.width())*pixels.height()>4*1024*1024||
            entrance.active()||!highlightedSections.isEmpty()||sectionSource.lock()!=snapshot||sectionProjection!=projection||
            !samePosition(sectionCenter,cameraCenter)||sectionExtent!=cameraExtent||sectionYaw!=yaw||sectionPitch!=pitch||
            sectionFocal!=focalLength||scale*dpr>sectionCap||scale*dpr*4<sectionCap)return;
@@ -1337,8 +1429,15 @@ struct HullView::State {
     QVector<QVector<fs::Vec3>> controlPolygons(const QVector<fs::Vec3>& p)const{
         return splitBody()?fs::presentation::bodyPolygons(p,fs::presentation::splitLocation(*snapshot)):QVector<QVector<fs::Vec3>>{p};
     }
-    struct Projected { QPointF pixel;double depth,reciprocalW; };
-    struct FacePatch { QPolygonF polygon; QRectF bounds; double depth=0; bool empty=false; fs::EntityId id=0; bool mirror=false; };
+    struct FacePatch {
+        QPolygonF polygon;
+        QRectF bounds;
+        double depth=0;
+        bool empty=false;
+        fs::EntityId id=0;
+        bool mirror=false;
+        QVector<double> vertexDepths;
+    };
     bool faceOrientationPreview=false;
     QSet<fs::EntityId> orientationConflicts, orientationFlipped;
     void projectInspectionPoints(bool final,QVector<Projected>& pixels,QVector<Projected>& reflected)const{
@@ -1366,11 +1465,13 @@ struct HullView::State {
             patch.mirror=mirror;
             QVarLengthArray<QPointF,8> polygon;
             polygon.reserve(vertices.size());
+            patch.vertexDepths.reserve(vertices.size());
             double left=std::numeric_limits<double>::infinity(),top=left,right=-left,bottom=-left;
             for(const auto& vertex:vertices){
                 const auto projected=projectVertex(vertex);
                 const auto p=projected.pixel;
                 polygon.append(p);
+                patch.vertexDepths.append(projected.depth);
                 left=std::min(left,p.x());right=std::max(right,p.x());
                 top=std::min(top,p.y());bottom=std::max(bottom,p.y());
                 patch.depth+=projected.depth;
@@ -1456,6 +1557,103 @@ struct HullView::State {
         painter.setBrush(patch.empty?QColor(Qt::white):faceFill());
         painter.drawPolygon(patch.polygon);
     }
+    static constexpr int faceDepthMargin=2;
+    static FillDepth rasterFaceFills(QImage& image,QPointF origin,const QVector<const FacePatch*>& patches){
+        image.fill(Qt::transparent);
+        FillDepth depth;
+        if(patches.isEmpty())return depth;
+        const qreal dpr=image.devicePixelRatio();
+        // An outline can cover pixels across a tile boundary. Include depth
+        // samples on both sides so a hidden edge cannot show at the seam.
+        origin-=QPointF(faceDepthMargin,faceDepthMargin)/dpr;
+        const int width=image.width()+2*faceDepthMargin,height=image.height()+2*faceDepthMargin;
+        depth.size={width,height};
+        depth.pixels.assign(size_t(width)*size_t(height),std::numeric_limits<float>::infinity());
+        struct Crossing {double x,z;};
+        QVarLengthArray<Crossing,8> crossings;
+        for(const auto* patch:patches){
+            const auto& polygon=patch->polygon;
+            const QRgb color=patch->empty?qRgb(255,255,255):faceFill().rgb();
+            const int top=int(std::clamp(std::floor((patch->bounds.top()-origin.y())*dpr),0.,double(height)));
+            const int bottom=int(std::clamp(std::ceil((patch->bounds.bottom()-origin.y())*dpr),0.,double(height)));
+            // Intersect each row with the polygon in screen space. Odd-even
+            // spans also handle concave control faces and inferred white cells.
+            for(int row=top;row<bottom;++row){
+                const double y=origin.y()+(row+.5)/dpr;
+                crossings.clear();
+                for(int i=0,j=polygon.size()-1;i<polygon.size();j=i++){
+                    const auto a=polygon[j],b=polygon[i];
+                    if((a.y()>y)==(b.y()>y))continue;
+                    const double t=(y-a.y())/(b.y()-a.y());
+                    crossings.append({(a.x()+t*(b.x()-a.x())-origin.x())*dpr,
+                                      patch->vertexDepths[j]+t*(patch->vertexDepths[i]-patch->vertexDepths[j])});
+                }
+                std::sort(crossings.begin(),crossings.end(),[](const auto& a,const auto& b){return a.x<b.x;});
+                auto* pixels=row>=faceDepthMargin&&row<height-faceDepthMargin
+                    ?reinterpret_cast<QRgb*>(image.scanLine(row-faceDepthMargin)):nullptr;
+                auto* depths=depth.pixels.data()+size_t(row)*size_t(width);
+                for(qsizetype i=0;i+1<crossings.size();i+=2){
+                    const auto [left,zLeft]=crossings[i];
+                    const auto [right,zRight]=crossings[i+1];
+                    const int begin=int(std::clamp(std::ceil(left-.5),0.,double(width)));
+                    const int end=int(std::clamp(std::ceil(right-.5),0.,double(width)));
+                    if(begin>=end)continue;
+                    const double step=(zRight-zLeft)/(right-left);
+                    double z=zLeft+(begin+.5-left)*step;
+                    for(int col=begin;col<end;++col,z+=step){
+                        if(z>depths[col])continue;
+                        depths[col]=float(z);
+                        if(pixels&&col>=faceDepthMargin&&col<width-faceDepthMargin)
+                            pixels[col-faceDepthMargin]=color;
+                    }
+                }
+            }
+        }
+        return depth;
+    }
+    static void drawFaceBorders(QPainter& target,QRectF area,qreal dpr,const FillDepth& depth,
+                                const QVector<const FacePatch*>& patches){
+        if(!depth.available())return;
+        target.save();
+        target.setRenderHint(QPainter::Antialiasing);
+        target.setPen(faceOutline());
+        const qreal margin=faceDepthMargin/dpr;
+        const QRectF padded=area.adjusted(-margin,-margin,margin,margin);
+        const SectionOcclusion visible{depth,padded,padded};
+        QVector<Projected> outline;
+        for(const auto* patch:patches){
+            outline.clear();
+            for(int i=0;i<patch->polygon.size();++i)
+                outline.append({patch->polygon[i],patch->vertexDepths[i],1.});
+            outline.append(outline.front());
+            visible.paint(target,outline);
+        }
+        target.restore();
+    }
+    static void rasterFacePatches(QImage& image,QPointF origin,const QVector<const FacePatch*>& patches){
+        const auto depth=rasterFaceFills(image,origin,patches);
+        QPainter target(&image);
+        target.translate(-origin);
+        drawFaceBorders(target,QRectF(origin,image.deviceIndependentSize()),image.devicePixelRatio(),depth,patches);
+    }
+    static void drawFaceRaster(QPainter& painter,QPointF origin,QSize pixels,qreal dpr,
+                               const QVector<FacePatch>& patches){
+        QImage raster(pixels,QImage::Format_ARGB32_Premultiplied);
+        if(raster.isNull())return;
+        raster.setDevicePixelRatio(dpr);
+        const QRectF bounds(origin,raster.deviceIndependentSize());
+        QVector<const FacePatch*> visible;
+        for(const auto& patch:patches)
+            if(bounds.intersects(patch.bounds))visible.append(&patch);
+        if(painter.device()->devType()==QInternal::Picture){
+            const auto depth=rasterFaceFills(raster,origin,visible);
+            painter.drawImage(origin,raster);
+            drawFaceBorders(painter,bounds,dpr,depth,visible);
+        }else{
+            rasterFacePatches(raster,origin,visible);
+            painter.drawImage(origin,raster);
+        }
+    }
     bool drawOrbitFaceRaster(QPainter& painter,QRect viewport,qreal dpr)const{
         constexpr int side=192;
         const auto key=dragRasterKey(cameraRevision,viewport.size(),dpr,painter.deviceTransform().map(QPointF{}));
@@ -1463,11 +1661,7 @@ struct HullView::State {
         const QRectF clip(viewport);
         const auto patches=projectFacePatches(false,&clip);
         if(patches.size()<1024){
-            painter.save();
-            painter.setRenderHint(QPainter::Antialiasing);
-            painter.setPen(faceOutline());
-            for(const auto& patch:patches)paintFacePatch(painter,patch);
-            painter.restore();
+            drawFaceRaster(painter,-key.phase/dpr,key.pixels,dpr,patches);
             return true;
         }
         struct Tile {QRect area;QVector<const FacePatch*> faces;QImage pixels;};
@@ -1490,14 +1684,10 @@ struct HullView::State {
             if(tile.pixels.isNull())return false;
             work.push_back(&tile);
         }
-        // Every tile receives the original depth order. Render only the faces
-        // that touch it. Device-pixel boundaries preserve AA at fractional DPI.
+        // Each tile resolves visibility against all faces that touch it.
         const auto drawTile=[&](Tile& tile){
-            tile.pixels.setDevicePixelRatio(dpr);tile.pixels.fill(Qt::transparent);
-            QPainter target(&tile.pixels);target.setRenderHint(QPainter::Antialiasing);
-            target.translate((key.phase-tile.area.topLeft())/dpr);
-            target.setPen(faceOutline());
-            for(const auto* patch:std::as_const(tile.faces))paintFacePatch(target,*patch);
+            tile.pixels.setDevicePixelRatio(dpr);
+            rasterFacePatches(tile.pixels,(tile.area.topLeft()-key.phase)/dpr,tile.faces);
         };
         std::sort(work.begin(),work.end(),[](const auto* a,const auto* b){return a->faces.size()>b->faces.size();});
         std::vector<std::future<void>> jobs;
@@ -1546,9 +1736,7 @@ struct HullView::State {
             ++faceProjectionBuilds;
         }
         drawPanTiles(painter,viewport,dpr,cache,[&](QPainter& target,const QRectF& bounds){
-            target.setPen(faceOutline());
-            for(const auto& patch:std::as_const(cache.patches))
-                if(bounds.intersects(patch.bounds))paintFacePatch(target,patch);
+            drawFaceRaster(target,bounds.topLeft(),QSize(qRound(bounds.width()*dpr),qRound(bounds.height()*dpr)),dpr,cache.patches);
         });
     }
     void drawLineTiles(QPainter& painter,QRect viewport,qreal dpr,PanTileCache<LineStroke>& cache,
@@ -1752,17 +1940,22 @@ struct HullView::State {
         // for a fixed view and raster only the visible area while rotating.
         const bool orbitingFaces=inspection==Inspection::Faces&&gesture==Gesture::Rotate;
         if(!final&&orbitingFaces&&pendingPointPositions.isEmpty()&&drawOrbitFaceRaster(painter,viewport,dpr)){
-            legendBounds=drawInspection(painter,viewport,false,true);
+            legendBounds=drawInspection(painter,viewport,false);
             return;
         }
         if(final || liveMove || orbitingFaces || !pendingPointPositions.isEmpty() || (inspection!=Inspection::Faces&&previewSections)){
+            if(inspection==Inspection::Faces){
+                const QRectF clip(viewport);
+                const auto key=dragRasterKey(cameraRevision,viewport.size(),dpr,painter.deviceTransform().map(QPointF{}));
+                drawFaceRaster(painter,-key.phase/dpr,key.pixels,dpr,projectFacePatches(final,&clip));
+            }
             const auto bounds=drawInspection(painter,viewport,final);
             if(!final)legendBounds=bounds;
             return;
         }
         if(inspection==Inspection::Faces){
             drawFaceTiles(painter,viewport,dpr);
-            legendBounds=drawInspection(painter,viewport,false,true);
+            legendBounds=drawInspection(painter,viewport,false);
             return;
         }
         auto& layer=inspectionLayer;
@@ -1780,7 +1973,7 @@ struct HullView::State {
         legendBounds=layer.legendBounds;
         painter.drawPixmap(viewport.topLeft(),layer.pixels);
     }
-    QRect drawInspection(QPainter& painter,QRect viewport,bool final,bool legendOnly=false)const{
+    QRect drawInspection(QPainter& painter,QRect viewport,bool final)const{
         struct Key {const char* text;QColor color;Qt::PenStyle style=Qt::SolidLine;};
         static const Key keys[]={{"已有控制面",faceFill()},{"内部边",QColor("#82929a")},{"边界边",QColor("#14699e")},
             {"无面边",QColor("#a12677"),Qt::DotLine},{"多面共边",QColor("#ba2735"),Qt::DashDotLine},{"折痕",QColor("#ac4a00"),Qt::DashLine},
@@ -1794,11 +1987,6 @@ struct HullView::State {
         if(faces){
             used[0]=true;
             used[13]=!emptyControlCells(*display).isEmpty();
-            if(!legendOnly){
-                painter.setPen(faceOutline());
-                const QRectF clip(viewport);
-                for(const auto& patch:projectFacePatches(final,final?nullptr:&clip))paintFacePatch(painter,patch);
-            }
         }else{
         QVector<Projected> pixels,reflected;
         projectInspectionPoints(final,pixels,reflected);
@@ -1943,8 +2131,9 @@ struct HullView::State {
             const auto category=[&](ShadeClass kind,QString text){
                 if(display->developableClasses&shadeBit(kind))add(text,developableDisplayColor(kind));
             };
-            category(ShadeClass::NearZero,uiText("角亏接近零"));
-            category(ShadeClass::Nonzero,uiText("角亏非零"));
+            const auto limit=QString::number(developabilityCurvatureLimit);
+            category(ShadeClass::NearZero,QStringLiteral("|K| < %1 m⁻²").arg(limit));
+            category(ShadeClass::Nonzero,QStringLiteral("|K| ≥ %1 m⁻²").arg(limit));
             category(ShadeClass::Unknown,uiText("无法评估"));
             break;
         }
@@ -2114,7 +2303,7 @@ struct HullView::State {
         return qMin(qMax(1,viewport.width()-horizontal)/span.width(),
                     qMax(1,viewport.height()-(studio?112:72))/span.height());
     }
-    bool drawDividerFill(QPainter& painter,QRect viewport,qreal dpr,bool forceSoftware) const {
+    bool drawDividerFill(QPainter& painter,QRect viewport,qreal dpr,bool forceSoftware,QRectF& painted) const {
         if(!shadedDividerDragging||fillImage.isNull()||fillResizeRevision!=cameraRevision||
            fillLightRevision!=lightRevision||fillDpr!=dpr||fillSoftware!=forceSoftware)
             return false;
@@ -2129,14 +2318,16 @@ struct HullView::State {
         painter.setRenderHint(QPainter::SmoothPixmapTransform);
         painter.drawImage(target,fillImage);
         painter.restore();
+        painted=target;
         paintedHull=!display->mesh.triangles.isEmpty();
         return true;
     }
     void prepareAnimatedSections(const fs::curveEdit::Motion& motion,qreal dpr)const{
         const bool gridMasksSections=gridVisible&&snapshot->overlay.present;
         if(animatedSections.camera==cameraRevision&&animatedSections.dpr==dpr&&
-           animatedSections.grid==gridMasksSections&&animatedSections.visible==sectionVisible)return;
-        animatedSections={cameraRevision,dpr,gridMasksSections,sectionVisible,{},{}};
+           animatedSections.grid==gridMasksSections&&animatedSections.fill==fillVisible&&
+           animatedSections.visible==sectionVisible)return;
+        animatedSections={cameraRevision,dpr,gridMasksSections,fillVisible,sectionVisible,{},{}};
         const bool perspective=projection==HullProjection::Perspective;
         fs::Vec3 right,up,depth;basis(right,up,depth);
         const double inverseDistance=perspective?1./(cameraExtent*cameraDistanceFactor()):0.;
@@ -2150,7 +2341,7 @@ struct HullView::State {
             if(!sectionVisible[key.kind-1]||(sectionDotted(key.kind)&&gridMasksSections))continue;
             for(const auto& track:tracks){
                 const auto sides=fs::presentation::sectionSides(*snapshot,int(projection),key.kind,track.from.path);
-                if(track.morph&&sides!=fs::presentation::sectionSides(*snapshot,int(projection),key.kind,track.to.path)){
+                if(fillVisible||(track.morph&&sides!=fs::presentation::sectionSides(*snapshot,int(projection),key.kind,track.to.path))){
                     animatedSections.exact.append({key,&track});continue;
                 }
                 for(bool mirror:{false,true}){
@@ -2186,7 +2377,7 @@ struct HullView::State {
             fs::presentation::updateHorizontalReferences(animatedOverlay.geometry,*snapshot,int(projection),font,project,*frame);
         return animatedOverlay.geometry;
     }
-    QMatrix4x4 camera(QSize size,QPointF margin={}) const {
+    QMatrix4x4 camera(QSize size,QPointF margin={},double* depthScaleOut=nullptr) const {
         fs::Vec3 right,up,depth;
         basis(right,up,depth);
         const double extent=display?display->mesh.extent:1;
@@ -2201,6 +2392,7 @@ struct HullView::State {
         const double x0=2*scale*dot(origin,right)/qMax(1,size.width());
         const double y0=2*scale*dot(origin,up)/qMax(1,size.height());
         const double depthExtent=qMax(cameraExtent,extent+std::abs(dot(origin,depth)));
+        if(depthScaleOut)*depthScaleOut=cameraExtent/(2*depthExtent);
         const double depthScale=extent/(2*depthExtent);
         QMatrix4x4 matrix;
         matrix.setRow(0,QVector4D(sx*right.x+tx*w.x,sx*right.y+tx*w.y,sx*right.z+tx*w.z,x0+tx*w0));
@@ -2445,15 +2637,17 @@ struct HullView::State {
         return best;
     }
 
-    QImage softwareImage(QSize logical,qreal dpr,QPointF margin={}) const {
+    QImage softwareImage(QSize logical,qreal dpr,QPointF margin={},std::vector<float>* depth=nullptr) const {
         const QSize physical(qMax(1,qRound(logical.width()*dpr)),qMax(1,qRound(logical.height()*dpr)));
         QImage image(physical,QImage::Format_ARGB32_Premultiplied);
+        if(image.isNull())return {};
         image.fill(Qt::transparent);
         if (!display || display->mesh.triangles.isEmpty()) { image.setDevicePixelRatio(dpr);return image; }
         // A depth buffer avoids the painter's ordering errors on overlapping hull
         // surfaces. This fallback uses the same original mesh and camera as GL.
-        std::vector<float> depths(size_t(physical.width())*size_t(physical.height()),
-                                  std::numeric_limits<float>::infinity());
+        std::vector<float> temporaryDepth;
+        auto& depths=depth?*depth:temporaryDepth;
+        depths.assign(size_t(physical.width())*size_t(physical.height()),std::numeric_limits<float>::infinity());
         const auto& mesh=display->mesh;
         const auto illumination=lighting();const auto appearance=style();
         struct Fragment {size_t pixel;float depth;QRgb color;int alpha;};std::vector<Fragment> fragments;
@@ -2991,7 +3185,7 @@ void HullView::setLayerVisibilityPreview(const QSet<fs::EntityId>& changes){
     state_->pruneSelection();setSelectedEntities(state_->entityKind,state_->entities);
     // The camera and projected reference curves did not move. Only the surface
     // fill and the label obstacles depend on the newly visible geometry.
-    state_->fillImage={};state_->labels.clear();finishPresentation();
+    state_->fillImage={};state_->fillDepth={};state_->labels.clear();finishPresentation();
 }
 void HullView::setHiddenControlLayers(const QSet<fs::EntityId>& ids){
     if(state_->hiddenControlLayers==ids)return;if(state_->precise||state_->gesture==State::Gesture::Stroke)cancelGesture();state_->hiddenControlLayers=ids;
@@ -3439,7 +3633,17 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             markDraw("inspection_draw_ms");
         }
         else {
-        if (state_->fillVisible && (final || !state_->drawDividerFill(painter,rect(),dpr,forceSoftware))) {
+        const auto liveSections=final?nullptr:state_->previewSections;
+        const auto* editMotion=!liveSections&&!final&&state_->curveEditMotion&&state_->curveEditMotion->active()?state_->curveEditMotion.get():nullptr;
+        const bool preview=!final&&state_->entrance.preview();
+        const auto& sections=liveSections?*liveSections:snapshot->sections;
+        const bool needsDepth=state_->fillVisible&&!preview&&!data->mesh.triangles.isEmpty()&&
+            (editMotion||std::any_of(sections.cbegin(),sections.cend(),[&](const fs::Section& section){
+                return state_->sectionVisible[section.kind-1]&&!section.paths.isEmpty();
+            }));
+        QRectF filled;
+        if (state_->fillVisible && (final || (needsDepth&&!state_->fillDepth.available()) ||
+                                  !state_->drawDividerFill(painter,rect(),dpr,forceSoftware,filled))) {
         QScopedValueRollback<HullShade> restoreShade(state_->shadeMode);
         if(state_->shadeMode!=HullShade::Flat){
             if(state_->snapshot->surfaceTopology)prepareAnalysis(*data,*state_->snapshot);
@@ -3475,14 +3679,24 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         if (state_->fillImage.isNull() || state_->fillRevision!=state_->cameraRevision || state_->fillMargin!=padding ||
             (canPad&&(std::abs(shift.x())>padding.width()-1||std::abs(shift.y())>padding.height()-1)) ||
             state_->fillSize!=size() || state_->fillDpr!=dpr || state_->fillSampleDpr!=sampleDpr ||
-            state_->fillLightRevision!=state_->lightRevision || state_->fillSoftware!=forceSoftware) {
+            state_->fillLightRevision!=state_->lightRevision || state_->fillSoftware!=forceSoftware ||
+            (needsDepth&&!state_->fillDepth.available())) {
             QImage fill;
+            auto& depth=state_->fillDepth;
+            if(needsDepth)depth.pixels.clear();
+            else depth={};
+            double gpuDepthScale=1.;
             // Keep extreme close-up coordinates in double precision on the CPU.
             if (!forceSoftware && !data->translucent && state_->gpuMesh.lock()==data && state_->gpu && state_->gpu->ready() && state_->scale*data->mesh.extent<1e6)
                 if(state_->shadeMode==HullShade::Flat||state_->gpu->setAnalysis(data->shading))
-                    fill=state_->gpu->render(rasterSize,sampleDpr,state_->camera(rasterSize,margin),state_->lighting(),state_->style());
+                    fill=state_->gpu->render(rasterSize,sampleDpr,state_->camera(rasterSize,margin,&gpuDepthScale),
+                                             state_->lighting(),state_->style(),needsDepth?&depth.pixels:nullptr);
             state_->usedGpu=!fill.isNull();
-            if(fill.isNull())fill=state_->softwareImage(rasterSize,sampleDpr,margin);
+            if(fill.isNull())fill=state_->softwareImage(rasterSize,sampleDpr,margin,needsDepth?&depth.pixels:nullptr);
+            if(needsDepth){
+                depth.size=fill.size();depth.flipped=state_->usedGpu;
+                depth.scale=state_->usedGpu?gpuDepthScale:1.;depth.offset=state_->usedGpu?.5:0.;
+            }
             if(sampleDpr!=dpr&&!fill.isNull()){
                 const QSize pixels(qRound(rasterSize.width()*dpr),qRound(rasterSize.height()*dpr));
                 fill=fill.scaled(pixels,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
@@ -3497,18 +3711,19 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             state_->fillSize=size();state_->fillDpr=dpr;state_->fillMargin=padding;
             state_->fillOrigin=state_->offset;shift={};
         }
-        painter.drawImage(QPointF((shift*dpr).toPoint())/dpr-margin,state_->fillImage);
+        const QPointF origin=QPointF((shift*dpr).toPoint())/dpr-margin;
+        painter.drawImage(origin,state_->fillImage);
+        filled={origin,state_->fillImage.deviceIndependentSize()};
         if(!state_->fillImage.isNull()&&!data->mesh.triangles.isEmpty())state_->paintedHull=true;
         }
 
         markDraw("filled_surface_ms");
+        const bool occludeSections=needsDepth&&!filled.isEmpty()&&state_->fillDepth.available();
+        const SectionOcclusion occlusion{state_->fillDepth,filled,QRectF(rect()).adjusted(-2,-2,2,2)};
         painter.setRenderHint(QPainter::Antialiasing,true);
         using namespace fs::presentation;
-        const bool preview=!final&&state_->entrance.preview();
         const bool shellFocus=!final&&!preview&&state_->compareShell&&
             state_->compareShell->fullContext&&!state_->compareShell->edges.isEmpty();
-        const auto liveSections=final?nullptr:state_->previewSections;
-        const auto* editMotion=!liveSections&&!final&&state_->curveEditMotion&&state_->curveEditMotion->active()?state_->curveEditMotion.get():nullptr;
         const double editProgress=editMotion?editMotion->progress():0.;
         QFont annotationFont=studioTextFont(QFont("Arial",snapshot?snapshot->overlay.fontSize:9));
         const auto overlay=state_->viewOverlay(annotationFont,editMotion);
@@ -3541,6 +3756,12 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             return QPen(selected?QColor(160,67,34):dotted?QColor(150,160,157):color,selected?2:1,dotted?Qt::DotLine:Qt::SolidLine);
         };
         const auto drawSections=[&](QPainter& painter){
+            QVector<Projected> projected;
+            const auto drawClipped=[&](const QVector<fs::Vec3>& path,bool mirror){
+                projected.clear();projected.reserve(path.size());
+                for(const auto& p:path)projected.append(state_->projectPoint(mirror?mirrored(p):p));
+                occlusion.paint(painter,projected);
+            };
             if(!preview&&snapshot)for(const auto& section:(liveSections?*liveSections:snapshot->sections)) {
                 if(!state_->sectionVisible[section.kind-1])continue;
                 if(editMotion&&editMotion->contains({section.kind,fs::EntityId(section.index)}))continue;
@@ -3551,6 +3772,12 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 painter.setPen(sectionPen(section.kind,section.index,dotted,sourceColor(section.color)));
                 for(int index=0;index<section.paths.size();++index){
                     const auto& path=section.paths[index];
+                    if(occludeSections){
+                        const auto sides=sectionSides(*snapshot,int(state_->projection),section.kind,path);
+                        if(sides.first)drawClipped(path,false);
+                        if(sides.second)drawClipped(path,true);
+                        continue;
+                    }
                     if(!liveSections&&!final&&!comb&&!dotted&&!selected&&!state_->entrance.active()){
                         // Never use a clipped screenshot: cache the full path in projected units,
                         // including geometry beyond the widget. Preserve dash and comb geometry.
@@ -3634,6 +3861,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 painter.setPen(sectionPen(key.kind,key.id,dotted,shape.color));
                 for(bool mirror:{false,true}){
                     if(mirror?!sides.second:!sides.first)continue;
+                    if(occludeSections){drawClipped(shape.path,mirror);continue;}
                     pixels.clear();pixels.reserve(shape.path.size());
                     for(auto p:shape.path)pixels.append(project(mirror?mirrored(p):p));
                     painter.drawPolyline(pixels);
@@ -3645,7 +3873,8 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         const QSize pixels(qCeil(width()*dpr),qCeil(height()*dpr));
         // The wave advances underneath the stationary section lines. Rasterize
         // just those lines at the actual display resolution during the reveal.
-        if(!liveSections&&!editMotion&&!final&&!preview&&state_->entrance.active()&&snapshot&&!snapshot->sections.isEmpty()&&
+        if(occludeSections)drawSections(painter);
+        else if(!liveSections&&!editMotion&&!final&&!preview&&state_->entrance.active()&&snapshot&&!snapshot->sections.isEmpty()&&
            !pixels.isEmpty()&&qint64(pixels.width())*pixels.height()<=4*1024*1024){
             if(layer.pixels.isNull()||layer.source.lock()!=snapshot||layer.camera!=state_->cameraRevision||
                layer.size!=size()||layer.pixels.devicePixelRatio()!=dpr||layer.visibility!=state_->sectionVisible||
@@ -4062,7 +4291,7 @@ void HullView::paintEvent(QPaintEvent*) {
             painter.fillRect(rect(),state_->studio?state_->preferred("viewportcolor",QColor(232,239,236)):Background);
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
             painter.drawImage(target,frame.pixels);
-            if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false,true);
+            if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false);
             else state_->drawShadeLegend(painter,rect(),false);
             painter.setPen(QColor(215,222,228));painter.setBrush(Qt::NoBrush);
             painter.drawRect(rect().adjusted(0,0,-1,-1));
@@ -4095,7 +4324,7 @@ void HullView::paintEvent(QPaintEvent*) {
             frame.source=state_->snapshot;frame.offset=state_->offset;frame.phase=key.phase;
             frame.scale=state_->scale;frame.revision=state_->cameraRevision;
             painter.drawImage(-key.phase/dpr,frame.pixels);
-            if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false,true);
+            if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false);
             else state_->drawShadeLegend(painter,rect(),false);
         }else drawFrame(painter,false);
     }else{

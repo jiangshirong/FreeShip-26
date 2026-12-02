@@ -6,7 +6,7 @@ param(
     [string]$TestRoot
 )
 $ErrorActionPreference = 'Stop'
-$windowsReleaseVersion = '0.1.25'
+$windowsReleaseVersion = '0.1.26'
 $qtSourceRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 if (!$WorkspaceRoot) { $WorkspaceRoot = Split-Path $qtSourceRoot -Parent }
 $WorkspaceRoot = [IO.Path]::GetFullPath($WorkspaceRoot)
@@ -25,6 +25,7 @@ function Get-SourceHashes {
         Where-Object { ($_.Extension -in @('.h', '.cpp', '.pas', '.inc', '.py', '.json', '.cmake', '.rc', '.ico', '.gif', '.clip') -or $_.Name -eq 'CMakeLists.txt') -and $_.FullName -notmatch '[\\/]__pycache__[\\/]' })
     $files += Get-Item -LiteralPath (Join-Path $qtSourceRoot 'CMakeLists.txt'), (Join-Path $qtSourceRoot 'build.ps1'), (Join-Path $qtSourceRoot 'package-runtime.ps1'), (Join-Path $qtSourceRoot 'tools/package_runtime.py')
     $files += Get-Item -LiteralPath (Join-Path $qtSourceRoot 'tools/build_updater.py'), (Join-Path $qtSourceRoot 'tools/updates/Updater.cs'), (Join-Path $qtSourceRoot 'tools/updates/channel.json')
+    $files += Get-Item -LiteralPath (Join-Path $qtSourceRoot 'tools/encoding_detector/encoding-model.qt')
     foreach ($file in ($files | Sort-Object FullName)) {
         $relative = $file.FullName.Substring($qtSourceRoot.Length + 1).Replace('\', '/')
         $hashes[$relative] = Get-Sha256 $file.FullName

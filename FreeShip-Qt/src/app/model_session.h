@@ -26,7 +26,8 @@ class ModelSession final : public QObject {
 public:
     explicit ModelSession(QObject* parent = nullptr);
     ~ModelSession() override;
-    bool load(const QString& file);
+    bool load(const QString& file,const QString& encoding="cp1252",
+              const fs::ModelFileVersion* requiredVersion=nullptr);
     bool loadCalculationSnapshot(const ModelSession& source);
     bool isCalculationSession()const{return calculationSession_;}
     bool calculationQueued()const;

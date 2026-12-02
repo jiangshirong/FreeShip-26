@@ -35,8 +35,6 @@
     "曲率接近零": "Krzywizna bliska zeru",
     "负曲率": "Krzywizna ujemna",
     "无法评估": "Brak możliwości oceny",
-    "角亏接近零": "Deficyt kątowy bliski zeru",
-    "角亏非零": "Niezerowy deficyt kątowy",
     "斑马纹底色": "Tło analizy zebry",
     "斑马纹条带": "Pasy zebry",
     "控制网格边线": "Krawędzie siatki kontrolnej",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "indonezyjski",
     "language-name\u0004繁体中文（台湾）": "chiński tradycyjny (Tajwan)",
     "language-name\u0004捷克语": "czeski",
-    "language-name\u0004芬兰语": "fiński"
+    "language-name\u0004芬兰语": "fiński",
+    "选择船模文字编码": "Wybierz kodowanie tekstu modelu",
+    "文字编码": "Kodowanie tekstu",
+    "文字预览": "Podgląd tekstu",
+    "西里尔文（Windows-1251）": "Cyrylica (Windows-1251)",
+    "西欧（Windows-1252）": "Zachodnioeuropejskie (Windows-1252)",
+    "简体中文（GBK）": "Chiński uproszczony (GBK)",
+    "（自动识别）": " (wykryto automatycznie)",
+    "（推荐）": " (zalecane)",
+    "正在识别文字编码…": "Wykrywanie kodowania tekstu…",
+    "无法读取船模文字。": "Nie udało się odczytać tekstu modelu.",
+    "此文件已标记为 UTF-8。": "Plik jest oznaczony jako UTF-8.",
+    "此编码无法读取文件中的文字。": "To kodowanie nie pozwala odczytać tekstu pliku.",
+    "无法用可选编码读取船模文字。": "Żadne z dostępnych kodowań nie pozwala odczytać tekstu modelu.",
+    "可用编码的文字预览相同。": "Wszystkie dostępne kodowania dają ten sam podgląd tekstu.",
+    "请选择编码并核对文字预览。": "Wybierz kodowanie i sprawdź podgląd tekstu.",
+    "无法完整读取船模文件。": "Nie udało się odczytać całego pliku modelu."
   }
 }

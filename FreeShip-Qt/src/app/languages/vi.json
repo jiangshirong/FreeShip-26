@@ -35,8 +35,6 @@
     "曲率接近零": "Độ cong gần bằng không",
     "负曲率": "Độ cong âm",
     "无法评估": "Không thể đánh giá",
-    "角亏接近零": "Độ hụt góc gần bằng không",
-    "角亏非零": "Độ hụt góc khác không",
     "斑马纹底色": "Màu nền vân ngựa vằn",
     "斑马纹条带": "Dải vân ngựa vằn",
     "控制网格边线": "Cạnh lưới điều khiển",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "Tiếng Indonesia",
     "language-name\u0004繁体中文（台湾）": "Tiếng Trung Phổ thông (Phồn thể) (Đài Loan)",
     "language-name\u0004捷克语": "Tiếng Séc",
-    "language-name\u0004芬兰语": "Tiếng Phần Lan"
+    "language-name\u0004芬兰语": "Tiếng Phần Lan",
+    "选择船模文字编码": "Chọn mã hóa văn bản của mô hình",
+    "文字编码": "Mã hóa văn bản",
+    "文字预览": "Xem trước văn bản",
+    "西里尔文（Windows-1251）": "Chữ Kirin (Windows-1251)",
+    "西欧（Windows-1252）": "Tây Âu (Windows-1252)",
+    "简体中文（GBK）": "Tiếng Trung giản thể (GBK)",
+    "（自动识别）": " (tự động nhận dạng)",
+    "（推荐）": " (khuyên dùng)",
+    "正在识别文字编码…": "Đang nhận dạng mã hóa văn bản…",
+    "无法读取船模文字。": "Không thể đọc văn bản của mô hình.",
+    "此文件已标记为 UTF-8。": "Tệp này được đánh dấu là UTF-8.",
+    "此编码无法读取文件中的文字。": "Không thể đọc văn bản trong tệp bằng mã hóa này.",
+    "无法用可选编码读取船模文字。": "Không có mã hóa nào khả dụng để đọc văn bản của mô hình.",
+    "可用编码的文字预览相同。": "Các mã hóa khả dụng cho cùng một bản xem trước văn bản.",
+    "请选择编码并核对文字预览。": "Chọn mã hóa và kiểm tra bản xem trước văn bản.",
+    "无法完整读取船模文件。": "Không thể đọc toàn bộ tệp mô hình."
   }
 }

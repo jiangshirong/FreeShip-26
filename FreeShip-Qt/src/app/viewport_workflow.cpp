@@ -24,6 +24,8 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QShortcut>
+#include <QPicture>
+#include <QPainter>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
@@ -354,6 +356,36 @@ void MainWindow::viewportStep(){
                 workflowCase("inspect-faces-net-shows-covered-control-edge",
                     withoutNet.pixelColor(seam)==QColor("#b5d7dd")&&darkest(withNet)+55<darkest(withoutNet));
                 withNet.save(workflowOutput_+"/inspect_faces-covered-edge.png");
+                for(int side:{1,-1}){
+                    auto sloped=std::make_shared<fs::ModelSnapshot>(*overlap);
+                    for(int i=0;i<4;++i){
+                        auto& point=sloped->points[sample->points.size()+i].position;
+                        const bool left=i==0||i==3;
+                        point.x=left?-.75:1.75;
+                        point.y=side*(left?1.2:-.6);
+                    }
+                    view->setSnapshot(sloped);view->finishPresentation();view->fit();view->setControlNetVisible(false);
+                    const auto isDark=[&](const QImage& image){
+                        const QPoint pixel=(at(1,.5)*image.devicePixelRatio()).toPoint();
+                        return std::min(image.pixelColor(pixel).lightness(),
+                                        image.pixelColor(pixel-QPoint(1,0)).lightness())<160;
+                    };
+                    const auto exported=view->image();
+                    const auto deviceScale=view->devicePixelRatioF();
+                    QImage screen(QSize(qRound(view->width()*deviceScale),qRound(view->height()*deviceScale)),QImage::Format_RGB32);
+                    screen.setDevicePixelRatio(deviceScale);
+                    view->render(&screen);
+                    QImage printed(view->size(),QImage::Format_RGB32);
+                    printed.fill(Qt::white);
+                    {
+                        QPainter painter(&printed);
+                        painter.drawPicture(QPoint(0,0),view->printPicture(2.));
+                    }
+                    const QString detail=side>0?"near-border":"covered-border";
+                    workflowCase("inspect-faces-sloped-"+detail,
+                        isDark(screen)==(side>0)&&isDark(exported)==(side>0)&&isDark(printed)==(side>0));
+                    screen.save(workflowOutput_+"/inspect-faces-sloped-"+detail+".png");
+                }
                 view->setSnapshot(sample);view->finishPresentation();view->fit();
             }
             // Do not count legend swatches: inspect the middle of each actual edge.

@@ -80,6 +80,8 @@ public:
     // Throws std::invalid_argument, including the field/byte offset, on invalid,
     // truncated, unsupported-version or over-limit input. FTM is not accepted.
     static Fbm read(const QByteArray &bytes);
+    // The returned field views borrow bytes from the caller's input.
+    static QJsonObject inspectText(const QByteArray &bytes, QList<QByteArrayView>& fields);
     // FTM is converted to the same validated binary document state.
     static Fbm readModel(const QByteArray &bytes, const QString &encoding="utf8");
     QByteArray toText(const QString &encoding="utf8") const;

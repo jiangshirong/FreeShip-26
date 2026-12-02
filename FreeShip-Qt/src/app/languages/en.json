@@ -35,8 +35,6 @@
     "曲率接近零": "Near-Zero Curvature",
     "负曲率": "Negative Curvature",
     "无法评估": "Cannot Evaluate",
-    "角亏接近零": "Near-Zero Angle Deficit",
-    "角亏非零": "Nonzero Angle Deficit",
     "斑马纹底色": "Zebra Background",
     "斑马纹条带": "Zebra Bands",
     "控制网格边线": "Control Mesh Edges",
@@ -4920,6 +4918,22 @@
     "language-name\u0004印度尼西亚语": "Indonesian",
     "language-name\u0004繁体中文（台湾）": "Traditional Chinese (Taiwan)",
     "language-name\u0004捷克语": "Czech",
-    "language-name\u0004芬兰语": "Finnish"
+    "language-name\u0004芬兰语": "Finnish",
+    "选择船模文字编码": "Choose Model Text Encoding",
+    "文字编码": "Text Encoding",
+    "文字预览": "Text Preview",
+    "西里尔文（Windows-1251）": "Cyrillic (Windows-1251)",
+    "西欧（Windows-1252）": "Western European (Windows-1252)",
+    "简体中文（GBK）": "Simplified Chinese (GBK)",
+    "（自动识别）": " (Auto-detected)",
+    "（推荐）": " (Recommended)",
+    "正在识别文字编码…": "Detecting text encoding…",
+    "无法读取船模文字。": "Could not read the model text.",
+    "此文件已标记为 UTF-8。": "This file is marked as UTF-8.",
+    "此编码无法读取文件中的文字。": "This encoding cannot decode the file’s text.",
+    "无法用可选编码读取船模文字。": "None of the available encodings can decode the model text.",
+    "可用编码的文字预览相同。": "The available encodings show identical text previews.",
+    "请选择编码并核对文字预览。": "Choose an encoding and check the text preview.",
+    "无法完整读取船模文件。": "Could not read the entire model file."
   }
 }

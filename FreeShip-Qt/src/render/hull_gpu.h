@@ -12,6 +12,7 @@
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLShaderProgram>
 #include <memory>
+#include <vector>
 
 struct HullRenderTriangle {
     std::array<fs::Vec3, 3> vertices;
@@ -42,7 +43,8 @@ public:
     bool ready() const { return ready_; }
     bool setAnalysis(const QVector<SurfaceShadeTriangle>& triangles);
     QImage render(QSize logicalSize, qreal dpr, const QMatrix4x4& camera,
-                  const HullLighting& lighting,const HullStyle& style={});
+                  const HullLighting& lighting,const HullStyle& style={},
+                  std::vector<float>* depth=nullptr);
 private:
     HullGpu();
     QOpenGLContext context_;
@@ -54,6 +56,7 @@ private:
     std::unique_ptr<QOpenGLFramebufferObject> fbo_;
     int vertexCount_ = 0;
     bool ready_ = false;
+    bool depthReadFailed_ = false;
     bool shadeUnderwater_ = false;
     float waterline_ = 0;
 };

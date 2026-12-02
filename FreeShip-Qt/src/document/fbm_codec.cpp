@@ -784,6 +784,17 @@ Fbm Fbm::read(const QByteArray &bytes) {
     return result;
 }
 
+QJsonObject Fbm::inspectText(const QByteArray &bytes, QList<QByteArrayView>& fields) {
+    if(bytes.size()>MaximumBytes)badNet("Model exceeds the 512 MiB document limit");
+    const auto parsed=Parser(bytes,[&fields](qsizetype,QByteArrayView value){
+        if(!value.isEmpty())fields.append(value);
+    }).parse();
+    const auto blocks=blockMap(parsed.info);
+    const auto extension=blocks.find("calculation_parameters");
+    if(extension==blocks.end())return {};
+    return calculation_parameters_format::decode(bytes.mid(extension->second.offset,extension->second.size));
+}
+
 Fbm Fbm::withUtf8Text(const QString& oldEncoding) const {
     // Rewrite just the counted text fields. Images, caches, indices, geometry and
     // historical calculator padding are copied byte for byte from the original.

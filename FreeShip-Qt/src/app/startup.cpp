@@ -4,7 +4,9 @@
 #include "document_workspace.h"
 #include "studio_ui.h"
 #include "recovery_dialog.h"
+#include "fbm_encoding_dialog.h"
 #include <algorithm>
+#include <utility>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDragEnterEvent>
@@ -15,6 +17,7 @@
 #include <QFileInfo>
 #include <QMenu>
 #include <QStatusBar>
+#include <QTimer>
 namespace {
 QStringList droppedModels(const QMimeData* mime){
     QStringList paths;
@@ -59,7 +62,35 @@ void MainWindow::openDocument(const QString& path){
         w->activateDocument();
         return;
     }
-    destinationWindow()->openModel(path);
+    if(QFileInfo(path).suffix().compare("fbm",Qt::CaseInsensitive)!=0){
+        destinationWindow()->openModel(path);
+        return;
+    }
+    if(encodingDialog_){
+        const auto shown=encodingDialog_->property("fbm_path").toString();
+        if(QFileInfo(shown)==QFileInfo(path)){
+            encodingDialog_->raise();encodingDialog_->activateWindow();
+        }else if(!deferredModelOpens_.contains(path))deferredModelOpens_.append(path);
+        return;
+    }
+    FbmEncodingDialog dialog(path,this);
+    encodingDialog_=&dialog;
+    const auto result=runStudioDialog(dialog);
+    encodingDialog_.clear();
+    if(result==QDialog::Accepted&&!dialog.encoding().isEmpty()&&!documentClosed_){
+        if(auto* already=windowForFile(path))already->activateDocument();
+        else destinationWindow()->session_.load(path,dialog.encoding(),&dialog.version());
+    }
+    if(!deferredModelOpens_.isEmpty()&&!documentClosed_){
+        const auto paths=std::exchange(deferredModelOpens_,{});
+        QTimer::singleShot(0,this,[this,paths]{
+            QPointer<MainWindow> owner=this;
+            for(const auto& path:paths){
+                if(!owner||owner->documentClosed_)break;
+                owner->openDocument(path);
+            }
+        });
+    }
 }
 void MainWindow::dragEnterEvent(QDragEnterEvent* e){
     if(e->possibleActions().testFlag(Qt::CopyAction)&&!droppedModels(e->mimeData()).isEmpty()){e->setDropAction(Qt::CopyAction);e->accept();}else e->ignore();
@@ -96,7 +127,9 @@ void MainWindow::refreshRecentFiles(){
 }
 void MainWindow::rememberFile(const QString& path){
     if(!fileHistory_||path.isEmpty())return;
-    if(!fileHistory_->remember(path))showStatusMessage(uiText("船模已打开或保存，但未能更新最近文件记录。"),StudioMessageRole::Warning);
+    const auto model=session_.model();
+    if(!fileHistory_->remember(path,model?model->textEncoding:QString{}))
+        showStatusMessage(uiText("船模已打开或保存，但未能更新最近文件记录。"),StudioMessageRole::Warning);
     refreshRecentFiles();
 }
 void MainWindow::startSession(const QString& explicitFile,const std::function<void()>& reveal){
@@ -114,7 +147,8 @@ void MainWindow::startSession(const QString& explicitFile,const std::function<vo
         openDocument(explicitFile);
         return;
     }
-    const auto path=fileHistory_?fileHistory_->read().last:QString{};
+    const auto history=fileHistory_?fileHistory_->read():RecentFiles{};
+    const auto path=history.last;
     const auto restore=QFileInfo(path).isFile();
     if(!fs::recoveryEntries(session_.recoveryRoot()).isEmpty()){
         revealFor(restore?path:QString{});
@@ -126,7 +160,7 @@ void MainWindow::startSession(const QString& explicitFile,const std::function<vo
         fileHistory_->stopRestore(path);refreshRecentFiles();
         showStartupRestoreWarning(QString::fromUtf8(uiText("找不到上次打开的船模，请从“打开模型”重新选择："))+"\n"+path);return;
     }
-    restoringFile_=path;session_.load(path);
+    restoringFile_=path;session_.load(path,history.lastEncoding.isEmpty()?QStringLiteral("cp1252"):history.lastEncoding);
 }
 bool MainWindow::showRecoveries(){
     if(session_.busy())return false;

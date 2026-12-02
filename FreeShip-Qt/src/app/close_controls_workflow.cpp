@@ -8,6 +8,7 @@
 #include "shortcuts_dialog.h"
 #include "tutorial_dialog.h"
 #include "exchange_dialog.h"
+#include "fbm_encoding_dialog.h"
 #include "performance_dialog.h"
 #include "hydro_dialog.h"
 #include "plates_dialog.h"
@@ -490,6 +491,7 @@ void MainWindow::auditCloseControls(){
     try{
         setAttribute(Qt::WA_DontShowOnScreen);ensurePolished();show();QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         workflowArtifacts_["main_window_chrome"]=windowChromeProbe(this,workflowOutput_+"/icons/main");
+        {FbmEncodingDialog dialog(session_.sourcePath(),this);observe(&dialog,"fbm-encoding",true);}
         for(auto* action:exchangeActions_){
             const bool importing=action->property("importing").toBool();const auto format=action->property("operation").toString().mid(7);
             ExchangeDialog dialog(session_,importing,format,this);observe(&dialog,(importing?"import-":"export-")+format,format=="fef"||format=="part"||(!importing&&format=="obj"));

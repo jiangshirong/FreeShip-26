@@ -35,8 +35,6 @@
     "曲率接近零": "Sıfıra yakın eğrilik",
     "负曲率": "Negatif eğrilik",
     "无法评估": "Değerlendirilemiyor",
-    "角亏接近零": "Sıfıra yakın açı kusuru",
-    "角亏非零": "Sıfırdan farklı açı kusuru",
     "斑马纹底色": "Zebra arka planı",
     "斑马纹条带": "Zebra şeritleri",
     "控制网格边线": "Kontrol ağı kenarları",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "Endonezce",
     "language-name\u0004繁体中文（台湾）": "Geleneksel Çince (Tayvan)",
     "language-name\u0004捷克语": "Çekçe",
-    "language-name\u0004芬兰语": "Fince"
+    "language-name\u0004芬兰语": "Fince",
+    "选择船模文字编码": "Model Metni Kodlamasını Seç",
+    "文字编码": "Metin kodlaması",
+    "文字预览": "Metin önizlemesi",
+    "西里尔文（Windows-1251）": "Kiril (Windows-1251)",
+    "西欧（Windows-1252）": "Batı Avrupa (Windows-1252)",
+    "简体中文（GBK）": "Basitleştirilmiş Çince (GBK)",
+    "（自动识别）": " (otomatik algılandı)",
+    "（推荐）": " (önerilen)",
+    "正在识别文字编码…": "Metin kodlaması algılanıyor…",
+    "无法读取船模文字。": "Model metni okunamadı.",
+    "此文件已标记为 UTF-8。": "Bu dosya UTF-8 olarak işaretlenmiş.",
+    "此编码无法读取文件中的文字。": "Bu kodlamayla dosyadaki metin okunamıyor.",
+    "无法用可选编码读取船模文字。": "Kullanılabilir kodlamaların hiçbiri model metnini okuyamıyor.",
+    "可用编码的文字预览相同。": "Kullanılabilir kodlamalar aynı metin önizlemesini gösteriyor.",
+    "请选择编码并核对文字预览。": "Bir kodlama seçin ve metin önizlemesini kontrol edin.",
+    "无法完整读取船模文件。": "Model dosyasının tamamı okunamadı."
   }
 }

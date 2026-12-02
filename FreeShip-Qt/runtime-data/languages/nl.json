@@ -35,8 +35,6 @@
     "曲率接近零": "Kromming bijna nul",
     "负曲率": "Negatieve kromming",
     "无法评估": "Evaluatie niet mogelijk",
-    "角亏接近零": "Hoekdeficit bijna nul",
-    "角亏非零": "Hoekdeficit ongelijk aan nul",
     "斑马纹底色": "Achtergrond van zebrastrepen",
     "斑马纹条带": "Zebrastrepen",
     "控制网格边线": "Randen van het controlenet",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "Indonesisch",
     "language-name\u0004繁体中文（台湾）": "Mandarijn (traditioneel) (Taiwan)",
     "language-name\u0004捷克语": "Tsjechisch",
-    "language-name\u0004芬兰语": "Fins"
+    "language-name\u0004芬兰语": "Fins",
+    "选择船模文字编码": "Tekencodering voor modeltekst kiezen",
+    "文字编码": "Tekencodering",
+    "文字预览": "Tekstvoorbeeld",
+    "西里尔文（Windows-1251）": "Cyrillisch (Windows-1251)",
+    "西欧（Windows-1252）": "West-Europees (Windows-1252)",
+    "简体中文（GBK）": "Vereenvoudigd Chinees (GBK)",
+    "（自动识别）": " (automatisch gedetecteerd)",
+    "（推荐）": " (aanbevolen)",
+    "正在识别文字编码…": "Tekencodering wordt gedetecteerd…",
+    "无法读取船模文字。": "De modeltekst kon niet worden gelezen.",
+    "此文件已标记为 UTF-8。": "Dit bestand is gemarkeerd als UTF-8.",
+    "此编码无法读取文件中的文字。": "De tekst in het bestand kan met deze codering niet worden gelezen.",
+    "无法用可选编码读取船模文字。": "De modeltekst kan met geen van de beschikbare coderingen worden gelezen.",
+    "可用编码的文字预览相同。": "Alle beschikbare coderingen tonen hetzelfde tekstvoorbeeld.",
+    "请选择编码并核对文字预览。": "Kies een codering en controleer het tekstvoorbeeld.",
+    "无法完整读取船模文件。": "Het modelbestand kon niet volledig worden gelezen."
   }
 }

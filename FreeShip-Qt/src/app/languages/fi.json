@@ -35,8 +35,6 @@
     "曲率接近零": "Kaarevuus lähellä nollaa",
     "负曲率": "Negatiivinen kaarevuus",
     "无法评估": "Ei arvioitavissa",
-    "角亏接近零": "Kulmavaje lähellä nollaa",
-    "角亏非零": "Nollasta poikkeava kulmavaje",
     "斑马纹底色": "Seeprakuvion tausta",
     "斑马纹条带": "Seepraraidat",
     "控制网格边线": "Ohjausverkon särmät",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "indonesia",
     "language-name\u0004繁体中文（台湾）": "mandariinikiina (perinteinen) (Taiwan)",
     "language-name\u0004捷克语": "tšekki",
-    "language-name\u0004芬兰语": "suomi"
+    "language-name\u0004芬兰语": "suomi",
+    "选择船模文字编码": "Valitse mallin tekstikoodaus",
+    "文字编码": "Tekstikoodaus",
+    "文字预览": "Tekstin esikatselu",
+    "西里尔文（Windows-1251）": "Kyrillinen (Windows-1251)",
+    "西欧（Windows-1252）": "Länsieurooppalainen (Windows-1252)",
+    "简体中文（GBK）": "Yksinkertaistettu kiina (GBK)",
+    "（自动识别）": " (tunnistettu automaattisesti)",
+    "（推荐）": " (suositus)",
+    "正在识别文字编码…": "Tunnistetaan tekstikoodausta…",
+    "无法读取船模文字。": "Mallin tekstiä ei voitu lukea.",
+    "此文件已标记为 UTF-8。": "Tiedosto on merkitty UTF-8-koodatuksi.",
+    "此编码无法读取文件中的文字。": "Tiedoston tekstiä ei voi lukea tällä koodauksella.",
+    "无法用可选编码读取船模文字。": "Mallin tekstiä ei voi lukea millään käytettävissä olevalla koodauksella.",
+    "可用编码的文字预览相同。": "Kaikki käytettävissä olevat koodaukset näyttävät saman tekstin esikatselussa.",
+    "请选择编码并核对文字预览。": "Valitse koodaus ja tarkista tekstin esikatselu.",
+    "无法完整读取船模文件。": "Koko mallitiedostoa ei voitu lukea."
   }
 }

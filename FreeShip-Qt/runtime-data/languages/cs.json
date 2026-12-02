@@ -35,8 +35,6 @@
     "曲率接近零": "Téměř nulová křivost",
     "负曲率": "Záporná křivost",
     "无法评估": "Nelze vyhodnotit",
-    "角亏接近零": "Téměř nulový úhlový deficit",
-    "角亏非零": "Nenulový úhlový deficit",
     "斑马纹底色": "Pozadí zebrových pruhů",
     "斑马纹条带": "Zebrové pruhy",
     "控制网格边线": "Hrany řídicí sítě",
@@ -4917,6 +4915,22 @@
     "language-name\u0004印度尼西亚语": "indonéština",
     "language-name\u0004繁体中文（台湾）": "standardní čínština (tradiční) (Tchaj-wan)",
     "language-name\u0004捷克语": "čeština",
-    "language-name\u0004芬兰语": "finština"
+    "language-name\u0004芬兰语": "finština",
+    "选择船模文字编码": "Zvolit kódování textu modelu",
+    "文字编码": "Kódování textu",
+    "文字预览": "Náhled textu",
+    "西里尔文（Windows-1251）": "Cyrilice (Windows-1251)",
+    "西欧（Windows-1252）": "Západoevropské (Windows-1252)",
+    "简体中文（GBK）": "Zjednodušená čínština (GBK)",
+    "（自动识别）": " (automaticky rozpoznáno)",
+    "（推荐）": " (doporučeno)",
+    "正在识别文字编码…": "Rozpoznává se kódování textu…",
+    "无法读取船模文字。": "Text modelu se nepodařilo přečíst.",
+    "此文件已标记为 UTF-8。": "Soubor je označen jako UTF-8.",
+    "此编码无法读取文件中的文字。": "V tomto kódování nelze přečíst text souboru.",
+    "无法用可选编码读取船模文字。": "V žádném z dostupných kódování nelze přečíst text modelu.",
+    "可用编码的文字预览相同。": "Všechna dostupná kódování zobrazují stejný náhled textu.",
+    "请选择编码并核对文字预览。": "Zvolte kódování a zkontrolujte náhled textu.",
+    "无法完整读取船模文件。": "Nepodařilo se přečíst celý soubor modelu."
   }
 }

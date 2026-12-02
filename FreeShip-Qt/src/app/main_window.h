@@ -87,6 +87,8 @@ private:
     MainWindow* windowForFile(const QString&) const;
     MainWindow* destinationWindow();
     void activateDocument();
+    QPointer<QDialog> encodingDialog_;
+    QStringList deferredModelOpens_;
     void acceptDocumentClose(QCloseEvent*);
     void installWindowMenu(QMenu*);
     void showStatusMessage(const QString& message);

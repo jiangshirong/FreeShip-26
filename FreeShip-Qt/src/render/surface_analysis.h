@@ -6,6 +6,7 @@
 
 enum class HullShade { Flat=0,Gaussian=1,Developable=2,Zebra=3 };
 enum class ShadeClass : quint8 { Unknown=1, NearZero=2, Positive=4, Negative=8, Nonzero=16 };
+constexpr double developabilityCurvatureLimit = 0.02; // m^-2
 constexpr quint8 shadeBit(ShadeClass value) { return static_cast<quint8>(value); }
 struct SurfaceShadeVertex {
     fs::Vec3 normal;

@@ -109,8 +109,10 @@ bool HullGpu::setAnalysis(const QVector<SurfaceShadeTriangle>& triangles){
     if(analysisBuffer_.create()&&analysisBuffer_.bind()){analysisBuffer_.setUsagePattern(QOpenGLBuffer::StaticDraw);analysisBuffer_.allocate(data.constData(),int(data.size()*sizeof(float)));analysisReady_=context_.functions()->glGetError()==GL_NO_ERROR;analysisBuffer_.release();}
     context_.doneCurrent();return analysisReady_;
 }
-QImage HullGpu::render(QSize logicalSize, qreal dpr, const QMatrix4x4& camera, const HullLighting& lighting,const HullStyle& style) {
+QImage HullGpu::render(QSize logicalSize, qreal dpr, const QMatrix4x4& camera,
+                       const HullLighting& lighting,const HullStyle& style,std::vector<float>* depth) {
     if(style.mode!=HullShade::Flat&&!analysisReady_)return {};
+    if(depth&&(context_.isOpenGLES()||depthReadFailed_))return {};
     if (!ready_ || logicalSize.isEmpty() || !context_.makeCurrent(&surface_)) return {};
     auto* gl = context_.functions();
     const QSize physical(qMax(1, qRound(logicalSize.width() * dpr)),
@@ -172,6 +174,20 @@ QImage HullGpu::render(QSize logicalSize, qreal dpr, const QMatrix4x4& camera, c
     analysisBuffer_.release();
     buffer_.release();
     program_->release();
+    if(depth){
+        depth->clear();
+        if(fbo_->attachment()!=QOpenGLFramebufferObject::NoAttachment){
+            depth->resize(size_t(physical.width())*size_t(physical.height()));
+            gl->glReadPixels(0,0,physical.width(),physical.height(),GL_DEPTH_COMPONENT,GL_FLOAT,depth->data());
+            if(gl->glGetError()!=GL_NO_ERROR)depth->clear();
+        }
+        if(depth->empty()){
+            depthReadFailed_=true;
+            fbo_->release();
+            context_.doneCurrent();
+            return {};
+        }
+    }
     QImage image=fbo_->toImage();
     fbo_->release();
     context_.doneCurrent();
