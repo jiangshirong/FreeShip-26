@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-freeship-fbm">
+    <comment>FreeShip model</comment>
+    <comment xml:lang="zh_CN">FreeShip 船模</comment>
+    <comment xml:lang="ru">Модель судна FreeShip</comment>
+    <comment xml:lang="ja">FreeShip 船体モデル</comment>
+    <comment xml:lang="de">FreeShip-Schiffsmodell</comment>
+    <comment xml:lang="fr">Modèle de navire FreeShip</comment>
+    <comment xml:lang="es">Modelo de buque de FreeShip</comment>
+    <comment xml:lang="pl">Model statku FreeShip</comment>
+    <comment xml:lang="uk">Модель судна FreeShip</comment>
+    <comment xml:lang="nb">Skipsmodell i FreeShip</comment>
+    <comment xml:lang="et">FreeShipi laevamudel</comment>
+    <comment xml:lang="it">Modello navale di FreeShip</comment>
+    <comment xml:lang="nl">FreeShip-scheepsmodel</comment>
+    <comment xml:lang="tr">FreeShip gemi modeli</comment>
+    <comment xml:lang="el">Μοντέλο πλοίου FreeShip</comment>
+    <comment xml:lang="pt_BR">Modelo de embarcação do FreeShip</comment>
+    <comment xml:lang="ko">FreeShip 선박 모델</comment>
+    <comment xml:lang="vi">Mô hình tàu FreeShip</comment>
+    <comment xml:lang="id">Model kapal FreeShip</comment>
+    <comment xml:lang="zh_TW">FreeShip 船舶模型</comment>
+    <comment xml:lang="cs">Model lodi FreeShip</comment>
+    <comment xml:lang="fi">FreeShip-laivamalli</comment>
+    <glob pattern="*.fbm"/>
+    <glob pattern="*.FBM"/>
+  </mime-type>
+</mime-info>

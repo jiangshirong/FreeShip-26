@@ -5,6 +5,7 @@
 #include "core/platform_process.h"
 #include <QAction>
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QDialog>
 #include <QDir>
 #include <QEvent>
@@ -16,6 +17,8 @@
 #include <QLabel>
 #include <QList>
 #include <QLocale>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QPainter>
 #include <QPointer>
 #include <QProgressBar>
@@ -29,6 +32,7 @@
 #include <QTimer>
 #include <QUuid>
 #include <QVariantAnimation>
+#include <QVersionNumber>
 #include <QVBoxLayout>
 #include <cmath>
 #ifdef Q_OS_WIN
@@ -232,7 +236,10 @@ struct StudioUpdateController::Impl {
     static constexpr bool flatpak=false;
 #endif
     int flatpakPercent=-1;
+    qint64 installedRevision=0;
     qint64 total=-1,downloaded=0,speed=0;
+    QPointer<QNetworkAccessManager> receiptNetwork;
+    QPointer<QNetworkReply> receiptPending;
 #ifdef Q_OS_WIN
     HANDLE pauseEvent=nullptr;
 #endif
@@ -241,6 +248,116 @@ struct StudioUpdateController::Impl {
     bool canCheck()const{return workflow||QFile::exists(helper);}
     bool checkOnly()const{return self->property("update_check_only").toBool();}
     bool hasUpdate()const{return state=="available"||state=="ready"||state=="downloading"||state=="paused"||state=="pausing";}
+    QString receiptGroup()const{
+#if defined(Q_OS_WIN)
+        return QStringLiteral("updates/receipts/windows");
+#elif defined(Q_OS_LINUX)
+        return flatpak?QStringLiteral("updates/receipts/linux-flatpak"):QStringLiteral("updates/receipts/linux-deb");
+#else
+        return {};
+#endif
+    }
+    static bool receiptVersion(const QString& value){
+        static const QRegularExpression pattern(R"(\A(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}\z)");
+        return pattern.match(value).hasMatch();
+    }
+    static QString flatpakRestartKey(){return QStringLiteral("updates/flatpak_restart_target");}
+    bool queueReceipt(const QString& phase,const QString& target){
+        if(workflow||checkOnly())return false;
+        const auto group=receiptGroup();
+        if(group.isEmpty()||!receiptVersion(target))return false;
+        QSettings settings;
+        const auto key=group+"/"+phase+"/"+target;
+        if(!settings.contains(key)){
+            settings.setValue(key,true);
+            settings.sync();
+        }
+        if(settings.status()!=QSettings::NoError)return false;
+        sendReceipt();
+        return true;
+    }
+    void recordDownload(const QJsonObject& result){
+        if(workflow||checkOnly()||result["status"]!="ready")return;
+        const auto target=result["version"].toString();
+        const auto previous=result["current_version"].toString();
+        if(!receiptVersion(target)||!receiptVersion(previous)||previous!=installedVersion)return;
+        if(flatpak){
+            const auto commit=result["verified_update_commit"].toString();
+            const auto revision=result["verified_update_revision"].toInteger();
+            static const QRegularExpression commitPattern(R"(\A[a-f0-9]{64}\z)");
+            if(result["verified_update_version"]!=target||revision<=installedRevision||!commitPattern.match(commit).hasMatch())return;
+            // Flatpak has deployed the target, but this process still runs the old commit.
+            QSettings settings;
+            const QJsonObject expected{{"version",target},{"revision",revision},{"commit",commit}};
+            settings.setValue(flatpakRestartKey(),QJsonDocument(expected).toJson(QJsonDocument::Compact));
+            settings.sync();
+        }else if(QVersionNumber::fromString(target)<=QVersionNumber::fromString(previous)){
+            return;
+        }
+        queueReceipt("downloaded",target);
+    }
+    void recordNativeRestart(const QJsonObject& result){
+        const auto target=result["verified_update_version"].toString();
+        const auto previous=result["previous_version"].toString();
+        if(result["status"]=="installed"&&result["installer_exit_code"].toInt(-1)==0&&target==installedVersion&&
+           receiptVersion(target)&&receiptVersion(previous)&&QVersionNumber::fromString(target)>QVersionNumber::fromString(previous))
+            queueReceipt("activated",target);
+    }
+    void recordFlatpakRestart(){
+        if(!flatpak||checkOnly())return;
+        QSettings settings;
+        const auto target=QJsonDocument::fromJson(settings.value(flatpakRestartKey()).toByteArray()).object();
+        if(target.isEmpty())return;
+        QSettings sandbox(QStringLiteral("/.flatpak-info"),QSettings::IniFormat);
+        if(sandbox.value("Instance/branch").toString()!="stable")return;
+        const auto commit=sandbox.value("Instance/app-commit").toString();
+        if(target["version"]==installedVersion&&target["revision"].toInteger()==installedRevision&&
+           !commit.isEmpty()&&target["commit"]==commit&&queueReceipt("activated",installedVersion))
+            settings.remove(flatpakRestartKey());
+    }
+    void sendReceipt(){
+        if(workflow||checkOnly()||receiptPending)return;
+        const auto group=receiptGroup();
+        if(group.isEmpty())return;
+        QSettings settings;
+        QString phase,target;
+        for(const auto candidate:{"downloaded","activated"}){
+            settings.beginGroup(group+"/"+candidate);
+            for(const auto& key:settings.childKeys())if(settings.value(key).toBool()){target=key;break;}
+            settings.endGroup();
+            if(!target.isEmpty()){phase=QString::fromLatin1(candidate);break;}
+        }
+        if(target.isEmpty())return;
+        auto seed=settings.value("updates/receipt_seed").toByteArray();
+        if(seed.isEmpty()){
+            seed=QUuid::createUuid().toRfc4122();
+            settings.setValue("updates/receipt_seed",seed);
+            settings.sync();
+        }
+        if(settings.status()!=QSettings::NoError)return;
+        const auto platform=group.section('/',-1);
+        const auto token=QCryptographicHash::hash(seed+":"+platform.toUtf8()+":"+target.toUtf8(),QCryptographicHash::Sha256).toHex();
+        const auto payload=QJsonDocument(QJsonObject{{"platform",platform},{"version",target},{"phase",phase},
+            {"receipt",QString::fromLatin1(token)}}).toJson(QJsonDocument::Compact);
+        if(!receiptNetwork)receiptNetwork=new QNetworkAccessManager(self);
+        QNetworkRequest request(QUrl(QStringLiteral("https://updates.freeship26.work/freeship/metrics/update")));
+        request.setHeader(QNetworkRequest::ContentTypeHeader,QStringLiteral("application/json"));
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
+        request.setTransferTimeout(5000);
+        auto* reply=receiptNetwork->post(request,payload);
+        reply->setReadBufferSize(1024);
+        receiptPending=reply;
+        QObject::connect(reply,&QNetworkReply::finished,self,[this,reply,key=group+"/"+phase+"/"+target]{
+            const bool accepted=reply->error()==QNetworkReply::NoError&&
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt()==204;
+            receiptPending.clear();reply->deleteLater();
+            if(!accepted)return;
+            QSettings settings;
+            settings.setValue(key,false);
+            settings.sync();
+            if(settings.status()==QSettings::NoError)sendReceipt();
+        });
+    }
     void syncProgress(){
         if(!window)return;
         const bool checking=lastMode=="--check"&&process;
@@ -370,6 +487,7 @@ struct StudioUpdateController::Impl {
             if(result.isEmpty())result={{"status",state=="pausing"?"paused":"error"},
                 {"error_code",running->property("update_check_timed_out").toBool()?"check_timeout":""},
                 {"error",QStringLiteral("检查更新失败，请重试")}};
+            recordDownload(result);
             process=nullptr;running->deleteLater();self->receiveReport(result);
         };
         QObject::connect(running,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),self,[done](int,QProcess::ExitStatus){done();});
@@ -422,6 +540,7 @@ StudioUpdateController::StudioUpdateController(QWidget* owner,QAction* about,boo
         impl_->installedVersion=data["release_version"].toString();
 #ifdef Q_OS_LINUX
         impl_->flatpak=QFile::exists("/.flatpak-info")&&data["flatpak_updates"].toBool();
+        impl_->installedRevision=data["flatpak_revision"].toInteger();
 #endif
     }
     impl_->helper=fs::platform::siblingExecutable(impl_->flatpak?"FreeShipFlatpakUpdater":"FreeShipUpdater");impl_->sync();
@@ -516,16 +635,19 @@ void StudioUpdateController::schedule(){
         if(!primary())return;
         QFile last(impl_->work()+"/install-result.json");if(last.open(QIODevice::ReadOnly)){
             const auto result=QJsonDocument::fromJson(last.readAll()).object();last.close();
+            if(!impl_->flatpak)impl_->recordNativeRestart(result);
             if(result.value("status").toString()=="install_failed"||result.value("status").toString()=="error"){
                 impl_->state="ready";impl_->errorSource=result.value("error").toString("更新安装失败");impl_->sync();
             }
             QFile::remove(impl_->work()+"/previous-install-result.json");last.rename(impl_->work()+"/previous-install-result.json");
         }
+        impl_->recordFlatpakRestart();
         const QRegularExpression owned("^updater-[0-9a-f-]{36}\\.exe$");
         for(const auto& name:QDir(impl_->work()).entryList({"updater-*.exe"},QDir::Files))if(owned.match(name).hasMatch())QFile::remove(impl_->work()+"/"+name);
+        impl_->sendReceipt();
     });
     auto* repeat=new QTimer(this);repeat->setInterval(6*60*60*1000);
-    connect(repeat,&QTimer::timeout,this,check);repeat->start();
+    connect(repeat,&QTimer::timeout,this,[this,primary,check]{check();if(primary())impl_->sendReceipt();});repeat->start();
 }
 void installStudioUpdates(QWidget* owner,QAction* about,bool workflow,const std::function<void(std::function<void()>)>& save){
     about->setProperty("studio_update_badge",true);

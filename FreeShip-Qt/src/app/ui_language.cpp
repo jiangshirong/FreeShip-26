@@ -26,7 +26,6 @@
 namespace {
 QString language="zh",lastError;
 QJsonObject selected,english;
-const QStringList languageChoiceIds{"zh","en","ru","ja","de","fr","es"};
 // Retain UTF-8 storage across switches: several legacy UI builders retain const char*.
 QHash<QString,QByteArray> strings;
 QHash<QString,QString> displayedSources;
@@ -41,10 +40,14 @@ QJsonObject catalog(const QString& id,QString* error,const QString& directory = 
         *error="语言文件格式无效 / Invalid language file: "+id;return {};
     }
     const auto messages=o["messages"].toObject();
-    QRegularExpression placeholders("%L?[1-9][0-9]?|%n");
+    static const QRegularExpression placeholders("%L?[1-9][0-9]?|%n");
     auto tokens=[&](const QString& s){QStringList t;auto it=placeholders.globalMatch(s);while(it.hasNext())t<<it.next().captured();std::sort(t.begin(),t.end());return t;};
-    for(auto it=messages.begin();it!=messages.end();++it)if(!it.value().isString()||it.value().toString().contains(QChar(0))||(!it.value().toString().isEmpty()&&tokens(it.key())!=tokens(it.value().toString()))){
-        *error="语言文件条目无效 / Invalid translation entry: "+id;return {};
+    for(auto it=messages.begin();it!=messages.end();++it){
+        const auto value=it.value().toString();
+        if(!it.value().isString()||value.contains(QChar(0))
+           ||(!value.isEmpty()&&(value.contains('%')||it.key().contains('%'))&&tokens(it.key())!=tokens(value))){
+            *error="语言文件条目无效 / Invalid translation entry: "+id;return {};
+        }
     }
     return o;
 }
@@ -204,6 +207,17 @@ void addUiItems(QComboBox* combo,const QStringList& sources){
 }
 QString uiLanguage(){return language;}
 QString uiLanguageError(){return lastError;}
+const QStringList& supportedUiLanguageIds(){
+    static const QStringList ids=[]{
+        Q_INIT_RESOURCE(supported_languages);
+        QFile file(QStringLiteral(":/freeship/supported_languages.json"));
+        if(!file.open(QIODevice::ReadOnly))qFatal("Missing built-in language list");
+        QStringList choices;
+        for(const auto& id:QJsonDocument::fromJson(file.readAll()).array())choices.append(id.toString());
+        return choices;
+    }();
+    return ids;
+}
 QJsonArray uiLanguages(){
     QJsonArray result{QJsonObject{{"id","zh"},{"name","简体中文"}}};
     for(const auto& file:QDir(root()).entryList({"*.json"},QDir::Files,QDir::Name)){
@@ -214,17 +228,21 @@ QJsonArray uiLanguages(){
 QJsonArray uiLanguageChoices(){
     QJsonArray result;
     const auto installed=uiLanguages();
-    for(const auto& id:languageChoiceIds)
+    for(const auto& id:supportedUiLanguageIds())
         for(const auto& entry:installed)
             if(entry.toObject()["id"].toString()==id){result.append(entry);break;}
     return result;
 }
 QPair<QString,QString> quickUiLanguages(const QJsonObject& preferences){
-    auto first=preferences["quick_language_first"].toString();
-    auto second=preferences["quick_language_second"].toString();
-    if(!languageChoiceIds.contains(first))first=second=="zh"?"ru":"zh";
-    if(!languageChoiceIds.contains(second))second=first=="ru"?"zh":"ru";
-    return {first,second};
+    const auto installed=supportedUiLanguageIds();
+    auto current=preferences["ui_language"].toString(uiLanguage());
+    if(!installed.contains(current))current=uiLanguage();
+    // Older settings could specify a shortcut pair independent of the current UI.
+    for(const auto* key:{"quick_language_first","quick_language_second"}){
+        const auto candidate=preferences[key].toString();
+        if(candidate!=current&&installed.contains(candidate))return {current,candidate};
+    }
+    return {current,current=="ru"?QStringLiteral("zh"):QStringLiteral("ru")};
 }
 QString setUiLanguage(const QString& id,const QString& directory){
     install();

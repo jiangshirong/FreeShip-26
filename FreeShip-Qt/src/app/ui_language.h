@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QPair>
 #include <QString>
+#include <QStringList>
 #include <QVariant>
 #include <functional>
 class QComboBox;
@@ -28,6 +29,7 @@ void addUiItems(QComboBox* combo,const QStringList& sources);
 QString uiLanguage();
 QString uiLanguageError();
 QJsonArray uiLanguages();
+const QStringList& supportedUiLanguageIds();
 QJsonArray uiLanguageChoices();
 QPair<QString,QString> quickUiLanguages(const QJsonObject& preferences);
 // Optional directory supports isolated catalogs in tests and embedded hosts.

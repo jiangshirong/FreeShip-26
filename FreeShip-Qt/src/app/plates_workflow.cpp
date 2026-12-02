@@ -507,7 +507,7 @@ void MainWindow::platesStep(const QString& operation){
         if(platesRequest_["verify_names"].toBool()){
             const auto originalLanguage=uiLanguage();
             QJsonObject observed;
-            for(const auto& language:QStringList{"en","zh","ru","ja","de","fr","es"}){
+            for(const auto& language:supportedUiLanguageIds()){
                 if(!setUiLanguage(language).isEmpty()){finishWorkflow("Plate language catalog unavailable");return;}
                 QJsonArray rows,canvas;
                 for(const auto* row:platesDialog_->plateRows_)if(row)rows.append(row->text(0));

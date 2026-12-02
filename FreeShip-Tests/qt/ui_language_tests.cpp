@@ -109,14 +109,29 @@ int main(int argc,char** argv){
     check("feedback.en-export-both",sectionsFeedbackText(10,42,1,2,{})=="Exported 10 sections and 42 points.\nSections capped horizontally: 1.\nSections not intersecting the hull: 2.");
     const QString fbmDiagnostic=QString::fromLatin1(fs::document::FbmTextDiagnosticPrefix)+"cp1252";
     const QString englishFbm="FBM text cannot be converted without loss using the cp1252 encoding.";
-    for(const auto* language:{"en","zh","ru","ja","de","fr","es"}){
-        const bool loaded=setUiLanguage(language).isEmpty();
+    for(const auto& id:supportedUiLanguageIds()){
+        const bool loaded=setUiLanguage(id).isEmpty();
         const auto message=uiDiagnosticText(fbmDiagnostic);
-        const QString id=QString::fromLatin1(language);
         const bool localized=id=="en"?message==englishFbm:id=="zh"?message=="无法按 cp1252 编码无损转换 FBM 中的文字。"
             :message!=englishFbm&&message!="无法按 cp1252 编码无损转换 FBM 中的文字。";
         check("fbm.localized-encoding-error."+id,loaded&&localized&&message!=fbmDiagnostic&&message.count("cp1252")==1);
         feedback["fbm_encoding_"+id]=message;
+        const QString savePrefix=QStringLiteral("船模保存失败，原文件未替换：");
+        const QString backupPrefix=QStringLiteral("\n之前的备份另留在：");
+        const QString rollback=QStringLiteral("无法恢复之前的备份。");
+        const QString systemError=QStringLiteral("OS error 5: access denied");
+        const QString path=QStringLiteral("D:/船模/Женя.fbm");
+        const auto expectedPrefix=uiText(savePrefix);
+        const auto expectedBackup=uiText(backupPrefix);
+        const auto withDetail=[](const QString& title,const QString& detail){
+            return title+(title.endsWith(u':')?QStringLiteral(" "):QString{})+detail;
+        };
+        check("save.localized-error-with-rollback."+id,
+            uiDiagnosticText(savePrefix+systemError+u'\n'+rollback+backupPrefix+path)
+                ==withDetail(expectedPrefix,systemError)+u'\n'+uiText(rollback)+withDetail(expectedBackup,path));
+        const QString renamePrefix=QStringLiteral("无法安装新船模；该位置可能已出现其他文件，请另存为。\n");
+        check("save.localized-rename-error-keeps-system-detail."+id,
+            uiText(renamePrefix)!=renamePrefix&&uiDiagnosticText(renamePrefix+systemError)==uiText(renamePrefix)+systemError);
     }
     QFile report(app.arguments()[1]+"/report.json");if(!report.open(QIODevice::WriteOnly))return 3;
     report.write(QJsonDocument(QJsonObject{{"status",failed?"fail":"pass"},{"cases",cases},{"feedback_samples",feedback}}).toJson());return failed?1:0;

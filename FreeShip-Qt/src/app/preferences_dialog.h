@@ -10,6 +10,7 @@ class QPushButton;
 class QTabWidget;
 class QTextBrowser;
 class QTimer;
+class PreferencesLanguagePage;
 class PreferencesDialog final : public QDialog {
 public:
     explicit PreferencesDialog(QJsonObject values,QWidget* parent=nullptr,const QString& solverDefault={},
@@ -17,7 +18,7 @@ public:
     QJsonObject values()const{return draft_;}
     void setBusy(bool busy);
     void saved();
-    void setLanguageValue(const QString& id);
+    void setLanguageValue(const QString& id,const QString& alternate);
     void showFailure(const QString& message);
     void reject() override;
     std::function<void(const QJsonObject&)> onApply;
@@ -37,6 +38,7 @@ private:
     QJsonObject draft_;
     QJsonObject underwaterDefaults_;
     QTabWidget* tabs_=nullptr;
+    PreferencesLanguagePage* languagePage_=nullptr;
     QWidget* graphics_=nullptr;
     StudioMessage* error_;
     QTextBrowser* importSummary_;

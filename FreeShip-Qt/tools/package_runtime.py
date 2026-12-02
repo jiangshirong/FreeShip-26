@@ -11,6 +11,7 @@ if str(Path(__file__).parent) not in sys.path:
     sys.path.insert(0,str(Path(__file__).parent))
 
 PROGRAMS={'FreeShipQt.exe','FreeShipDocumentService.exe','FreeShipNativeLinesplan.exe','FreeShipGeometryExport.exe'}
+SUPPORTED_LANGUAGES=tuple(json.loads((Path(__file__).resolve().parents[1]/'src/app/supported_languages.json').read_text('utf8')))
 OPTIONAL_PROGRAMS={'FreeShipUpdater.exe'}
 PLUGINS={'platforms','imageformats','iconengines','networkinformation','styles','tls'}
 RESOURCES={'Themes','Languages','locale'}
@@ -69,7 +70,7 @@ def select(name,local_solvers):
     if len(parts)==1:return name in PROGRAMS|OPTIONAL_PROGRAMS|TEXT_FILES or name.endswith('.dll') or (local_solvers and name=='calculation-tools.json')
     if parts[0] in PLUGINS:return name.endswith('.dll')
     if parts[0]=='languages':
-        return len(parts)==2 and re.fullmatch(r'[a-z]{2}\.json',parts[1]) is not None
+        return len(parts)==2 and parts[1].endswith('.json') and parts[1][:-5] in SUPPORTED_LANGUAGES
     if parts[0] in ('docs','third_party','licenses'):return True
     if parts[0]=='bridge':
         if len(parts)==2:return parts[1] in PROVENANCE

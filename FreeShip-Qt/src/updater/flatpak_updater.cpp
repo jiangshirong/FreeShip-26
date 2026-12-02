@@ -109,16 +109,25 @@ int main(int argc,char **argv){
     if((mode!="--check"&&mode!="--download")||args.value(2)!="--report"||args.value(3).isEmpty())return 2;
     auto target=fetch(current);
     QString state="error",error=failCheck;
+    bool stableUpdate=false;
     if(!target.isEmpty()&&current["revision"].toInteger()>0){
         if(target["commit"]==current["commit"] && target["version"]==current["version"] && target["revision"]==current["revision"]){state="current";error.clear();}
         else if(target["revision"].toInteger()>current["revision"].toInteger()){
             if(mode=="--check"){state="available";error.clear();}
             else {Transaction tx;tx.run(args.value(4)=="--parent-window"?args.value(5):QString{});
-                if(tx.ok&&stagedMatches(target)){state="ready";error.clear();}else error=failInstall;}
+                if(tx.ok&&stagedMatches(target)){
+                    state="ready";error.clear();stableUpdate=current["branch"]=="stable";
+                }else error=failInstall;}
         }
     }
     QJsonObject result{{"status",state},{"version",target["version"]},{"current_version",current["version"]},
                        {"release_notes",target["release_notes"]},{"error",error}};
+    if(stableUpdate){
+        result["verified_update_version"]=target["version"];
+        result["previous_version"]=current["version"];
+        result["verified_update_commit"]=target["commit"];
+        result["verified_update_revision"]=target["revision"];
+    }
     QSaveFile f(args[3]);auto bytes=encode(result);
     if(!f.open(QIODevice::WriteOnly)||f.write(bytes)!=bytes.size()||!f.commit())return 2;
     return state=="error"?1:0;

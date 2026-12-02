@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "point_coordinate_popup.h"
+#include "layer_panel.h"
 #include "studio_numeric.h"
 #include "render/hull_view.h"
 #include "studio_ui.h"
@@ -19,6 +20,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace {
 class CoordinateField final:public QDoubleSpinBox {
@@ -49,23 +51,40 @@ PointCoordinatePopup::PointCoordinatePopup(QWidget* parent):QFrame(parent){
     }
     auto* properties=new QWidget;pages_->addWidget(properties);auto* attributes=new QFormLayout(properties);attributes->setContentsMargins(0,0,0,0);
     name_=new QLineEdit;name_->setObjectName("PointName");type_=new QComboBox;
-    for(auto key:{"普通点","折痕点","尖点","角点"})type_->addItem(uiText(key));
-    attributes->addRow(uiText("名称"),name_);attributes->addRow(uiText("点类型"),type_);
+    addUiItems(type_,{"普通点","折痕点","尖点","角点"});
+    const auto addRow=[](QFormLayout* form,const char* key,QWidget* field){
+        auto* title=new QLabel;
+        title->setBuddy(field);
+        bindUiText(title,"text",QString::fromUtf8(key));
+        form->addRow(title,field);
+    };
+    addRow(attributes,"名称",name_);addRow(attributes,"点类型",type_);
     auto value=[](const char* object){auto* label=new QLabel;label->setObjectName(object);label->setTextFormat(Qt::PlainText);label->setWordWrap(true);label->setMaximumWidth(270);return label;};
-    pointLayers_=value("PointLayers");attributes->addRow(uiText("所属图层"),pointLayers_);
+    pointLayers_=value("PointLayers");addRow(attributes,"所属图层",pointLayers_);
     auto* details=new QWidget;pages_->addWidget(details);auto* info=new QFormLayout(details);info->setContentsMargins(0,0,0,0);
-    entityLayers_=value("EntityLayers");info->addRow(uiText("所属图层"),entityLayers_);
+    entityLayers_=value("EntityLayers");addRow(info,"所属图层",entityLayers_);
+    for(auto* label:{pointLayers_,entityLayers_})label->setProperty("ui_user_text",true);
     countTitle_=new QLabel;countValue_=value("EntityCount");info->addRow(countTitle_,countValue_);
-    creaseValue_=value("EdgeCrease");info->addRow(uiText("折痕"),creaseValue_);
-    confirm_=new QPushButton(studioIcon("Apply"),uiText("确定"));confirm_->setProperty("point_popup_action","confirm");
+    creaseValue_=value("EdgeCrease");addRow(info,"折痕",creaseValue_);
+    confirm_=new QPushButton(studioIcon("Apply"),{});confirm_->setProperty("point_popup_action","confirm");
+    bindUiText(confirm_,"text",QStringLiteral("确定"));
+    bindUiRefresh(this,[this]{refreshLayerNames();});
     confirm_->setAutoDefault(false);confirm_->setDefault(false);connect(confirm_,&QPushButton::clicked,this,[this]{acceptCoordinates();});
     auto* controls=new QHBoxLayout;controls->addStretch();controls->addWidget(confirm_);layout->addLayout(controls);
     configureStudioNumericForms(this);qApp->installEventFilter(this);hide();
 }
-void PointCoordinatePopup::present(fs::EntityId id,fs::Vec3 position,const QString& units,HullProjection projection,const QPoint& anchor,int clearance,bool focusField,bool properties,const QString& name,int type,const QString& layers){
-    findChild<QLabel*>("MeshEntityIcon")->setPixmap(studioIcon("Point").pixmap(18,18));confirm_->show();pointLayers_->setText(layers);
+void PointCoordinatePopup::refreshLayerNames(){
+    if(pages_->currentIndex()==0)return;
+    QStringList names;
+    for(const auto& layer:layers_)names.append(layerDisplayName(layer));
+    auto* label=pages_->currentIndex()==1?pointLayers_:entityLayers_;
+    label->setText(names.isEmpty()?QString::fromUtf8(uiText("无")):names.join('\n'));
+}
+void PointCoordinatePopup::present(fs::EntityId id,fs::Vec3 position,const QString& units,HullProjection projection,const QPoint& anchor,int clearance,bool focusField,bool properties,const QString& name,int type,QList<fs::Layer> layers){
+    findChild<QLabel*>("MeshEntityIcon")->setPixmap(studioIcon("Point").pixmap(18,18));confirm_->show();
     pages_->setCurrentIndex(properties?1:0);name_->setText(name);type_->setCurrentIndex(type);
-    heading_->setText(uiText(properties?"控制点属性":"控制点"));
+    layers_=std::move(layers);refreshLayerNames();
+    bindUiText(heading_,"text",properties?QStringLiteral("控制点属性"):QStringLiteral("控制点"));
     clearance_=clearance;
     id_=id;original_=position;anchor_=anchor;loading_=true;
     const double values[]{position.x,position.y,position.z};
@@ -77,11 +96,14 @@ void PointCoordinatePopup::present(fs::EntityId id,fs::Vec3 position,const QStri
     layout()->activate();adjustSize();place();show();raise();
     if(focusField&&!properties)for(auto* field:fields_)if(field->isVisible()){field->setFocus(Qt::OtherFocusReason);field->selectAll();break;}
 }
-void PointCoordinatePopup::presentEntity(bool edge,const QPoint& anchor,const QString& layers,int count,bool crease){
+void PointCoordinatePopup::presentEntity(bool edge,const QPoint& anchor,QList<fs::Layer> layers,int count,bool crease){
     findChild<QLabel*>("MeshEntityIcon")->setPixmap(studioIcon(edge?"Edge":"Face").pixmap(18,18));pages_->setCurrentIndex(2);confirm_->hide();id_=0;anchor_=anchor;clearance_=84;
-    heading_->setText(uiText(edge?"边属性":"面属性"));entityLayers_->setText(layers);
-    countTitle_->setText(uiText(edge?"相邻面数":"顶点数"));countValue_->setText(QString::number(count));
-    creaseValue_->setText(uiText(crease?"是":"否"));qobject_cast<QFormLayout*>(pages_->currentWidget()->layout())->setRowVisible(creaseValue_,edge);
+    bindUiText(heading_,"text",edge?QStringLiteral("边属性"):QStringLiteral("面属性"));
+    layers_=std::move(layers);refreshLayerNames();
+    bindUiText(countTitle_,"text",edge?QStringLiteral("相邻面数"):QStringLiteral("顶点数"));
+    countValue_->setText(QString::number(count));
+    bindUiText(creaseValue_,"text",crease?QStringLiteral("是"):QStringLiteral("否"));
+    qobject_cast<QFormLayout*>(pages_->currentWidget()->layout())->setRowVisible(creaseValue_,edge);
     layout()->activate();adjustSize();place();show();raise();
 }
 void PointCoordinatePopup::follow(fs::Vec3 position,const QPoint& anchor){

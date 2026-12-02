@@ -423,6 +423,97 @@ void MainWindow::preferencesStep(const QString& operation){
                     for(auto* text:dialog->findChildren<QTextEdit*>())if(text->property("preference_import_summary").toBool()){reportMessages=reportMessageProbe(text);summaryText=text->toPlainText();}
                     imports.append(QJsonObject{{"report_messages",reportMessages},{"summary_text",summaryText},{"file",file},{"draft",dialog->values()},{"report",dialog->property("preference_import_report").toJsonObject()},{"message",message},{"status_text",statusText},{"message_role",role},{"persisted",QJsonDocument::fromJson(bytes(preferencesStore_->filename())).object()}});
                 }
+                const auto tiles=dialog->findChildren<QPushButton*>("LanguageTile");
+                const auto openLanguagePage=[&]{
+                    auto* tabs=dialog->findChild<QTabWidget*>();
+                    if(!tabs||tiles.isEmpty())throw std::runtime_error("No language grid");
+                    for(int i=0;i<tabs->count();++i)if(tabs->widget(i)->isAncestorOf(tiles.first())){
+                        tabs->setCurrentIndex(i);return;
+                    }
+                    throw std::runtime_error("Language page unavailable");
+                };
+                QJsonArray blockedLanguages;
+                QJsonObject gridEvidence;
+                if(command.value("verify_language_grid").toBool()){
+                    openLanguagePage();
+                    auto* tabs=dialog->findChild<QTabWidget*>();
+                    QList<QPushButton*> filters,targets;
+                    for(auto* button:dialog->findChildren<QPushButton*>()){
+                        if(button->property("language_region").isValid())filters.append(button);
+                        if(button->property("selected_language_id").isValid()&&button->isVisible())targets.append(button);
+                    }
+                    const auto snapshot=[&]{
+                        QJsonArray ids;QSet<int> columns;
+                        for(auto* tile:tiles)if(tile->isVisible()){
+                            ids.append(tile->property("language_id").toString());
+                            columns.insert(tile->x());
+                        }
+                        QJsonArray filterPositions;
+                        for(auto* filter:filters){
+                            const auto pos=filter->mapTo(dialog,QPoint{});
+                            filterPositions.append(QJsonArray{pos.x(),pos.y(),filter->width(),filter->height()});
+                        }
+                        QJsonObject targetValues;
+                        for(auto* target:targets){
+                            const auto* caption=target->findChild<QLabel*>("LanguageTargetCaption");
+                            const auto* value=target->findChild<QLabel*>("LanguageTargetValue");
+                            if(!caption||!value)continue;
+                            const bool fits=caption->sizeHint().width()<=caption->width()&&
+                                            value->sizeHint().width()<=value->width();
+                            targetValues[target->property("preference_field").toString()]=QJsonObject{
+                                {"caption",caption->text()},{"value",value->text()},
+                                {"stacked",caption->geometry().bottom()<value->y()},
+                                {"fits",fits},{"checked",target->isChecked()}};
+                        }
+                        return QJsonObject{{"ids",ids},{"columns",int(columns.size())},{"dialog_width",dialog->width()},
+                                           {"tab",tabs->tabText(tabs->currentIndex())},{"filters",filterPositions},
+                                           {"targets",targetValues}};
+                    };
+                    const auto original=dialog->size();
+                    for(int width:{760,580}){
+                        dialog->resize(width,original.height());QApplication::processEvents();
+                        gridEvidence[QString::number(width)]=snapshot();
+                        if(width==580)dialog->grab().save(workflowOutput_+"/language-grid-narrow.png");
+                        for(auto* filter:filters){
+                            filter->click();QApplication::processEvents();
+                            gridEvidence[QString("%1-region%2").arg(width).arg(filter->property("language_region").toInt())]=snapshot();
+                        }
+                        if(!filters.isEmpty())filters.front()->click();
+                    }
+                    dialog->resize(original);QApplication::processEvents();
+                    for(auto* filter:filters){
+                        filter->click();QApplication::processEvents();
+                        gridEvidence["region"+filter->property("language_region").toString()]=snapshot();
+                        if(filter->property("language_region").toInt()==0)dialog->grab().save(workflowOutput_+"/language-grid.png");
+                        if(filter->property("language_region").toInt()==4)dialog->grab().save(workflowOutput_+"/language-grid-americas.png");
+                    }
+                    if(!filters.isEmpty())filters.front()->click();
+                    if(auto* gridScroll=dialog->findChild<QScrollArea*>("LanguageGridScroll")){
+                        dialog->resize(580,420);QApplication::processEvents();
+                        const auto top=snapshot();
+                        gridScroll->verticalScrollBar()->setValue(gridScroll->verticalScrollBar()->maximum());
+                        QApplication::processEvents();
+                        gridEvidence["scroll_keeps_filters"]=gridScroll->verticalScrollBar()->value()>0&&
+                            top.value("filters")==snapshot().value("filters");
+                        gridScroll->verticalScrollBar()->setValue(0);
+                        dialog->resize(original);QApplication::processEvents();
+                    }
+                    const auto before=dialog->values();
+                    QJsonArray switchedTargets;
+                    for(auto* target:targets){
+                        target->click();
+                        if(target->isChecked())switchedTargets.append(target->property("preference_field").toString());
+                    }
+                    if(!targets.isEmpty())targets.front()->click();
+                    gridEvidence["selected_targets"]=switchedTargets;
+                    gridEvidence["target_selection_keeps_values"]=before==dialog->values();
+                    if(tiles.size()>1){
+                        tiles.first()->setFocus();
+                        QKeyEvent right(QEvent::KeyPress,Qt::Key_Right,Qt::NoModifier);
+                        QApplication::sendEvent(tiles.first(),&right);
+                        gridEvidence["keyboard_focus_only"]=dialog->focusWidget()==tiles[1]&&before==dialog->values();
+                    }
+                }
                 QJsonObject colorGroups;
                 QString colorGroup;
                 for(auto* object:dialog->findChildren<QWidget*>()){
@@ -430,6 +521,13 @@ void MainWindow::preferencesStep(const QString& operation){
                         colorGroup=object->property("preference_color_group").toString();
                     if(!object->property("preference_field").isValid())continue;
                     QJsonObject field{{"field",object->property("preference_field").toString()},{"type",object->metaObject()->className()}};
+                    if(object->property("selected_language_id").isValid()){
+                        field["value"]=object->property("selected_language_id").toString();
+                        QJsonArray choices;
+                        for(const auto* tile:tiles)choices.append(QJsonObject{
+                            {"id",tile->property("language_id").toString()},{"text",tile->property("language_endonym").toString()}});
+                        field["choices"]=choices;
+                    }
                     if(object->property("color").isValid()){
                         field["color"]=object->property("color").value<QColor>().name();
                         colorGroups[field["field"].toString()]=colorGroup;
@@ -495,7 +593,22 @@ void MainWindow::preferencesStep(const QString& operation){
                 for(auto it=fields.begin();it!=fields.end();++it){
                     QList<QWidget*> found;for(auto* w:dialog->findChildren<QWidget*>())if(w->property("preference_field").toString()==it.key())found.append(w);
                     if(found.size()!=1){workflowCases_.append(QJsonObject{{"name","preference_field_unavailable:"+it.key()},{"status","not_run"}});dialog->reject();finishWorkflow();return;}
-                    auto* w=found.front();if(auto* s=qobject_cast<QSpinBox*>(w))s->setValue(it.value().toInt());
+                    auto* w=found.front();
+                    if(w->property("selected_language_id").isValid()){
+                        openLanguagePage();
+                        auto* target=qobject_cast<QPushButton*>(w);
+                        if(target->isVisible())target->click();
+                        else if(it.key()!="ui_language")throw std::runtime_error("Quick language switch is off");
+                        auto tile=std::find_if(tiles.cbegin(),tiles.cend(),[&](auto* b){return b->property("language_id").toString()==it.value().toString();});
+                        if(tile==tiles.cend()||!(*tile)->isVisible())throw std::runtime_error("Requested tile unavailable");
+                        if(!(*tile)->isEnabled())blockedLanguages.append(it.key());
+                        if(command.value("keyboard_language").toBool()&&(*tile)->isEnabled()){
+                            (*tile)->setFocus();
+                            QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                            QApplication::sendEvent(*tile,&enter);
+                        }else (*tile)->click();
+                    }
+                    else if(auto* s=qobject_cast<QSpinBox*>(w))s->setValue(it.value().toInt());
                     else if(auto* e=qobject_cast<QLineEdit*>(w)){
                         e->setText(it.value().toString());
                         QMetaObject::invokeMethod(e,"editingFinished",Qt::DirectConnection);
@@ -691,7 +804,7 @@ void MainWindow::preferencesStep(const QString& operation){
                 workflowCase("preferences-autosave-keeps-window-open",dialog->isVisible()&&!confirmation);
                 const auto message=dialog->property("preference_failure").toString();QString statusText,role;
                 for(auto* label:dialog->findChildren<QLabel*>())if(label->property("preference_error").toBool()){statusText=label->text();role=label->property("studio_message_role").toString();}
-                preferencesRequest_["dialog_observation"]=QJsonObject{{"fields",discovered},{"color_groups",colorGroups},{"message",message},{"status_text",statusText},{"message_role",role},{"draft",dialog->values()},{"imports",imports}};
+                preferencesRequest_["dialog_observation"]=QJsonObject{{"fields",discovered},{"color_groups",colorGroups},{"message",message},{"status_text",statusText},{"message_role",role},{"draft",dialog->values()},{"imports",imports},{"language_grid",gridEvidence},{"blocked_language_fields",blockedLanguages}};
                 QFile evidence(workflowOutput_+"/dialog-"+QString::number(preferencesRequest_.value("next").toInt())+".json");
                 if(evidence.open(QIODevice::WriteOnly))evidence.write(QJsonDocument(preferencesRequest_.value("dialog_observation").toObject()).toJson());
                 if(action=="apply"&&!command.value("reject_after_apply").toBool()&&!message.isEmpty())

@@ -883,7 +883,13 @@ void MainWindow::saveModel(bool saveAs) {
         if(path.isEmpty()&&!session_.recoveryOrigin().isEmpty()){
             const QFileInfo original(session_.recoveryOrigin());path=original.absolutePath()+'/'+original.completeBaseName()+uiText("-恢复.fbm");
         }
-        path=studioSaveFile(this,uiText("保存船模"),preferenceFileLocation("save",path),uiText("FreeShip 船模 (*.fbm)"));
+        auto suggestion=preferenceFileLocation("save",path);
+        for(;;){
+            path=studioSaveFile(this,uiText("保存船模"),suggestion,uiText("FreeShip 船模 (*.fbm)"));
+            if(path.isEmpty()||!QFileInfo(path).suffix().isEmpty()||!fs::isSingleDocumentGrant(path))break;
+            // The grant covers the exact chosen name. Confirm the suffixed name with the host.
+            suggestion=path+".fbm";
+        }
         if(path.isEmpty()){afterSave_={};return;}
         if(!session_.ready()||session_.busy()||session_.model()->documentId!=document){
             afterSave_={};showError(uiText("船模已更改，请重新打开此窗口。"));return;

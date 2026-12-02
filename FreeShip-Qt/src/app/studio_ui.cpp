@@ -1120,6 +1120,13 @@ void showStudioDialog(QDialog& dialog){
             && !file->testAttribute(Qt::WA_DontShowOnScreen)
             && !file->testOption(QFileDialog::DontUseNativeDialog);
 #endif
+#ifdef Q_OS_LINUX
+        // In a Flatpak the system chooser grants access to the selected document.
+        nativeFile=qEnvironmentVariableIsSet("FLATPAK_ID")
+            && !QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs)
+            && !file->testAttribute(Qt::WA_DontShowOnScreen)
+            && !file->testOption(QFileDialog::DontUseNativeDialog);
+#endif
         if(!nativeFile)file->setOption(QFileDialog::DontUseNativeDialog);
         file->setProperty(nativeFileDialog,nativeFile);
     }

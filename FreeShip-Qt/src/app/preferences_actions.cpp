@@ -106,15 +106,20 @@ void MainWindow::switchUiLanguage(){
         // Read again so changes saved by another window/component are retained.
         auto values=preferencesStore_->read();
         if(!values.value("quick_language_enabled").toBool())return;
-        const auto [first,second]=quickUiLanguages(values);
-        const auto next=uiLanguage()==first?second:first;
+        values["ui_language"]=uiLanguage();
+        const auto [current,next]=quickUiLanguages(values);
         const auto error=checkUiLanguage(next);
         if(!error.isEmpty()){showError(error);return;}
         values["ui_language"]=next;
+        values["quick_language_first"]=next;
+        values["quick_language_second"]=current;
         preferencesStore_->save(values);
         // Language changes have no backend request, document revision or undo item.
         preferences_["ui_language"]=next;
-        if(preferencesDialog_)preferencesDialog_->setLanguageValue(next);
+        preferences_["quick_language_first"]=next;
+        preferences_["quick_language_second"]=current;
+        storedPreferences_=values;
+        if(preferencesDialog_)preferencesDialog_->setLanguageValue(next,current);
         activatePreferences(values);
         const auto issue=setUiLanguage(next);
         if(!issue.isEmpty())showError(issue);

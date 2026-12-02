@@ -12,6 +12,7 @@ struct ModelFileVersion {
     QByteArray sha256;
 };
 QString modelFilePath(const QString& path);
+bool isSingleDocumentGrant(const QString& path);
 QString modelBackupPath(const QString& target);
 ModelFileVersion observeModelFile(const QString& path);
 bool sameModelFile(const QString& a,const QString& b);

@@ -575,7 +575,7 @@ void MainWindow::endPointPlacement(){
     if(placePoint_){QSignalBlocker block(placePoint_);placePoint_->setChecked(false);}
 }
 namespace {
-struct MeshDetails {QString layers;int count=0;bool crease=false;};
+struct MeshDetails {QList<fs::Layer> layers;int count=0;bool crease=false;};
 MeshDetails meshDetails(const fs::ModelSnapshot& model,HullEntity kind,fs::EntityId id){
     MeshDetails result;QSet<fs::EntityId> layerIds;fs::EntityId a=0,b=0;
     if(kind==HullEntity::Edge)for(const auto& edge:model.edges)if(edge.id==id){a=edge.a;b=edge.b;result.crease=edge.crease;break;}
@@ -585,8 +585,8 @@ MeshDetails meshDetails(const fs::ModelSnapshot& model,HullEntity kind,fs::Entit
         else for(qsizetype i=0;i<face.points.size();++i){const auto x=face.points[i],y=face.points[(i+1)%face.points.size()];
             if((x==a&&y==b)||(x==b&&y==a)){layerIds.insert(face.layer);++result.count;break;}}
     }
-    QStringList names;for(const auto& layer:model.layers)if(layerIds.contains(layer.id))names<<layerDisplayName(layer);
-    result.layers=names.isEmpty()?uiText("无"):names.join("\n");return result;
+    for(const auto& layer:model.layers)if(layerIds.contains(layer.id))result.layers.append(layer);
+    return result;
 }
 }
 void MainWindow::showEntityPopup(HullView* view,HullEntity kind,fs::EntityId id,QPoint at){
@@ -623,7 +623,7 @@ void MainWindow::showPointPopup(HullView* view,fs::EntityId id){
     pointPopup_->setProperty("placement_undo_hidden",false);
     pointPopupDocument_=model->documentId;pointPopupRevision_=model->revision;
     const QPoint anchor=view->mapTo(pointPopup_->parentWidget(),view->projectControlPoint(id).toPoint());
-    pointPopup_->present(id,view->displayedControlPoint(id).value_or(point->position),model->units,view->projection(),anchor,point->batchMovable && !point->locked?84:12,view->pointPlacement(),pointPropertiesPage_,point->name,point->vertexType,pointPropertiesPage_?meshDetails(*model,HullEntity::Point,id).layers:QString());
+    pointPopup_->present(id,view->displayedControlPoint(id).value_or(point->position),model->units,view->projection(),anchor,point->batchMovable && !point->locked?84:12,view->pointPlacement(),pointPropertiesPage_,point->name,point->vertexType,pointPropertiesPage_?meshDetails(*model,HullEntity::Point,id).layers:QList<fs::Layer>{});
     pointPopup_->setEditingEnabled(!session_.busy(),!point->locked,point->batchMovable);
 }
 void MainWindow::followPointPopup(){

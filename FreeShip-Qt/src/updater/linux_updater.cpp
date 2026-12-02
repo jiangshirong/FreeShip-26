@@ -580,6 +580,7 @@ int install(qint64 parent) {
     if (parent <= 0) fail("缺少等待退出的程序标识");
     if (!waitForExit(parent, 30 * 60 * 1000)) fail("程序尚未退出，更新未安装");
     if (!kTest || installCommand.isEmpty()) installed();
+    const auto previousVersion = current;
     const auto release = verify(readFile(root + "/ready.json", 16 * 1024 * 1024));
     const auto package = packagePath();
     if (QVersionNumber::fromString(release.version) <= QVersionNumber::fromString(current) ||
@@ -622,9 +623,15 @@ int install(qint64 parent) {
     // Restart only the packaged application whose bytes match its manifest.
     if (!(kTest && !installCommand.isEmpty())) {
         const auto app = kInstallDir + "/FreeShipQt";
-        const auto manifest = installedManifest()["files_sha256"].toObject();
-        if (QFileInfo::exists(app) && manifest["opt/freeship26/FreeShipQt"].toString() == sha256File(app))
+        const auto manifest = installedManifest();
+        if (QFileInfo::exists(app) && manifest["files_sha256"].toObject()["opt/freeship26/FreeShipQt"].toString() == sha256File(app)) {
+            if (!kTest && code == 0 && manifest["release_version"].toString() == release.version) {
+                report["verified_update_version"] = release.version;
+                report["previous_version"] = previousVersion;
+                writeReport();
+            }
             QProcess::startDetached(app, {}, kInstallDir);
+        }
     }
     return code;
 }

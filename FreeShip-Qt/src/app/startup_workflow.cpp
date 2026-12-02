@@ -1832,7 +1832,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 const auto stableCamera=lines_->camera();
                 const auto drawing=lines_->image(false,true,false);
                 QJsonObject captions;
-                for(const auto& locale:QStringList{"en","zh","ru","ja","de","fr","es"}){
+                for(const auto& locale:supportedUiLanguageIds()){
                     if(!setUiLanguage(locale).isEmpty()){finishWorkflow("Lines-plan catalog unavailable: "+locale);return;}
                     workflowCase("lines-geometry-and-camera-stable-"+locale,session_.scene()==scene&&
                         lines_->camera()==stableCamera&&lines_->image(false,true,false)==drawing);

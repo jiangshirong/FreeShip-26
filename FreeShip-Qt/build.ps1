@@ -6,6 +6,7 @@ param(
     [string]$TestRoot
 )
 $ErrorActionPreference = 'Stop'
+$windowsReleaseVersion = '0.1.25'
 $qtSourceRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 if (!$WorkspaceRoot) { $WorkspaceRoot = Split-Path $qtSourceRoot -Parent }
 $WorkspaceRoot = [IO.Path]::GetFullPath($WorkspaceRoot)
@@ -128,6 +129,7 @@ try {
             $binaries[$relative] = Get-Sha256 $file.FullName
         }
         $manifest = [ordered]@{
+            release_version = $windowsReleaseVersion
             source_root = $qtSourceRoot
             build_dir = $BuildDir
             configuration = 'Release'

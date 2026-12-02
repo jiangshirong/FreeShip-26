@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "preferences_dialog.h"
+#include "preferences_language_page.h"
 #include "preferences_store.h"
 #include "studio_help_hint.h"
 #include "studio_flow_layout.h"
@@ -93,7 +94,7 @@ bool chooseInitialLanguages(QWidget* parent,QJsonObject* values){
     if(second->currentData().toString()==primary && second->count()>1)
         second->setCurrentIndex((second->currentIndex()+1)%second->count());
     auto* hint=new StudioHelpHint(&dialog);
-    bindUiText(hint,"toolTip","对于那些经常在多语言环境中使用该软件的人，设定第二语言是个不错的选择");
+    bindUiText(hint,"toolTip","启用双语言切换 (Ctrl+Shift+L)");
     auto* secondRow=new QHBoxLayout;secondRow->setContentsMargins(0,0,0,0);secondRow->setSpacing(8);
     secondRow->addWidget(second,1);secondRow->addWidget(hint);
     auto* firstLabel=new QLabel(panel);
@@ -166,7 +167,13 @@ bool chooseInitialLanguages(QWidget* parent,QJsonObject* values){
     languageShortcut->setAutoRepeat(false);
     QObject::connect(languageShortcut,&QShortcut::activated,&dialog,[&]{
         const auto [firstId,secondId]=qMakePair(first->currentData().toString(),second->currentData().toString());
-        displayLanguage(uiLanguage()==firstId?secondId:firstId);
+        {
+            const QSignalBlocker blockFirst(first),blockSecond(second);
+            first->setCurrentIndex(first->findData(secondId));
+            second->setCurrentIndex(second->findData(firstId));
+        }
+        sync();
+        displayLanguage(secondId);
     });
     sync();
     QObject::connect(confirm,&QPushButton::clicked,&dialog,[&]{
@@ -203,27 +210,12 @@ PreferencesDialog::PreferencesDialog(QJsonObject values,QWidget* parent,const QS
     auto* general=new QWidget;auto* form=new QFormLayout(general);form->setSpacing(14);
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     const auto effective=effectivePreferences(draft_);
-    const auto languages=uiLanguageChoices();
-    auto languageBox=[&](const QString& key,const QString& initial){
-        auto* box=new QComboBox;box->setProperty("preference_field",key);box->setProperty("preference_choice_id",true);
-        for(const auto& entry:languages){const auto item=entry.toObject();box->addItem(item["name"].toString(),item["id"].toString());}
-        box->setCurrentIndex(std::max(0,box->findData(initial)));
-        draft_[key]=box->currentData().toString();
-        connect(box,&QComboBox::currentIndexChanged,this,[this,box,key]{draft_[key]=box->currentData().toString();scheduleApply();});return box;
-    };
-    auto* language=languageBox("ui_language",draft_.value("ui_language").toString("zh"));
-    form->addRow(uiText("界面语言 / Language"),language);
-    auto* quick=new QCheckBox(uiText("启用双语言切换 (Ctrl+Shift+L)"));quick->setProperty("preference_field","quick_language_enabled");quick->setChecked(draft_.value("quick_language_enabled").toBool());
-    const auto [firstLanguage,secondLanguage]=quickUiLanguages(draft_);
-    auto* first=languageBox("quick_language_first",firstLanguage);
-    auto* second=languageBox("quick_language_second",secondLanguage);
-    form->addRow(quick);form->addRow(uiText("第一语言"),first);form->addRow(uiText("第二语言"),second);
-    first->setEnabled(quick->isChecked());second->setEnabled(quick->isChecked());
-    connect(quick,&QCheckBox::toggled,this,[this,first,second](bool enabled){draft_["quick_language_enabled"]=enabled;first->setEnabled(enabled);second->setEnabled(enabled);scheduleApply();});
     auto* undo=new QSpinBox;undo->setRange(0,1048576);undo->setSuffix(" MB");undo->setValue(effective.value("undo_memory_mb").toInt());undo->setProperty("preference_field","undo_memory_mb");
     undo->setKeyboardTracking(false);
     form->addRow(uiText("撤销内存上限"),undo);connect(undo,&QSpinBox::valueChanged,this,[this](int v){draft_["undo_memory_mb"]=v;scheduleApply();});
     addPage(general,uiText("常规"));
+    languagePage_=new PreferencesLanguagePage(draft_,[this]{scheduleApply();},this);
+    tabs_->addTab(languagePage_,uiText("语言 / Language"));
     auto* directories=new QWidget;auto* paths=new QFormLayout(directories);paths->setSpacing(12);
     paths->setRowWrapPolicy(QFormLayout::WrapLongRows);
     for(const auto& pair:{std::pair{"open",uiText("打开模型")},{"save",uiText("保存模型")},{"import",uiText("导入文件")},{"export",uiText("导出文件")},{"solver",uiText("外部求解器目录")},{"temporary",uiText("临时文件")}}){
@@ -526,15 +518,11 @@ void PreferencesDialog::saved(){
     else error_->clear();
     if(std::exchange(closeAfterApply_,false))QDialog::reject();
 }
-void PreferencesDialog::setLanguageValue(const QString& id){
+void PreferencesDialog::setLanguageValue(const QString& id,const QString& alternate){
     draft_["ui_language"]=id;
-    for(auto* widget:tabs_->findChildren<QWidget*>())
-        if(widget->property("preference_field").toString()=="ui_language")
-            if(auto* box=qobject_cast<QComboBox*>(widget)){
-                const QSignalBlocker guard(box);
-                const auto index=box->findData(id);
-                if(index>=0)box->setCurrentIndex(index);
-            }
+    draft_["quick_language_first"]=id;
+    draft_["quick_language_second"]=alternate;
+    languagePage_->refresh();
 }
 void PreferencesDialog::showFailure(const QString& message){
     const auto action=std::exchange(graphicsAction_,GraphicsHistoryAction::None);

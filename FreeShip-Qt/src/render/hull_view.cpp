@@ -11,6 +11,7 @@
 #include "curve_edit_motion.h"
 #include "auxiliary_geometry.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QPainterPathStroker>
 #include <QThreadPool>
 #include <QThread>
@@ -781,8 +782,9 @@ struct HullView::State {
     enum class Inspection { Off, Faces, Lines } inspection=Inspection::Off;
     bool studio=false,fillVisible=true,controlNetVisible=true;
     mutable bool paintedHull=false;
-    struct DotStamp {QPixmap image;qreal dpr=0;QColor color;};
-    mutable DotStamp haloStamp,selectedStamp;
+    struct DotStamp {QPixmap image;qreal dpr=0;QColor color;qreal diameter=0;};
+    mutable DotStamp haloStamp,selectedStamp,netHaloStamp,netPointStamp;
+    mutable std::array<DotStamp,5> styledNetStamps;
     QSet<fs::EntityId> hiddenControlLayers,visibilityChanges;
     std::shared_ptr<const DisplayData> previousVisibilityDisplay;
     QJsonObject preferenceColors;
@@ -1449,9 +1451,69 @@ struct HullView::State {
     mutable quint64 faceProjectionBuilds=0, inspectionControlProjectionBuilds=0;
     static QColor faceFill(){return QColor(181,215,221);}
     static QColor faceStroke(){return QColor(53,86,100);}
+    static QPen faceOutline(){return QPen(faceStroke(),1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);}
     static void paintFacePatch(QPainter& painter,const FacePatch& patch){
         painter.setBrush(patch.empty?QColor(Qt::white):faceFill());
         painter.drawPolygon(patch.polygon);
+    }
+    bool drawOrbitFaceRaster(QPainter& painter,QRect viewport,qreal dpr)const{
+        constexpr int side=192;
+        const auto key=dragRasterKey(cameraRevision,viewport.size(),dpr,painter.deviceTransform().map(QPointF{}));
+        if(display->faces.size()<1024||!key.usable()||resizeRenderPool().maxThreadCount()<2)return false;
+        const QRectF clip(viewport);
+        const auto patches=projectFacePatches(false,&clip);
+        if(patches.size()<1024){
+            painter.save();
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(faceOutline());
+            for(const auto& patch:patches)paintFacePatch(painter,patch);
+            painter.restore();
+            return true;
+        }
+        struct Tile {QRect area;QVector<const FacePatch*> faces;QImage pixels;};
+        const int columns=(key.pixels.width()+side-1)/side,rows=(key.pixels.height()+side-1)/side;
+        std::vector<Tile> tiles(columns*rows);
+        for(const auto& patch:patches){
+            const auto bounds=patch.bounds.intersected(clip);
+            const int left=qBound(0,qFloor((bounds.left()*dpr+key.phase.x())/side),columns-1);
+            const int right=qBound(0,qFloor((bounds.right()*dpr+key.phase.x())/side),columns-1);
+            const int top=qBound(0,qFloor((bounds.top()*dpr+key.phase.y())/side),rows-1);
+            const int bottom=qBound(0,qFloor((bounds.bottom()*dpr+key.phase.y())/side),rows-1);
+            for(int y=top;y<=bottom;++y)for(int x=left;x<=right;++x)tiles[y*columns+x].faces.append(&patch);
+        }
+        std::vector<Tile*> work;
+        for(int y=0;y<rows;++y)for(int x=0;x<columns;++x){
+            auto& tile=tiles[y*columns+x];
+            if(tile.faces.isEmpty())continue;
+            tile.area=QRect(x*side,y*side,side,side).intersected(QRect(QPoint{},key.pixels));
+            tile.pixels=QImage(tile.area.size(),QImage::Format_ARGB32_Premultiplied);
+            if(tile.pixels.isNull())return false;
+            work.push_back(&tile);
+        }
+        // Every tile receives the original depth order. Render only the faces
+        // that touch it. Device-pixel boundaries preserve AA at fractional DPI.
+        const auto drawTile=[&](Tile& tile){
+            tile.pixels.setDevicePixelRatio(dpr);tile.pixels.fill(Qt::transparent);
+            QPainter target(&tile.pixels);target.setRenderHint(QPainter::Antialiasing);
+            target.translate((key.phase-tile.area.topLeft())/dpr);
+            target.setPen(faceOutline());
+            for(const auto* patch:std::as_const(tile.faces))paintFacePatch(target,*patch);
+        };
+        std::sort(work.begin(),work.end(),[](const auto* a,const auto* b){return a->faces.size()>b->faces.size();});
+        std::vector<std::future<void>> jobs;
+        const auto waitForTiles=qScopeGuard([&]{for(auto& job:jobs)if(job.valid())job.wait();});
+        if(!work.empty()){
+            jobs.reserve(work.size()-1);
+            for(size_t i=1;i<work.size();++i){
+                auto task=std::make_shared<std::packaged_task<void()>>([&,tile=work[i]]{drawTile(*tile);});
+                jobs.push_back(task->get_future());
+                resizeRenderPool().start([task]{(*task)();});
+            }
+            drawTile(*work.front());
+            for(auto& job:jobs)job.get();
+        }
+        for(const auto* tile:work)painter.drawImage((tile->area.topLeft()-key.phase)/dpr,tile->pixels);
+        return true;
     }
     template<class Patch,class PaintTile>
     void drawPanTiles(QPainter& painter,QRect viewport,qreal dpr,PanTileCache<Patch>& cache,PaintTile paintTile)const{
@@ -1484,7 +1546,7 @@ struct HullView::State {
             ++faceProjectionBuilds;
         }
         drawPanTiles(painter,viewport,dpr,cache,[&](QPainter& target,const QRectF& bounds){
-            target.setPen(QPen(faceStroke(),1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            target.setPen(faceOutline());
             for(const auto& patch:std::as_const(cache.patches))
                 if(bounds.intersects(patch.bounds))paintFacePatch(target,patch);
         });
@@ -1686,7 +1748,14 @@ struct HullView::State {
     Qt::Corner inspectionCorner=Qt::BottomLeftCorner;
     void paintInspection(QPainter& painter,QRect viewport,qreal dpr,bool final)const{
         const bool liveMove=gesture==Gesture::Move && moved;
-        if(final || liveMove || !pendingPointPositions.isEmpty() || (inspection!=Inspection::Faces&&previewSections)){
+        // Orbit changes every projected polygon. Keep the reusable pan tiles
+        // for a fixed view and raster only the visible area while rotating.
+        const bool orbitingFaces=inspection==Inspection::Faces&&gesture==Gesture::Rotate;
+        if(!final&&orbitingFaces&&pendingPointPositions.isEmpty()&&drawOrbitFaceRaster(painter,viewport,dpr)){
+            legendBounds=drawInspection(painter,viewport,false,true);
+            return;
+        }
+        if(final || liveMove || orbitingFaces || !pendingPointPositions.isEmpty() || (inspection!=Inspection::Faces&&previewSections)){
             const auto bounds=drawInspection(painter,viewport,final);
             if(!final)legendBounds=bounds;
             return;
@@ -1718,7 +1787,6 @@ struct HullView::State {
             {"横剖线",QColor("#00a9bc"),Qt::DashDotDotLine},{"纵剖线",QColor("#00836e"),Qt::DashLine},{"水线",QColor("#6539cd"),Qt::DotLine},
             {"斜剖线",QColor("#7b551f"),Qt::DashDotDotLine},{"控制曲线",QColor("#db1355")},{"流线",QColor("#347525"),Qt::DashDotLine},
             {"参考曲线",QColor("#292149"),Qt::DashDotLine},{"无控制面",Qt::white}};
-        static const QColor faceBorder=faceStroke();
         bool used[std::size(keys)]{};const bool faces=inspection==Inspection::Faces;
         static constexpr double widths[]={0,1,3,3,4,2.4,2.1,2.5,2.6,2.4,3,2.5,2.8};
         auto pen=[&](int k){used[k]=true;return QPen(keys[k].color,widths[k],keys[k].style,Qt::FlatCap,Qt::RoundJoin);};
@@ -1727,7 +1795,7 @@ struct HullView::State {
             used[0]=true;
             used[13]=!emptyControlCells(*display).isEmpty();
             if(!legendOnly){
-                painter.setPen(QPen(faceBorder,1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+                painter.setPen(faceOutline());
                 const QRectF clip(viewport);
                 for(const auto& patch:projectFacePatches(final,final?nullptr:&clip))paintFacePatch(painter,patch);
             }
@@ -2197,6 +2265,23 @@ struct HullView::State {
             precise?weights.contains(point.id):selection.contains(point.id);
         return affected?movedPosition(point.position,point.id):point.position;
     }
+    static QPointF prepareDotStamp(DotStamp& cache,const QColor& color,qreal diameter,qreal dpr){
+        if(cache.dpr!=dpr||cache.color!=color||cache.diameter!=diameter){
+            const int side=qCeil((diameter+2)*dpr);
+            cache.image=QPixmap(side,side);
+            cache.image.setDevicePixelRatio(dpr);cache.image.fill(Qt::transparent);
+            QPainter stamp(&cache.image);stamp.setRenderHint(QPainter::Antialiasing);stamp.setPen(Qt::NoPen);stamp.setBrush(color);
+            const qreal half=side/(2*dpr);stamp.drawEllipse(QPointF(half,half),diameter*.5,diameter*.5);
+            cache.dpr=dpr;cache.color=color;cache.diameter=diameter;
+        }
+        const auto half=cache.image.deviceIndependentSize()*.5;
+        return {half.width(),half.height()};
+    }
+    static void drawDotStamps(QPainter& painter,DotStamp& cache,const QVector<QPointF>& points,const QColor& color,qreal diameter){
+        if(points.isEmpty())return;
+        const auto half=prepareDotStamp(cache,color,diameter,painter.device()->devicePixelRatioF());
+        for(auto point:points)painter.drawPixmap(point-half,cache.image);
+    }
     void drawControlPointMarkers(QPainter& painter,QRect viewport,const QVector<QPointF>& projected,
                                  bool final,bool showNet)const{
         const QRectF clip=QRectF(viewport).adjusted(-8,-8,8,8);
@@ -2212,6 +2297,9 @@ struct HullView::State {
         // The opaque selection halo covers small base markers completely. Keep
         // larger markers (and all export paths) and draw selection in its usual order.
         const bool smallMarkers=!studio||!snapshot->overlay.present||snapshot->overlay.pointSize<=3;
+        const bool stampNet=!final&&gesture==Gesture::Rotate&&inspection==Inspection::Faces&&
+                            showNet&&display->points.size()>=256&&!entrance.active();
+        const auto dpr=painter.device()->devicePixelRatioF();
         painter.setPen(Qt::NoPen);
         if(showNet)for (const auto& point:display->points) {
             if(!final&&smallMarkers&&!point.locked&&selectedIds.contains(point.id))continue;
@@ -2225,14 +2313,25 @@ struct HullView::State {
                 const int radius=std::clamp(snapshot->overlay.pointSize,1,100);
                 const QRectF marker(pixel-QPointF(radius,radius),QSizeF(radius*2+1,radius*2+1));
                 if(point.locked)painter.fillRect(marker,base);
+                else if(stampNet&&radius<=6){
+                    auto& image=styledNetStamps[point.leak?4:std::clamp(int(point.vertexType),0,3)];
+                    const auto half=prepareDotStamp(image,base,radius*2+1,dpr);
+                    painter.drawPixmap(marker.center()-half,image.image);
+                }
                 else{painter.setBrush(base);painter.drawEllipse(marker);}
                 continue;
             }
             if (point.locked) locked.append(QRectF(pixel-QPointF(2.5,2.5),QSizeF(5,5)));
             else points.append(pixel);
         }
-        painter.setPen(QPen(QColor(245,249,252),5.5,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(points);
-        painter.setPen(QPen(studio?QColor(49,93,85):QColor(12,75,134),3.2,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(points);
+        const QColor netColor=studio?QColor(49,93,85):QColor(12,75,134);
+        if(stampNet){
+            drawDotStamps(painter,netHaloStamp,points,QColor(245,249,252),5.5);
+            drawDotStamps(painter,netPointStamp,points,netColor,3.2);
+        }else{
+            painter.setPen(QPen(QColor(245,249,252),5.5,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(points);
+            painter.setPen(QPen(netColor,3.2,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(points);
+        }
         painter.setPen(QPen(QColor(69,77,84),1));painter.setBrush(QColor(236,239,242));painter.drawRects(locked);
         QVector<QPointF> selected;
         QVector<QRectF> selectedLocked;
@@ -2252,16 +2351,8 @@ struct HullView::State {
         if(!final&&selected.size()>=64){
             // Rasterise each opaque marker once per display scale. Keep the two
             // passes separate so overlapping points have the usual shared halo.
-            auto dots=[&](auto& cache,QColor color,int diameter){
-                const qreal ratio=painter.device()->devicePixelRatioF();
-                if(cache.dpr!=ratio||cache.color!=color){
-                    int side=qCeil((diameter+2)*ratio);cache.image=QPixmap(side,side);cache.image.setDevicePixelRatio(ratio);cache.image.fill(Qt::transparent);
-                    QPainter stamp(&cache.image);stamp.setRenderHint(QPainter::Antialiasing);stamp.setPen(Qt::NoPen);stamp.setBrush(color);
-                    const qreal half=side/(2*ratio);stamp.drawEllipse(QPointF(half,half),diameter*.5,diameter*.5);cache.dpr=ratio;cache.color=color;
-                }
-                const auto half=cache.image.deviceIndependentSize()*.5;
-                for(auto p:selected)painter.drawPixmap(p-QPointF(half.width(),half.height()),cache.image);
-            };dots(haloStamp,Qt::white,11);dots(selectedStamp,selectedColor,8);
+            drawDotStamps(painter,haloStamp,selected,Qt::white,11);
+            drawDotStamps(painter,selectedStamp,selected,selectedColor,8);
         }else{
             painter.setPen(QPen(QColor(255,255,255),11,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(selected);
             painter.setPen(QPen(selectedColor,8,Qt::SolidLine,Qt::RoundCap));painter.drawPoints(selected);

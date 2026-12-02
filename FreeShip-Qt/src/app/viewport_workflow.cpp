@@ -7,18 +7,23 @@
 #include <QLabel>
 #include "layer_panel.h"
 #include "ui_language.h"
+#include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QFileDialog>
+#include <QFormLayout>
 #include <QGridLayout>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QShortcut>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
@@ -211,6 +216,56 @@ void MainWindow::viewportStep(){
         // though all three loops look identical in wireframe.
         {
             auto* shipView=view;
+            const auto orbitFaces=[&](HullView* canvas,const QString& name,int faceCount){
+                const auto dpr=canvas->devicePixelRatioF();
+                QImage frame(QSize(qRound(canvas->width()*dpr),qRound(canvas->height()*dpr)),QImage::Format_RGB32);
+                frame.setDevicePixelRatio(dpr);
+                canvas->render(&frame);
+                const auto start=frame.copy();
+                QPointF pos=QRectF(canvas->rect()).center();
+                const auto orbit=[&](QEvent::Type type){
+                    QMouseEvent event(type,pos,pos,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                        type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::ControlModifier);
+                    QApplication::sendEvent(canvas,&event);
+                };
+                QVector<double> times,surface,markers,painting,input;
+                const bool wasMeasuring=canvas->measureDragPaint;
+                canvas->measureDragPaint=true;
+                orbit(QEvent::MouseButtonPress);
+                for(int i=0;i<32;++i){
+                    pos+=QPointF(4,i<16?1:-1);
+                    QElapsedTimer timer;timer.start();
+                    orbit(QEvent::MouseMove);
+                    input.append(timer.nsecsElapsed()/1e6);
+                    canvas->render(&frame);
+                    times.append(timer.nsecsElapsed()/1e6);
+                    painting.append(canvas->lastPaintMs);
+                    surface.append(canvas->dragPaintTimings.value("inspection_surface_ms").toDouble());
+                    markers.append(canvas->dragPaintTimings.value("inspection_draw_ms").toDouble());
+                }
+                canvas->measureDragPaint=wasMeasuring;
+                const auto live=frame.copy();
+                orbit(QEvent::MouseButtonRelease);
+                canvas->render(&frame);
+                qint64 accumulated=0,samples=0;
+                const int margin=qCeil(42*dpr);
+                for(int y=margin;y<frame.height()-margin;y+=2)
+                    for(int x=margin;x<frame.width()-margin;x+=2){
+                        accumulated+=std::abs(qGray(frame.pixel(x,y))-qGray(live.pixel(x,y)));
+                        ++samples;
+                    }
+                const double difference=samples?double(accumulated)/samples:255;
+                std::sort(times.begin(),times.end());
+                const auto median=[](QVector<double>& values){std::sort(values.begin(),values.end());return values[values.size()/2];};
+                workflowCase(name+"-orbit-updates-camera",start!=live);
+                workflowCase(name+"-orbit-matches-settled-frame",difference<1.5,QString::number(difference));
+                workflowArtifacts_[name+"_orbit_ms"]=QJsonObject{{"faces",faceCount},{"width",canvas->width()},
+                    {"height",canvas->height()},{"dpr",dpr},{"frames",times.size()},
+                    {"median",times[times.size()/2]},{"p95",times[30]},{"max",times.last()},
+                    {"surface_median",median(surface)},{"markers_median",median(markers)},
+                    {"paint_median",median(painting)},{"input_median",median(input)},
+                    {"settled_luma_difference",difference}};
+            };
             for(const auto& op:{"inspect_faces","inspect_lines"}){if(!switchMode(view,op))return;
                 view->image().save(workflowOutput_+"/"+op+".png");
                 QPixmap frame(view->size());
@@ -225,6 +280,7 @@ void MainWindow::viewportStep(){
                 workflowArtifacts_[QString(op)+"_mean_paint_ms"]=QJsonObject{
                     {"after_pan",cameraMs/10},{"same_view",repeatMs/10},{"control_faces",model->faces.size()},
                     {"control_edges",model->edges.size()}};
+                if(QLatin1String(op)=="inspect_faces")orbitFaces(view,"mesh",model->faces.size());
             }
             if(!switchMode(view,"wireframe"))return;
             HullView fixture;fixture.setAttribute(Qt::WA_DontShowOnScreen);fixture.resize(640,360);fixture.show();fixture.setAnimationsEnabled(false);
@@ -424,6 +480,7 @@ void MainWindow::viewportStep(){
             std::sort(times.begin(),times.end());
             workflowArtifacts_["dense_coverage_pan_ms"]=QJsonObject{{"faces",dense->faces.size()},
                 {"frames",times.size()},{"median",times[40]},{"p95",times[75]},{"max",times.last()}};
+            orbitFaces(view,"dense",dense->faces.size());
             view=shipView;
         }
         // Production picking receives local mouse events on this private view.
@@ -452,6 +509,54 @@ void MainWindow::viewportStep(){
                         if(match){ids.insert(f.layer);n=kind==HullEntity::Face?int(f.points.size()):n+1;}}
                     QStringList names;for(const auto& l:model->layers)if(ids.contains(l.id))names<<layerDisplayName(l);
                     verified=layers->text()==(names.isEmpty()?uiText("无"):names.join("\n"))&&(kind==HullEntity::Point||(count->isVisible()&&count->text().toInt()==n&&crease->isVisible()==(kind==HullEntity::Edge)&&(kind!=HullEntity::Edge||crease->text()==uiText(sharp?"是":"否"))));
+                    if(verified&&kind==HullEntity::Point){
+                        auto* type=pointPopup_->findChild<QComboBox*>();
+                        auto* name=pointPopup_->findChild<QLineEdit*>("PointName");
+                        auto* form=qobject_cast<QFormLayout*>(layers->parentWidget()->layout());
+                        if(!type||!name||!form)throw std::runtime_error("Missing point attributes");
+                        const auto previousLanguage=uiLanguage();
+                        const auto previousPreferences=preferences_;
+                        const auto previousShortcut=languageShortcut_->isEnabled();
+                        auto previousStore=std::move(preferencesStore_);
+                        preferencesStore_=std::make_unique<PreferencesStore>(workflowOutput_+"/point-language-preferences.json");
+                        languageShortcut_->setEnabled(true);
+                        if(!setUiLanguage("en").isEmpty())throw std::runtime_error("Cannot start the language check in English");
+                        const int draftType=(type->currentIndex()+1)%4;
+                        const QString draftName=QStringLiteral("Draft point name");
+                        type->setCurrentIndex(draftType);
+                        name->setText(draftName);
+                        // Open the real combo popup and send the configured chord to its list.
+                        type->showPopup();
+                        for(const auto& option:uiLanguageChoices()){
+                            const auto next=option.toObject()["id"].toString();
+                            const auto current=uiLanguage();
+                            preferencesStore_->save({{"quick_language_enabled",true},
+                                {"quick_language_first",current},
+                                {"quick_language_second",next}});
+                            QKeyEvent press(QEvent::KeyPress,Qt::Key_L,Qt::ControlModifier|Qt::ShiftModifier,"l");
+                            const bool popupOpened=type->view()->isVisible();
+                            QApplication::sendEvent(type->view(),&press);
+                            const QStringList keys{"普通点","折痕点","尖点","角点"};
+                            bool items=type->count()==keys.size();
+                            for(int i=0;i<keys.size()&&items;++i)items=type->itemText(i)==uiText(keys[i]);
+                            const auto* title=qobject_cast<QLabel*>(form->labelForField(layers));
+                            QStringList localizedNames;
+                            for(const auto& l:model->layers)if(ids.contains(l.id))localizedNames<<layerDisplayName(l);
+                            const auto layerText=localizedNames.isEmpty()?QString::fromUtf8(uiText("无")):localizedNames.join('\n');
+                            workflowCase("point-properties-language-"+next,uiLanguage()==next&&popupOpened&&
+                                type->view()->isVisible()&&items&&type->currentIndex()==draftType&&
+                                type->currentText()==uiText(keys[draftType])&&name->text()==draftName&&
+                                title&&title->text()==uiText("所属图层")&&layers->text()==layerText&&
+                                session_.model()==model,
+                                QString("language=%1 popup=%2 selection=%3").arg(uiLanguage()).arg(type->view()->isVisible()).arg(type->currentIndex()));
+                        }
+                        type->hidePopup();
+                        preferencesStore_=std::move(previousStore);
+                        preferences_=previousPreferences;
+                        languageShortcut_->setEnabled(previousShortcut);
+                        activatePreferences(preferences_);
+                        setUiLanguage(previousLanguage);
+                    }
                 }
                 workflowCase(QString("repeat-click-properties-")+(kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face"),verified);
                 if(pointPopup_)pointPopup_->hide();

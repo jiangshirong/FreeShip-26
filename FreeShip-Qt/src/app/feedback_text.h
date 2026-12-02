@@ -30,6 +30,30 @@ inline QString uiDiagnosticText(const QString& source){
         const auto label=QString(uiText(match.captured(1)+QStringLiteral(" %1"))).arg(match.captured(2));
         return QString(uiText("与%1在同一站位的坐标不一致。")).arg(label);
     }
+    // Save failures include system error details and, on rollback, a backup path.
+    const QString retainedPrefix=QStringLiteral("\n之前的备份另留在：");
+    const auto retainedAt=source.lastIndexOf(retainedPrefix);
+    if(retainedAt>0){
+        const auto rollbackAt=source.lastIndexOf(u'\n',retainedAt-1);
+        if(rollbackAt>=0)
+            return uiDiagnosticText(source.left(rollbackAt))+u'\n'+
+                uiDiagnosticText(source.mid(rollbackAt+1,retainedAt-rollbackAt-1))+
+                uiDiagnosticText(source.mid(retainedAt));
+        return uiDiagnosticText(source.left(retainedAt))+uiDiagnosticText(source.mid(retainedAt));
+    }
+    for(const auto* key:{
+            "保存位置不是普通文件，请另存为其他文件名：","无法读取保存所需的文件：","无法核对原文件，请另存为其他文件名：",
+            "无法写入船模：","无法准备上一版备份，未覆盖原船模：",
+            "备份写入失败，原船模未替换：","船模保存失败，原文件未替换：","\n之前的备份另留在：",
+            "文件已被其他窗口或程序修改、替换或删除。本次没有覆盖它，当前修改仍保留在窗口中。请另存为不同文件名，或重新打开该文件。\n",
+            "另一个窗口正在保存这个文件，或目录不可写。请稍后重试，或另存为。\n",
+            "无法安装新船模；该位置可能已出现其他文件，请另存为。\n"}){
+        const auto prefix=QString::fromUtf8(key);
+        if(!source.startsWith(prefix))continue;
+        const auto translated=uiText(prefix);
+        const auto separator=!translated.endsWith(u':')?QString{}:QStringLiteral(" ");
+        return translated+separator+source.mid(prefix.size());
+    }
     return uiText(source);
 }
 

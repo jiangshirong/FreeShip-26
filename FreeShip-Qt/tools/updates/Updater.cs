@@ -283,6 +283,7 @@ static class Updater {
                 if(!Channel.Test)Installed();
                 var ready=Path.Combine(Root,"ready.json");Plain(ready);var release=Verify(File.ReadAllBytes(ready));
                 var exe=Path.Combine(Root,"setup.exe");Plain(exe);
+                var previousVersion=Current;
                 if(new Version(release.version)<=new Version(Current)||new FileInfo(exe).Length!=release.size||HashFile(exe)!=release.sha256)throw new IOException("待安装更新无效或已安装");
                 if(Channel.Test)throw new IOException("测试更新程序不允许执行安装包");
                 // The signed setup retains existing MSI transactions and rollback.
@@ -294,7 +295,14 @@ static class Updater {
                     // Restart only the registered and hash-verified application,
                     // including a previous version successfully restored by MSI.
                     Installed();var app=Path.Combine(InstallDirectory,"FreeShipQt.exe");Plain(app);
-                    if(HashFile(app)==MainHash)Process.Start(new ProcessStartInfo(app){UseShellExecute=false,WorkingDirectory=InstallDirectory});
+                    if(HashFile(app)==MainHash){
+                        if(process.ExitCode==0 && new Version(Current).Equals(new Version(release.version))){
+                            Report["verified_update_version"]=release.version;
+                            Report["previous_version"]=previousVersion;
+                            if(ReportPath!=null)Atomic(ReportPath,Bytes(Json.Serialize(Report)));
+                        }
+                        Process.Start(new ProcessStartInfo(app){UseShellExecute=false,WorkingDirectory=InstallDirectory});
+                    }
                     return process.ExitCode;
                 }
             }

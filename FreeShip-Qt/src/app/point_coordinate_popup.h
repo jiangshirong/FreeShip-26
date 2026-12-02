@@ -15,8 +15,8 @@ class QLineEdit;class QComboBox;class QStackedWidget;class QLabel;
 class PointCoordinatePopup final:public QFrame {
 public:
     explicit PointCoordinatePopup(QWidget* parent);
-    void present(fs::EntityId id,fs::Vec3 position,const QString& units,HullProjection projection,const QPoint& anchor,int clearance,bool focusField,bool properties,const QString& name,int type,const QString& layers);
-    void presentEntity(bool edge,const QPoint& anchor,const QString& layers,int count,bool crease);
+    void present(fs::EntityId id,fs::Vec3 position,const QString& units,HullProjection projection,const QPoint& anchor,int clearance,bool focusField,bool properties,const QString& name,int type,QList<fs::Layer> layers);
+    void presentEntity(bool edge,const QPoint& anchor,QList<fs::Layer> layers,int count,bool crease);
     void follow(fs::Vec3 position,const QPoint& anchor);
     fs::EntityId pointId()const{return id_;}
     void setEditingEnabled(bool enabled,bool movable,bool typeEditable);
@@ -30,6 +30,8 @@ private:
     QStackedWidget* pages_;QLineEdit* name_;QComboBox* type_;QLabel* heading_;QLabel *pointLayers_,*entityLayers_,*countTitle_,*countValue_,*creaseValue_;
     void place();
     void acceptCoordinates();
+    void refreshLayerNames();
+    QList<fs::Layer> layers_;
     std::array<QDoubleSpinBox*,3> fields_{};
     std::array<bool,3> changed_{};
     fs::EntityId id_=0;fs::Vec3 original_{};
