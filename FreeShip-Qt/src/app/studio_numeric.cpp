@@ -15,8 +15,11 @@
 #include <cmath>
 
 namespace {
-bool numericWidget(QWidget* widget){return qobject_cast<QDoubleSpinBox*>(widget)||qobject_cast<QSpinBox*>(widget)||
-    (qobject_cast<QLineEdit*>(widget)&&widget->property("exchange_number").isValid());}
+bool numericWidget(QWidget* widget){
+    return widget&&!widget->property("studio_numeric_fixed_width").toBool()&&
+           (qobject_cast<QDoubleSpinBox*>(widget)||qobject_cast<QSpinBox*>(widget)||
+            (qobject_cast<QLineEdit*>(widget)&&widget->property("exchange_number").isValid()));
+}
 class NumericGroup final:public QObject {
 public:
     explicit NumericGroup(QLayout* layout):QObject(layout),layout_(layout){setObjectName("StudioNumericGroup");}

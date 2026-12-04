@@ -503,6 +503,8 @@ void MainWindow::auditCloseControls(){
         {PlatesDialog dialog(session_,true,this);observe(&dialog,"plates");}
         {ProjectDialog dialog(*original,this);observe(&dialog,"project");}
         {SectionDialog dialog(this);dialog.setSnapshot(original);observe(&dialog,"sections");}
+        openStationEditor();
+        if(stationEditor_)observe(stationEditor_,"station-editor",true);
         {StationTemplateDialog dialog(original,QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),
                                       workflowOutput_+"/stations",{},this);observe(&dialog,"station-templates");}
         {PreferencesDialog dialog({},this);observe(&dialog,"preferences");}

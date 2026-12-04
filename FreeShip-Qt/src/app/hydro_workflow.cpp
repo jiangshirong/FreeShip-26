@@ -1468,6 +1468,37 @@ void MainWindow::hydroStep(const QString& operation){
                             {"choices",choices},{"layer_labels",layerLabels},
                             {"tab_containers",hydroDialog_->findChildren<QTabWidget*>().size()},
                             {"area_charts",hydroDialog_->findChildren<QWidget*>("BonjeanAreaCurve").size()+hydroDialog_->findChildren<QWidget*>("SectionAreaCurve").size()}};
+                        if(const auto* units=view->parentWidget()->findChild<QLabel*>("AuxiliaryAreaUnits",Qt::FindDirectChildrenOnly)){
+                            QJsonArray headers,firstRow;
+                            for(int column=0;column<view->model()->columnCount();++column){
+                                headers.append(view->model()->headerData(column,Qt::Horizontal).toString());
+                                firstRow.append(view->model()->index(0,column).data().toString());
+                            }
+                            observation["area_units"]=units->text();
+                            observation["area_headers"]=headers;
+                            observation["area_first_row"]=firstRow;
+                            if(entry["name"]=="SACs.txt"){
+                                const auto* header=view->horizontalHeader();
+                                auto* surface=header->viewport();
+                                const QRect corner(header->sectionViewportPosition(0),0,header->sectionSize(0),surface->height());
+                                if(!corner.isEmpty()&&surface->rect().contains(corner)){
+                                    const auto image=surface->grab(corner).toImage();
+                                    const int w=image.width(),h=image.height();
+                                    const auto background=image.pixelColor(w/4,h/5).lightness();
+                                    const auto dark=[&](int x,int y){return image.pixelColor(x,y).lightness()+35<background;};
+                                    int rowInk=0,columnInk=0,lineInk=0;
+                                    for(int x=4;x<w-4;++x)for(int y=3;y<h-3;++y){
+                                        if(dark(x,y)){
+                                            if(x<w/2&&y>h/2+2)++rowInk;
+                                            if(x>w/2&&y<h/2-2)++columnInk;
+                                        }
+                                        if(x>w/3&&x<w*2/3&&std::abs(y-x*double(h-1)/(w-1))<=1.2&&
+                                           image.pixelColor(x,y).lightness()+12<background)++lineInk;
+                                    }
+                                    observation["area_corner_ink"]=QJsonObject{{"row",rowInk},{"column",columnInk},{"diagonal",lineInk}};
+                                }
+                            }
+                        }
                         if(hydroRequest_["observe_table_navigation"].toBool()){
                             // Large tables fit columns over several event-loop turns.
                             // Check final widths only after that production work completes.

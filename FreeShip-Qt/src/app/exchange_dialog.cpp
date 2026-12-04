@@ -36,6 +36,7 @@
 #include <QJsonArray>
 #include <QDir>
 #include <QSaveFile>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QRegularExpression>
 #include <QTabWidget>
@@ -43,7 +44,115 @@
 #include <QFutureWatcher>
 #include <QPromise>
 #include <QThreadPool>
+#include <QVariantAnimation>
+#include <array>
 #include <cmath>
+
+class CurveImportUnitSelector final : public QWidget {
+public:
+    explicit CurveImportUnitSelector(QWidget* parent) : QWidget(parent), slide_(this) {
+        setObjectName("CurveImportUnits");
+        bindUiText(this, "accessibleName", "文件中的长度单位");
+        setStyleSheet(
+            "QToolButton{color:#315d57;background:transparent;"
+            "border:1px solid #d7e3dd;border-radius:5px;padding:5px 10px;}"
+            "QToolButton:checked{color:#174d42;border-color:transparent;}"
+            "QToolButton:hover,QToolButton:focus{border-color:#739f90;}"
+            "QToolButton:disabled{color:#8d9994;}");
+        auto* layout = new QHBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(6);
+        const std::array labels{"米 (m)", "毫米 (mm)", "英尺 (ft)"};
+        for (int i = 0; i < int(labels.size()); ++i) {
+            auto* button = new QToolButton(this);
+            button->setObjectName("CurveImportUnitOption");
+            button->setProperty("curve_unit", QString::fromLatin1(units_[i]));
+            button->setCheckable(true);
+            button->setFocusPolicy(Qt::StrongFocus);
+            button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            bindUiText(button, "text", labels[i]);
+            options_.addButton(button, i);
+            layout->addWidget(button, 1);
+        }
+        setFocusProxy(options_.button(0));
+        slide_.setDuration(studio_motion::TabMs);
+        slide_.setEasingCurve(QEasingCurve::InOutCubic);
+        connect(&slide_, &QVariantAnimation::valueChanged, this, [this](const QVariant& value) {
+            position_ = value.toReal();
+            update();
+        });
+        connect(&options_, &QButtonGroup::idToggled, this, [this](int index, bool selected) {
+            if (!selected) return;
+            moveHighlight(index);
+            if (changed) changed();
+        });
+    }
+
+    QString unit() const {
+        const int index = options_.checkedId();
+        return index < 0 ? QString{} : QString::fromLatin1(units_[index]);
+    }
+
+    void setUnit(const QString& hint) {
+        if (hint == unit()) return;
+        const QSignalBlocker block(&options_);
+        for (int i = 0; i < int(units_.size()); ++i) {
+            if (hint == QLatin1String(units_[i])) {
+                options_.button(i)->setChecked(true);
+                moveHighlight(i);
+                return;
+            }
+        }
+        if (auto* selected = options_.checkedButton()) {
+            options_.setExclusive(false);
+            selected->setChecked(false);
+            options_.setExclusive(true);
+        }
+        moveHighlight(-1);
+    }
+
+    std::function<void()> changed;
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        if (position_ < 0) return;
+        const int left = int(position_);
+        const int right = std::min(left + 1, int(units_.size()) - 1);
+        const qreal phase = position_ - left;
+        const QRectF a = options_.button(left)->geometry(), b = options_.button(right)->geometry();
+        const QRectF highlight(a.topLeft() + (b.topLeft() - a.topLeft()) * phase,
+                               a.size() + (b.size() - a.size()) * phase);
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(isEnabled() ? QColor("#82b3a3") : QColor("#c0d0c9"));
+        painter.setBrush(isEnabled() ? QColor("#d5e9df") : QColor("#e6eee9"));
+        painter.drawRoundedRect(highlight.adjusted(.5, .5, -.5, -.5), 5, 5);
+    }
+
+private:
+    void moveHighlight(int index) {
+        slide_.stop();
+        if (position_ >= 0 && index >= 0 && position_ != index && isVisible() && studio_motion::enabled()) {
+            const qreal start = position_;
+            {
+                const QSignalBlocker configure(&slide_);
+                slide_.setStartValue(start);
+                slide_.setEndValue(qreal(index));
+                slide_.setCurrentTime(0);
+            }
+            slide_.start();
+        } else {
+            position_ = index;
+            update();
+        }
+    }
+
+    static constexpr std::array units_{"m", "mm", "ft"};
+    QButtonGroup options_;
+    QVariantAnimation slide_;
+    qreal position_ = -1.;
+};
+
 static QString localizedExchangeError(const QString& source){
     // Translate only the known diagnostic framing; values and file contents
     // after a diagnostic prefix belong to the imported/exported data.
@@ -214,9 +323,8 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
             fixedUnits_ = imperial ? "ft" : "m";
             fixedLabel = imperial ? "英尺 (ft)" : "米 (m)";
         }
-    } else if (importing_ && (format_ == "surface" || format_ == "chines" || format_ == "hull")) {
-        fixedLabel = format_ == "hull" ? "英寸（转换为英尺，使用英制工程）"
-                                       : "使用文件首行：0 为米，1 为英尺";
+    } else if (importing_ && format_ == "hull") {
+        fixedLabel = "英寸（转换为英尺，使用英制工程）";
     }
     const auto fixedUnitLabel = [](const QString& caption) {
         auto* label = new QLabel;
@@ -226,11 +334,11 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         return label;
     };
     if(curveFile){
-        delete unitLabel;
-        auto* caption=fixedUnitLabel("文件首行 0 为米，1 为英尺");
-        caption->setWordWrap(false);
+        curveUnits_ = new CurveImportUnitSelector(this);
+        unitLabel->setBuddy(curveUnits_->focusProxy());
         curveFile->addSpacing(8);
-        curveFile->addWidget(caption);
+        curveFile->addWidget(unitLabel);
+        curveFile->addWidget(curveUnits_);
     }else if (!fixedLabel.isEmpty()) {
         form->addRow(unitLabel, fixedUnitLabel(fixedLabel));
     } else {
@@ -483,7 +591,12 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         hiddenFields->hide();
         curveImport_=new CurveImportPanel(format_);
         layout->addWidget(curveImport_,1);
-        connect(importPath_,&QLineEdit::textChanged,this,&ExchangeDialog::refreshCurveImport);
+        connect(importPath_, &QLineEdit::textChanged, this, [this](const QString& path) {
+            curveUnits_->setUnit(fs::exchange::textCurveFileUnitHint(path.trimmed()));
+            refreshCurveImport();
+            refreshState();
+        });
+        curveUnits_->changed = [this] { refreshCurveImport(); };
         connect(symmetric_,&QCheckBox::toggled,this,&ExchangeDialog::refreshCurveImport);
         if(columns_)connect(columns_,&QSpinBox::valueChanged,this,&ExchangeDialog::refreshCurveImport);
         if(rows_)connect(rows_,&QSpinBox::valueChanged,this,&ExchangeDialog::refreshCurveImport);
@@ -561,13 +674,16 @@ ExchangeDialog::~ExchangeDialog(){
 bool ExchangeDialog::busy()const{return session_.busy()||exporting_||importCancel_||importPending_||(printHull_&&printHull_->pending());}
 QString ExchangeDialog::lengthUnit() const {
     if (printMode_ && printMode_->isChecked()) return QStringLiteral("mm");
+    if (curveUnits_) return curveUnits_->unit();
     return units_ ? units_->currentData().toString() : fixedUnits_;
 }
 void ExchangeDialog::refreshState(){
     const bool idle=!busy();run_->setEnabled(idle&&!objLayersLoading_&&(importing_||session_.ready())&&
-        (!curveImport_||!curveImport_->requiresPreview()||curveImport_->ready()));
+        (!curveImport_||(!lengthUnit().isEmpty()&&(!curveImport_->requiresPreview()||curveImport_->ready()))));
     if(importPath_)importPath_->setReadOnly(!idle);
-    if(units_)units_->setEnabled(idle);for(auto* box:{axes_,control_,symmetric_,hidden_,binary_,closeDeck_})box->setEnabled(idle);
+    if(units_)units_->setEnabled(idle);
+    if(curveUnits_)curveUnits_->setEnabled(idle);
+    for(auto* box:{axes_,control_,symmetric_,hidden_,binary_,closeDeck_})box->setEnabled(idle);
     if(objImportMode_){
         objImportCards_->setEnabled(idle);
         objLayerTree_->setEnabled(idle&&!objLayersLoading_);
@@ -622,11 +738,12 @@ QString ExchangeDialog::chooseExportPath(){
 }
 void ExchangeDialog::refreshCurveImport(){
     fs::exchange::Options options;
+    options.textCurveUnits=lengthUnit();
     options.symmetric=symmetric_->isChecked();
     if(columns_)options.columns=columns_->value();
     if(rows_)options.rows=rows_->value();
     if(surfaceColumns_&&!surfaceColumns_->isAutomatic())options.columns=surfaceColumns_->value->text().toInt();
-    curveImport_->setInput(importPath_->text().trimmed(),options);
+    curveImport_->setInput(options.textCurveUnits.isEmpty()?QString{}:importPath_->text().trimmed(),options);
 }
 void ExchangeDialog::submit(){
     if(busy())return;
@@ -637,6 +754,7 @@ void ExchangeDialog::submit(){
         if(importing_){
             path=importPath_->text().trimmed();
             if(path.isEmpty())throw std::runtime_error(uiText("请先选择文件。"));
+            if(curveImport_&&lengthUnit().isEmpty())return;
         }else{
             if(!session_.ready())return;
             path=chooseExportPath();
@@ -674,6 +792,7 @@ void ExchangeDialog::submit(){
                     return;
                 }
             }
+            if(curveImport_)o.textCurveUnits=o.units;
             if(curveImport_&&curveImport_->requiresPreview()){
                 if(!curveImport_->ready())return;
                 importPrepared(curveImport_->document(),path);

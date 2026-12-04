@@ -329,13 +329,15 @@ public:
             }
         }else if(file_=="Bonjean.txt"){
             rowCount_=int(stations_.size());headers_<<"X"+length;
-            for(const auto& row:waterlines_)headers_<<QString(uiText("吃水"))+" = "+reportNumber(row.toObject()["draft"].toDouble())+" "+unit+QStringLiteral(" (")+unit+"²)";
+            for(const auto& row:waterlines_)headers_<<reportNumber(row.toObject()["draft"].toDouble());
         }else{
             rowCount_=int(waterlines_.size());
-            headers_<<uiText("水线 Z")+length;
+            const auto waterlineHeading=uiText("水线 Z")+length;
+            headers_<<(file_=="SACs.txt"
+                ? QString(uiText("横剖站 X (%1)")).arg(unit)+'\n'+waterlineHeading
+                : waterlineHeading);
             if(file_=="Sterns.txt")headers_<<uiText("尾端 X")+length<<uiText("首端 X")+length;
-            else for(const auto& station:result["stations"].toArray())
-                headers_<<"X = "+reportNumber(station.toDouble())+" "+unit+QStringLiteral(" (")+unit+"²)";
+            else for(const auto& station:stations_)headers_<<reportNumber(station.toDouble());
         }
     }
     int rowCount(const QModelIndex& parent={})const override{return parent.isValid()?0:rowCount_;}
@@ -633,8 +635,18 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
             view->setObjectName("AuxiliaryReportTable");view->setAlternatingRowColors(false);view->setWordWrap(false);
             view->setEditTriggers(QAbstractItemView::NoEditTriggers);
             applyStudioScrollbars(view);
+            const auto file=QLatin1StringView(AuxiliaryFiles[index]);
+            if(file=="SACs.txt")useStudioDiagonalCorner(view);
             view->verticalHeader()->hide();configureStudioDataTable(view);
-            auxiliaryViews_.append(view);auxiliaryStack_->addWidget(view);
+            auxiliaryViews_.append(view);
+            if(file=="Bonjean.txt"||file=="SACs.txt"){
+                auto* areaPage=new QWidget;
+                auto* areaLayout=new QVBoxLayout(areaPage);areaLayout->setContentsMargins(0,0,0,0);
+                auto* units=new QLabel;units->setObjectName("AuxiliaryAreaUnits");units->setWordWrap(true);
+                areaLayout->addWidget(units);
+                areaLayout->addWidget(view,1);
+                auxiliaryStack_->addWidget(areaPage);
+            }else auxiliaryStack_->addWidget(view);
         }
         auxiliaryChoices_->button(0)->setChecked(true);
         box->addWidget(selector,0,Qt::AlignLeft);
@@ -1462,6 +1474,12 @@ void HydroDialog::renderAuxiliaryPage(){
     QStringList layerLabels;for(const auto& layer:session_.model()->layers)layerLabels.append(layer.name);
     const bool metric=data["units"]=="metric";
     const QString unit=metric?"m":"ft";
+    if(auto* label=table->parentWidget()->findChild<QLabel*>("AuxiliaryAreaUnits",Qt::FindDirectChildrenOnly)){
+        const auto area=QString(uiText("面积 (%1)")).arg(unit+QStringLiteral("²"));
+        label->setText(name=="Bonjean.txt"
+            ? QString(uiText("吃水 (%1)")).arg(unit)+QStringLiteral("  ·  ")+area
+            : area);
+    }
     table->setModel(new AuxiliaryTable(data["auxiliary"].toObject(),name,metric,layerLabels,table));
     if(name=="Weights.txt")setStudioHeaderGroups(table,{
         {QString(uiText("面积形心 (%1)")).arg(unit),4,{"X","Y","Z"}},

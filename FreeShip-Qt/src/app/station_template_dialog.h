@@ -4,7 +4,7 @@
 #include "core/station_sheets.h"
 #include <QDialog>
 #include <QHash>
-class QListWidget;
+class QTableWidget;
 class QComboBox;
 class QCheckBox;
 class QDoubleSpinBox;
@@ -32,7 +32,7 @@ private:
     void createStationTable(StationTable& table,const QString& name,const QList<const fs::Section*>& stations);
     void insertStation(StationTable& table,int row,double x,int order,bool fromModel);
     void updateStationActions(StationTable& table);
-    void updateStationWarnings();
+    void updateStationStatuses();
     void refresh(bool animate=false);
     void configurePdf();
     void save(bool pdf,fs::frames::PdfLayout layout=fs::frames::PdfLayout::A4Tiles,
@@ -41,7 +41,7 @@ private:
     void writeSelection(bool pdf,fs::frames::PdfLayout layout,fs::frames::PdfScale scale,const QString& path);
     std::shared_ptr<const fs::ModelSnapshot> model_;
     QString inputPath_,fileBase_,error_;
-    QListWidget* stations_;
+    QTableWidget* stations_;
     QComboBox *type_,*layer_;
     QDoubleSpinBox* thickness_;
     QCheckBox* cap_;

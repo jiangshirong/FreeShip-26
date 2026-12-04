@@ -20,6 +20,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <optional>
 
 // One in-flight calculation plus the newest pointer position. The original cut
 // is immutable across a gesture; no model, undo entry or export is modified.
@@ -37,7 +38,7 @@ public:
     using RasterLayers=std::array<std::shared_ptr<const HullView::DragShellRaster>,4>;
     using RasterJobs=std::array<HullView::DragRasterJob,4>;
 private:
-    struct Input {Source source;QVector<fs::PointMove> moves;quint64 generation=0;int kind=0;double coordinate=0;bool full=false;Sections baseline;std::shared_ptr<Cache> cache;QSet<fs::EntityId> seeds;bool profile=false;RasterJobs rasterJobs;Cancel cancelled;RasterLayers originalRaster;bool fullContext=true;};
+    struct Input {Source source;QVector<fs::PointMove> moves;quint64 generation=0;int kind=0;double coordinate=0;bool full=false;Sections baseline;std::shared_ptr<Cache> cache;QSet<fs::EntityId> seeds;bool profile=false;RasterJobs rasterJobs;Cancel cancelled;RasterLayers originalRaster;bool fullContext=true;std::optional<int> station;};
     struct Result {Sections display,baseline;DragSections pairs;DragShell shell;QJsonObject timings;RasterLayers raster;};
     QTimer delay;QFutureWatcher<Result> watcher;Input latest{},active{};bool running=false,queued=false;quint64 epoch=0;
     QElapsedTimer lastKeyboardPreview;
@@ -58,7 +59,7 @@ private:
     bool originalWanted=false,originalDirty=true;
     QString originalPhase;
     Sections original;int originalKind=0;double originalCoordinate=0;
-    using Publish=std::function<void(Model,Sections,DragSections,DragShell,const QJsonObject&,const RasterLayers&)>;
+    using Publish=std::function<void(Model,Sections,DragSections,DragShell,const QJsonObject&,const RasterLayers&,std::optional<int>)>;
     Publish show;
     std::function<RasterJobs(bool)> prepareRaster;
     static RasterLayers rasterize(const RasterJobs& jobs,const DragShell& shell,const RasterLayers& original){
@@ -83,6 +84,11 @@ private:
     }
     static QVector<fs::Section> selected(const Input& req){
         QVector<fs::Section> sections;if(!req.kind)return sections;
+        if(req.station){
+            for(const auto& s:req.source.model->sections)
+                if(s.kind==1&&s.index==*req.station){sections.append(s);break;}
+            return sections;
+        }
         for(const auto& s:req.source.model->sections)if(s.kind==req.kind&&!s.paths.isEmpty())sections.append(s);
         std::stable_sort(sections.begin(),sections.end(),[&](const auto& a,const auto& b){return std::abs(a.distance-req.coordinate)<std::abs(b.distance-req.coordinate);});
         if(sections.size()>2)sections.resize(2);
@@ -183,7 +189,7 @@ private:
             auto specs=req.full?model.sections:originals;
             // On a bare control net there are no saved sections to compare. Cut a
             // temporary plane near the picked point, just inside extreme hull bounds.
-            bool temporary=req.kind&&!std::any_of(model.sections.begin(),model.sections.end(),[&](const auto& s){return s.kind==req.kind&&!s.paths.isEmpty();});
+            bool temporary=!req.station&&req.kind&&!std::any_of(model.sections.begin(),model.sections.end(),[&](const auto& s){return s.kind==req.kind&&!s.paths.isEmpty();});
             if(temporary){
                 if(!req.baseline){
                     // A control point can sit *outside* the subdivided shell. Only a face
@@ -203,7 +209,7 @@ private:
                 }
                 if(req.full)specs+=originals;else specs=originals;
             }
-            if(specs.isEmpty()&&cache.traces.isEmpty())return {};
+            if(specs.isEmpty()&&(req.station||cache.traces.isEmpty()))return {};
             narrow(input,specs);
             QHash<fs::EntityId,fs::Vec3> changes;for(auto m:req.moves)changes.insert(m.id,m.position);
             for(qsizetype i=0;i<model.points.size();++i){const auto &p=model.points[i];auto found=changes.constFind(p.id);if(found==changes.cend())continue;
@@ -212,6 +218,15 @@ private:
             mark("prepare_points_ms");
             QVector<fs::Section> current;
             if(specs.isEmpty())cache.geometry->updatePreviewPoints(geom);else current=slice(input,std::move(specs),cache);
+            if(req.station){
+                // A fixed station displays its own cut. It has no need for the four
+                // views' subdivided wireframe, comparison rasters or other sections.
+                mark("refine_and_slice_ms");
+                if(req.profile)timings.insert("worker_ms",total.nsecsElapsed()/1e6);
+                return {std::make_shared<const QVector<fs::Section>>(std::move(current)),
+                        req.baseline?req.baseline:std::make_shared<const QVector<fs::Section>>(std::move(originals)),
+                        {},{},std::move(timings),{}};
+            }
             auto shell=std::make_shared<DragShellFrame>();
             shell->fullContext=req.fullContext;
             shell->edges.reserve(cache.traces.size());
@@ -252,8 +267,10 @@ private:
         active=latest;active.cache=gestureCache;queued=false;running=true;
         if(!active.fullContext)lastKeyboardPreview.start();
         if(active.kind==originalKind&&active.coordinate==originalCoordinate)active.baseline=original;
-        active.rasterJobs=prepareRaster(false);
-        if(active.fullContext&&active.seeds==originalSelection)active.originalRaster=preparedOriginal;
+        if(!active.station){
+            active.rasterJobs=prepareRaster(false);
+            if(active.fullContext&&active.seeds==originalSelection)active.originalRaster=preparedOriginal;
+        }
         auto promise=std::make_shared<QPromise<Result>>();promise->start();watcher.setFuture(promise->future());
         QThreadPool::globalInstance()->start([promise,req=active]{promise->addResult(cut(req));promise->finish();});}
     void scheduleStart(){
@@ -353,7 +370,7 @@ public:
                 auto result=watcher.result();
                 if(result.display){
                     original=result.baseline;originalKind=active.kind;originalCoordinate=active.coordinate;
-                    if(active.fullContext||!queued)show(active.source.model,result.display,result.pairs,result.shell,result.timings,result.raster);
+                    if(active.fullContext||!queued)show(active.source.model,result.display,result.pairs,result.shell,result.timings,result.raster,active.station);
                 }
             }
             active={};startNext();scheduleWarm();scheduleOriginal();
@@ -382,8 +399,8 @@ public:
         if(gestureCancelled)gestureCancelled->store(true,std::memory_order_relaxed);
         gestureCancelled.reset();gestureCache.reset();delay.stop();lastKeyboardPreview.invalidate();scheduleOriginal();
     }
-    void request(QString path,Model model,const QVector<fs::PointMove>& moves,int kind,double coordinate,bool full,const QSet<fs::EntityId>& seeds,bool profile,bool fullContext){
-        if(moves.isEmpty()||!model||(!kind&&(!full||model->sections.isEmpty()))){hold();show({},{},{},{},{},{});return;}
+    void request(QString path,Model model,const QVector<fs::PointMove>& moves,int kind,double coordinate,bool full,const QSet<fs::EntityId>& seeds,bool profile,bool fullContext,std::optional<int> station={}){
+        if(moves.isEmpty()||!model||(!kind&&(!full||model->sections.isEmpty()))){hold();show({},{},{},{},{},{},station);return;}
         setSource(std::move(path),std::move(model),false);
         // If the gesture gets here first, don't let a scheduled warmup jump the queue.
         if(warmDelay.isActive()){warmDelay.stop();warmPhase="on-demand";}
@@ -391,7 +408,7 @@ public:
             gestureCancelled=std::make_shared<std::atomic_bool>(false);
             if(originalCancelled||originalDelay.isActive())invalidateOriginal(false);
         }
-        latest={current,moves,epoch,kind,coordinate,full,{},{},seeds,profile,{},gestureCancelled,{},fullContext};queued=true;
+        latest={current,moves,epoch,kind,coordinate,full,{},{},seeds,profile,{},gestureCancelled,{},fullContext,station};queued=true;
         scheduleStart();
     }
 };

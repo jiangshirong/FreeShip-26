@@ -34,6 +34,7 @@ public:
         connect(lineEdit(),&QLineEdit::textEdited,this,[this]{edited_=hasAcceptableInput();});
     }
     bool takeEdit(){return std::exchange(edited_,false);}
+    QLineEdit* input() const {return lineEdit();}
     std::function<void()> cancel;
 protected:
     QString textFromValue(double value) const override {
@@ -278,13 +279,70 @@ void HullView::setTransformTool(HullTransform tool){
 bool HullView::beginTransform(int axis,QPointF origin,bool handle,HullTransform tool) {
     if(!canTransform())return false;
     auto &s=*state_;fs::Vec3 center;
-    if(!s.transformPivot(tool,center,true))return false;
+    if(!s.allowsStationAxis(tool,axis)||!s.transformPivot(tool,center,true))return false;
     cancelGesture();s.pivot=center;
     hideNudgeEditor();
     s.dragTool=tool;
     s.precise=true;s.axis=axis;s.fromHandle=handle;s.press=s.last=origin;s.radius=std::max(s.display->mesh.extent*.15,1e-6);
     s.gesture=State::Gesture::Move;s.dragBodySign=s.splitBody()&&s.pivot.x<=fs::presentation::splitLocation(*s.snapshot)?-1:1;
     finishPresentation();rebuildInfluence();setCursor(Qt::CrossCursor);refreshTransformEditor();update();return true;
+}
+
+void HullView::applyTransformEditorWidth(int width){
+    auto& editor=state_->transformEditor;
+    if(editor.fieldWidth==width)return;
+    editor.fieldWidth=width;
+    const auto previous=editor.panel->geometry();
+    for(auto* field:editor.fields)field->setFixedWidth(width);
+    editor.panel->adjustSize();
+    if(editor.panel->isHidden())return;
+
+    // Keep the edge next to the handles in place while the panel expands.
+    int x=editor.expandLeft?previous.right()-editor.panel->width()+1:previous.left();
+    x=std::clamp(x,6,std::max(6,this->width()-editor.panel->width()-6));
+    editor.panel->move(x,previous.top());
+}
+
+void HullView::updateTransformEditorWidth(){
+    auto& s=*state_;
+    auto& editor=s.transformEditor;
+    int required=48;
+    for(auto* field:editor.fields){
+        if(field->isHidden())continue;
+        const auto* input=static_cast<TransformValueField*>(field)->input();
+        QStyleOptionSpinBox option;
+        option.initFrom(field);
+        option.frame=field->hasFrame();
+        option.buttonSymbols=field->buttonSymbols();
+        option.rect=QRect(0,0,1000,field->height());
+        const auto content=field->style()->subControlRect(QStyle::CC_SpinBox,&option,QStyle::SC_SpinBoxEditField,field);
+        const auto margins=input->textMargins();
+        const QFontMetrics metrics(input->font());
+        const int textWidth=metrics.horizontalAdvance(input->text());
+        required=std::max(required,textWidth+1000-content.width()+margins.left()+margins.right()+18);
+    }
+    const auto* grid=static_cast<QGridLayout*>(editor.panel->layout());
+    const auto margins=grid->contentsMargins();
+    const int surroundings=12+margins.left()+margins.right()+2*grid->horizontalSpacing()+
+        editor.axes.front()->sizeHint().width()+editor.units.front()->minimumWidth();
+    const int limit=std::max(48,width()-surroundings);
+    const int target=std::min(required,limit);
+    auto* motion=editor.widthMotion;
+    if(!editor.panel->isVisible()||editor.fieldWidth>limit||!s.animations||!hullMotionEnabled()){
+        motion->stop();
+        editor.targetWidth=target;
+        applyTransformEditorWidth(target);
+    }else if(target!=editor.targetWidth){
+        motion->stop();
+        editor.targetWidth=target;
+        {
+            const QSignalBlocker configure(motion);
+            motion->setStartValue(editor.fieldWidth);
+            motion->setEndValue(target);
+            motion->setCurrentTime(0);
+        }
+        motion->start();
+    }
 }
 
 void HullView::refreshTransformEditor(){
@@ -296,7 +354,7 @@ void HullView::refreshTransformEditor(){
     fs::Vec3 center;
     if(!s.studio||(!active&&!focused)||!showsTransformHandles()||
        (!active&&(s.nudge.preview||!s.transformPivot(tool,center)))){
-        if(editor.panel)editor.panel->hide();
+        if(editor.panel){editor.widthMotion->stop();editor.panel->hide();}
         return;
     }
     if(!editor.panel){
@@ -314,6 +372,7 @@ void HullView::refreshTransformEditor(){
             const QString label(QChar('X'+i));
             auto* field=new TransformValueField(panel);
             editor.fields[i]=field;
+            field->setProperty("studio_numeric_fixed_width",true);
             field->setObjectName(QStringLiteral("TransformDelta")+label);
             field->setAccessibleName(label);
             field->setDecimals(8);
@@ -323,13 +382,20 @@ void HullView::refreshTransformEditor(){
             field->setKeyboardTracking(false);
             field->cancel=[this]{setFocus(Qt::OtherFocusReason);refreshTransformEditor();};
             auto* axis=new QLabel(label,panel);
+            editor.axes[i]=axis;
             axis->setBuddy(field);
             auto* unit=new QLabel(panel);
             unit->setObjectName(QStringLiteral("TransformUnit")+label);
+            const QFontMetrics unitMetrics(unit->font());
+            unit->setMinimumWidth(std::max({unitMetrics.horizontalAdvance(QStringLiteral("mm")),
+                unitMetrics.horizontalAdvance(QStringLiteral("ft")),unitMetrics.horizontalAdvance(QStringLiteral("%")),
+                unitMetrics.horizontalAdvance(QStringLiteral("°"))}));
             editor.units[i]=unit;
             grid->addWidget(axis,i,0);
             grid->addWidget(field,i,1);
             grid->addWidget(unit,i,2);
+            connect(field->input(),&QLineEdit::textEdited,this,[this]{updateTransformEditorWidth();});
+            connect(field,&QDoubleSpinBox::valueChanged,this,[this]{updateTransformEditorWidth();});
             connect(field,&QDoubleSpinBox::editingFinished,this,[this,field,i]{
                 if(!field->takeEdit()||field->isReadOnly()||!state_->snapshot)return;
                 const double value=field->value();
@@ -339,6 +405,7 @@ void HullView::refreshTransformEditor(){
                 if(value==0.||!beginTransform(i+1,{},false,mode)){
                     field->setValue(editor.lastDrag?editor.lastDrag->deltas[i]*
                         transformDisplayFactor(mode,state_->snapshot->units=="imperial"):0.);
+                    updateTransformEditorWidth();
                     return;
                 }
                 editor.lastDrag.reset();
@@ -347,8 +414,15 @@ void HullView::refreshTransformEditor(){
                 applyTransformDeltas(deltas);
                 finishTransform();
                 field->setValue(0.);
+                updateTransformEditorWidth();
             });
         }
+        editor.widthMotion=new QVariantAnimation(panel);
+        editor.widthMotion->setDuration(160);
+        editor.widthMotion->setEasingCurve(QEasingCurve::OutCubic);
+        connect(editor.widthMotion,&QVariantAnimation::valueChanged,panel,[this](const QVariant& value){
+            applyTransformEditorWidth(value.toInt());
+        });
         panel->installEventFilter(this);
         for(auto* child:panel->findChildren<QWidget*>())child->installEventFilter(this);
         connect(qApp,&QApplication::focusChanged,panel,[this](QWidget* old,QWidget* now){
@@ -369,7 +443,14 @@ void HullView::refreshTransformEditor(){
     for(int i=0;i<3;++i){
         auto* field=editor.fields[i];
         const QSignalBlocker block(field);
-        if(field->isReadOnly()!=active)field->setReadOnly(active);
+        const bool available=s.allowsStationAxis(tool,i+1);
+        if(s.stationX){
+            editor.axes[i]->setVisible(available);
+            editor.units[i]->setVisible(available);
+            field->setVisible(available);
+        }
+        const bool readOnly=active||!available;
+        if(field->isReadOnly()!=readOnly)field->setReadOnly(readOnly);
         if(unitChanged)editor.units[i]->setText(unit);
         if(field->minimum()!=minimum||field->maximum()!=maximum)field->setRange(minimum,maximum);
         // Preserve the text and caret while a value is being typed in the field.
@@ -377,18 +458,16 @@ void HullView::refreshTransformEditor(){
         if((active||!field->hasFocus())&&std::abs(field->value()-value)>1e-8)field->setValue(value);
     }
     editor.panel->setEnabled(s.editingEnabled&&s.pendingPointPositions.isEmpty());
+    updateTransformEditorWidth();
     const auto pointPopup=pointNudgeObstruction?pointNudgeObstruction():QRect{};
     const bool covered=editor.panel->geometry().intersects(pointPopup);
     if(!active||editor.panel->isHidden()||unitChanged||covered){
         if(active)center=s.movedPosition(s.pivot);
-        const int fieldWidth=std::clamp(width()-52,68,112);
-        for(auto* field:editor.fields)
-            if(field->maximumWidth()!=fieldWidth)field->setFixedWidth(fieldWidth);
         editor.panel->adjustSize();
         const auto anchor=project(s.controlPosition(center)).toPoint();
         const auto size=editor.panel->size();
         auto available=rect().adjusted(6,6,-6,-6);
-        const auto corner=s.legendBounds.united(s.inspectionCornerButton);
+        const auto corner=s.legendBounds.united(s.cornerControls());
         // Keep the full bottom row clear for the legend and mode button.
         if(!corner.isEmpty()&&corner.center().y()>height()/2&&corner.top()-available.top()>=size.height()+4)
             available.setBottom(std::min(available.bottom(),corner.top()-4));
@@ -404,10 +483,11 @@ void HullView::refreshTransformEditor(){
             position.setY(std::clamp(position.y(),available.top(),std::max(available.top(),available.bottom()-size.height()+1)));
             const QRect bounds(position,size);
             const auto area=[&](const QRect& blocked){const auto overlap=bounds.intersected(blocked);return overlap.width()*overlap.height();};
-            const auto score=std::pair{area(pointPopup),4*area(axes)+8*(area(s.legendBounds)+area(s.inspectionCornerButton))+
+            const auto score=std::pair{area(pointPopup),4*area(axes)+8*(area(s.legendBounds)+area(s.cornerControls()))+
                 (bounds.center()-anchor).manhattanLength()};
             if(score<cost){cost=score;best=position;}
         }
+        editor.expandLeft=best.x()+size.width()<=anchor.x();
         if(editor.panel->pos()!=best)editor.panel->move(best);
     }
     if(editor.panel->isHidden()){editor.panel->show();editor.panel->raise();}
@@ -518,8 +598,10 @@ void HullView::applyTransformValue(double amount){
     }else if(s.axis>=1&&s.axis<=3)deltas[s.axis-1]=amount;
     applyTransformDeltas(deltas);
 }
-void HullView::applyTransformDeltas(const std::array<double,3>& deltas){
+void HullView::applyTransformDeltas(const std::array<double,3>& requested){
     auto& s=*state_;
+    auto deltas=requested;
+    for(int i=0;i<3;++i)if(!s.allowsStationAxis(s.dragTool,i+1))deltas[i]=0.;
     if(s.dragTool==HullTransform::Move){
         s.dragDelta={deltas[0],deltas[1],deltas[2]};
         s.moved=!samePosition(s.dragDelta,{});
@@ -661,7 +743,7 @@ void HullView::drawTransform(QPainter &p)const{
     auto box=p.fontMetrics().boundingRect(area.adjusted(3,2,-3,-2),Qt::AlignLeft|Qt::TextWordWrap,hint).adjusted(-3,-2,3,2);
     box.moveBottomLeft(area.bottomLeft());
     constexpr int gap=4;
-    const auto corner=s.legendBounds.united(s.inspectionCornerButton).adjusted(-gap,-gap,gap,gap);
+    const auto corner=s.legendBounds.united(s.cornerControls()).adjusted(-gap,-gap,gap,gap);
     if(box.intersects(corner)){
         const auto above=area.intersected(QRect(area.topLeft(),QPoint(area.right(),corner.top()-1)));
         const auto below=area.intersected(QRect(QPoint(area.left(),corner.bottom()+1),area.bottomRight()));

@@ -28,6 +28,7 @@ struct Options {
     QVector<EntityId> faceIds; // Empty: all faces in the chosen layer visibility scope.
     ObjLayerMode objLayerMode=ObjLayerMode::ObjectAndGroup;
     QVector<ObjAssignedLayer> objAssignedLayers;
+    QString textCurveUnits; // Empty uses the TXT header, or metres when absent.
 };
 struct ObjFitReport {
     double toleranceMm=0, maximumMm=0, rmsMm=0;

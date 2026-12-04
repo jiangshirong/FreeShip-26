@@ -5,13 +5,19 @@
 #include "studio_ui.h"
 #include "ui_language.h"
 #include <QApplication>
+#include <QAbstractSpinBox>
+#include <QComboBox>
+#include <QCursor>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QShortcut>
 #include <QSettings>
 #include <QScopedValueRollback>
 #include <QAction>
 #include <QStatusBar>
+#include <QTextEdit>
 #include <QTimer>
 #include <stdexcept>
 
@@ -28,6 +34,9 @@ void MainWindow::loadPreferences(const QString& filename){
             const auto prefix="projection/"+QString::number(int(view->projection()))+"/";
             const auto value=[&](const QString& key){return settings.value(prefix+key);};
             view->onViewSettingsChanged={};
+            const int selection=value("selection_mode").toInt();
+            if(selection>=int(HullEntity::Point)&&selection<=int(HullEntity::Layer))
+                view->setSelectionKind(HullEntity(selection));
             view->restoreDisplayMode(value("mode").toString());
             view->setCoordinateAxis(value("axis").toInt());
             view->setFocalLength(value("lens").toInt());
@@ -41,6 +50,7 @@ void MainWindow::loadPreferences(const QString& filename){
             view->onViewSettingsChanged=[this,path,prefix,view](const QString& key){
                 QVariant setting;
                 if(key=="mode")setting=view->displayModeKey();
+                else if(key=="selection_mode")setting=int(view->preferredSelectionKind());
                 else if(key=="axis")setting=view->coordinateAxis();
                 else if(key=="lens")setting=view->focalLength();
                 else if(key=="light"){
@@ -82,9 +92,42 @@ void MainWindow::updatePreferenceAppearance(){
     if(languageShortcut_)languageShortcut_->setEnabled(preferences_.value("quick_language_enabled").toBool());
     activatePreferences(preferences_);const auto colors=preferenceAppearance(preferences_);
     for(auto* view:views_)view->setGraphicPreferences(colors);
+    if(stationCanvas_)stationCanvas_->setGraphicPreferences(colors);
     if(studioBar_)studioBar_->setIconSize(preferences_.value("tool_icon_size").toInt(20));
 }
 bool MainWindow::eventFilter(QObject* watched,QEvent* event){
+    const auto viewportFor=[this](const QWidget* widget)->HullView*{
+        for(const auto* at=widget;at&&at->window()==window();at=at->parentWidget())
+            for(auto* view:views_)if(view&&view==at&&view->isVisibleTo(this))return view;
+        return nullptr;
+    };
+    if(event->type()==QEvent::FocusIn){
+        if(auto* view=viewportFor(qobject_cast<QWidget*>(watched)))lastSelectionView_=view;
+    }
+    if(event->type()==QEvent::KeyPress&&!QApplication::activePopupWidget()){
+        auto* key=static_cast<QKeyEvent*>(event);
+        auto* focus=qobject_cast<QWidget*>(watched);
+        if(key->modifiers()==Qt::NoModifier&&key->key()>=Qt::Key_1&&key->key()<=Qt::Key_6&&
+           focus&&focus->window()==window()&&isAncestorOf(focus)){
+            bool typing=false;
+            for(auto* at=focus;at&&at!=this;at=at->parentWidget())
+                if(qobject_cast<QLineEdit*>(at)||qobject_cast<QAbstractSpinBox*>(at)||qobject_cast<QTextEdit*>(at)||
+                   qobject_cast<QPlainTextEdit*>(at)||qobject_cast<QComboBox*>(at)){typing=true;break;}
+            auto* keyboardView=viewportFor(focus);
+            auto* target=viewportFor(QApplication::widgetAt(QCursor::pos()));
+            if(!target)target=keyboardView;
+            if(!typing&&target&&(!keyboardView||keyboardView->canChooseSelectionMode())&&
+               target->canChooseSelectionMode()){
+                if(!key->isAutoRepeat()){
+                    target->chooseSelectionModeByKey(key->key());
+                    lastSelectionView_=target;
+                    target->setFocus(Qt::ShortcutFocusReason);
+                }
+                key->accept();
+                return true;
+            }
+        }
+    }
     // Qt can block a shortcut owned by the main window while a modal child is active.
     // Handle the same binding at the focused widget, without intercepting other keys.
     if(languageShortcut_&&languageShortcut_->isEnabled()&&

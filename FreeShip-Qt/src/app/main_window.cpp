@@ -45,6 +45,7 @@
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSettings>
+#include <QTableWidget>
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
 #include "station_comparison_dialog.h"
@@ -288,14 +289,23 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     viewGrid_=grid;grid->setContentsMargins(0,0,0,0);grid->setSpacing(2);
     const std::array<HullProjection, 4> projections{
         HullProjection::Profile, HullProjection::Body, HullProjection::Plan, HullProjection::Perspective};
-    auto *sectionPreview=new MoveSectionPreview(this,[this](auto model,auto sections,DragSections pairs,DragShell shell,const QJsonObject& timings,const auto& raster){
+    auto *sectionPreview=new MoveSectionPreview(this,[this](auto model,auto sections,DragSections pairs,DragShell shell,const QJsonObject& timings,const auto& raster,std::optional<int> station){
         if(!timings.isEmpty())setProperty("drag_geometry_timings",timings);
+        if(station){
+            const auto* row=stationTable_->item(stationTable_->currentRow(),0);
+            if(stationEditor_->isVisible()&&row&&row->data(Qt::UserRole+1).toInt()==*station&&
+               (!model||stationCanvas_->snapshot()==model))
+                stationCanvas_->setMoveSectionPreview(sections);
+            return;
+        }
         for(size_t i=0;i<views_.size();++i){
             auto* canvas=views_[i];
             if(canvas&&(!model||(canvas->snapshot()&&canvas->snapshot()->documentId==model->documentId&&canvas->snapshot()->revision==model->revision))){
                 canvas->setMoveSectionPreview(sections);canvas->setDragSectionComparison(pairs,shell,raster[i]);
             }
         }
+        if(stationEditor_&&stationEditor_->isVisible()&&(!model||stationCanvas_->snapshot()==model))
+            stationCanvas_->setMoveSectionPreview(sections);
     },[this](bool originalOnly){
         MoveSectionPreview::RasterJobs jobs;
         if(property("use_synchronous_drag_raster").toBool())return jobs;
@@ -309,76 +319,9 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         auto* view = new HullView; views_[i] = view; view->setProjection(projections[i]); view->setMinimumSize(200, 160);
         view->setStudioAppearance(true);view->setFillVisible(false);
         view->installDisplayModeButton(studioIcon);
+        view->installSelectionModeButton(studioIcon);
         layout->addWidget(view, 1); grid->addWidget(frame, int(i / 2), int(i % 2));
-        view->onSelectionChanged = [this,view](QSet<fs::EntityId> ids) {
-            repeatOpensProperties_=selectedPointView_==view && pointPopup_ && pointPopup_->isVisible();
-            if(!repeatOpensProperties_)pointPropertiesPage_=false;
-            if(selectionKind_!=HullEntity::Point){selectionKind_=HullEntity::Point;entitySelection_.clear();for(auto* canvas:views_)canvas->setSelectedEntities({});}
-            selectPoints(std::move(ids),view);
-        };
-        view->onRepeatPointClick=[this,view](fs::EntityId id){
-            if(!repeatOpensProperties_||id!=selected_||selectionKind_!=HullEntity::Point||session_.busy())return;
-            pointPropertiesPage_=!pointPropertiesPage_;showPointPopup(view,id);
-        };
-        view->onTransformPreview=[this,view,sectionPreview](const QVector<fs::PointMove>& points){
-            const auto p=view->pointMoveAnchor();const auto projection=view->projection();
-            const int kind=projection==HullProjection::Profile?2:projection==HullProjection::Plan?3:1;
-            sectionPreview->request(QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),view->snapshot(),points,kind,kind==2?p.y:kind==3?p.z:p.x,view->axisPointMove(),view->selectedPoints(),property("measure_drag_preview").toBool(),!view->keyboardPointMove());
-            for(auto *other:views_)if(other && other!=view)other->setPendingPointMoves(points);
-        };
-        view->onDragRasterTargetChanged=[sectionPreview]{sectionPreview->originalTargetChanged();};
-        view->onPointMovePreviewChanged=[this]{followPointPopup();};
-        view->canSubmitPointNudge=[this]{return session_.ready()&&!session_.busy()&&documentExit_==DocumentExit::None;};
-        view->onPointNudgeStepChanged=[this](double metres){
-            for(auto* canvas:views_)canvas->setPointNudgeStep(metres);
-            if(!preferencesStore_)return;
-            QSettings settings(preferencesStore_->filename()+".views.ini",QSettings::IniFormat);
-            settings.setValue("modeling/nudge_step_metres",metres);
-            settings.sync();
-            if(settings.status()!=QSettings::NoError)
-                showStatusMessage(uiText("无法保存微调步长。"),StudioMessageRole::Warning);
-        };
-        view->pointNudgeObstruction=[this,view]{
-            return pointPopup_&&pointPopup_->isVisible()
-                ?QRect(view->mapFromGlobal(pointPopup_->mapToGlobal(QPoint())),pointPopup_->size()):QRect{};
-        };
-        view->onPointsMoved = [this,view,sectionPreview](QVector<fs::PointMove> moves) {
-            if(session_.busy()||!session_.ready()||!view->snapshot()||view->snapshot()->documentId!=session_.model()->documentId ||
-               view->snapshot()->revision!=session_.model()->revision){sectionPreview->hold();for(auto *v:views_){v->setPendingPointMoves({});v->setMoveSectionPreview({});}followPointPopup();return;}
-            // Drop the gesture overlay now; ignore any in-flight preview for this gesture.
-            sectionPreview->hold();
-            for(auto* canvas:views_){canvas->retainReleasedCreases();canvas->setDragSectionComparison({});}
-            // Keep the released control net on screen while the worker rebuilds the hull.
-            for(const auto& move:moves)releasedCurvePositions_.insert(move.id,move.position);
-            for(auto* canvas:views_)canvas->setPendingPointMoves(moves);
-            followPointPopup();
-            if(!session_.movePoints(moves)){
-                sectionPreview->hold();
-                releasedCurvePositions_.clear();
-                for(auto* canvas:views_){canvas->setPendingPointMoves({});canvas->setMoveSectionPreview({});}
-                followPointPopup();
-            }
-        };
-        view->onEditRejected = [this](const QString& message) { showStatusMessage(message,StudioMessageRole::Warning); };
-        view->onRepeatEntityClick=[this,view](HullEntity kind,fs::EntityId id,QPoint at){showEntityPopup(view,kind,id,at);};
-        view->onEntitySelectionChanged=[this](HullEntity kind,QSet<fs::EntityId> ids){selectEntities(kind,std::move(ids));};
-        view->onBackgroundAction=[this,view](const QString& operation,QPointF position){backgroundAction(view,operation,position);};
-        view->onBackgroundChanged=[this,view](const QJsonObject& changes){
-            if(view->snapshot()==session_.model()&&session_.ready()&&!session_.busy())session_.editBackground(view->backgroundView(),"update",{{"changes",changes}});
-        };
-        view->onFlowPlacementEnded=[this]{endFlowline();};
-        view->onPointPlacementEnded=[this]{endPointPlacement();};
-        view->onPointCreationRequested=[this,view](fs::Vec3 p){
-            if(placementUndos_||!session_.ready())return;
-            if(session_.busy()){
-                if(submittingPlacement_ && placementSource_ && placementSource_->documentId==session_.model()->documentId){waitingPlacements_.append({view,p});updatePlacementPreview();}
-                return;
-            }
-            submitPlacement(view,p);
-        };
-        view->onViewAction=[this,view](const QString& action){viewAction(view,action);};
-        view->onViewSettingsChanged=[this,view](const QString&){refreshLightDialog(view);};
-        view->onFlowRequested=[this](int projection,QPointF source){session_.editAuxiliary("create_flow",{{"view",projection},{"source",QJsonArray{source.x(),source.y()}}});};
+        configureEditableView(view,sectionPreview);
     }
     studio_view_grid::install(grid,{viewFrames_[0],viewFrames_[1],viewFrames_[2],viewFrames_[3]});
     tabs_->addTab(hulls, uiText("四视图"));
@@ -466,6 +409,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     layers_->onVisibilityPreview=[this]{
         const auto changes=layers_->projectedVisibilityChanges();
         for(auto* view:views_)view->setLayerVisibilityPreview(changes);
+        if(stationCanvas_)stationCanvas_->setLayerVisibilityPreview(changes);
     };
     layers_->onMismatch=[this]{session_.dropQueuedLayerCommands();};
     layers_->onDeleteLayer=[this](fs::EntityId id){deleteLayer(id);};
@@ -473,6 +417,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     layers_->onControlNetChanged=[this](fs::EntityId id,bool show){
         if(show)hiddenControlLayers_.remove(id);else hiddenControlLayers_.insert(id);
         for(auto* view:views_)view->setHiddenControlLayers(hiddenControlLayers_);
+        if(stationCanvas_)stationCanvas_->setHiddenControlLayers(hiddenControlLayers_);
         selectPoints(views_[0]->selectedPoints());
     };
     auto* split = new QSplitter; split->addWidget(tabs_); split->addWidget(side);
@@ -502,7 +447,10 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     };
     session_.onStateChanged = [this] {
         if(!suspendedExitUi_)updateState();
-        if(!session_.busy())for(auto* view:views_)view->resumePointNudge();
+        if(!session_.busy()){
+            for(auto* view:views_)view->resumePointNudge();
+            if(stationCanvas_)stationCanvas_->resumePointNudge();
+        }
         if(!session_.busy()&&(documentExit_==DocumentExit::Save||documentExit_==DocumentExit::Discard))
             QTimer::singleShot(0,this,&MainWindow::continueDocumentExit);
     };
@@ -513,6 +461,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         sectionPreview->hold();
         releasedCurvePositions_.clear();
         for(auto* view:views_){view->cancelPointNudge();view->setPendingPointMoves({});view->setMoveSectionPreview({});}
+        if(stationCanvas_){stationCanvas_->cancelPointNudge();stationCanvas_->setPendingPointMoves({});stationCanvas_->setMoveSectionPreview({});}
         followPointPopup();
         const bool restoreUndoPopup=placementUndos_&&pointPopup_&&pointPopup_->property("placement_undo_hidden").toBool()&&pointPopup_->pointId()==selected_;
         placedTail_.clear();placementUndos_=0;placementUndoRunning_=false;
@@ -574,6 +523,102 @@ QJsonObject MainWindow::dragPreparationState() const {
     const auto* preview=dynamic_cast<MoveSectionPreview*>(findChild<QObject*>("move_section_preview"));
     return preview?preview->preparation():QJsonObject{};
 }
+void MainWindow::configureEditableView(HullView* view,MoveSectionPreview* sectionPreview){
+    view->onSelectionChanged = [this,view](QSet<fs::EntityId> ids) {
+        repeatOpensProperties_=selectedPointView_==view && pointPopup_ && pointPopup_->isVisible();
+        if(!repeatOpensProperties_)pointPropertiesPage_=false;
+        if(selectionKind_!=HullEntity::Point){selectionKind_=HullEntity::Point;entitySelection_.clear();for(auto* canvas:views_)canvas->setSelectedEntities({});}
+        selectPoints(std::move(ids),view);
+    };
+    view->onRepeatPointClick=[this,view](fs::EntityId id){
+        if(!repeatOpensProperties_||id!=selected_||selectionKind_!=HullEntity::Point||session_.busy())return;
+        pointPropertiesPage_=!pointPropertiesPage_;showPointPopup(view,id);
+    };
+    view->onTransformPreview=[this,view,sectionPreview](const QVector<fs::PointMove>& points){
+        const QString path=QFileInfo(session_.modelPath()).dir().filePath("native-input.json");
+        const bool measure=property("measure_drag_preview").toBool();
+        if(view==stationCanvas_){
+            if(const auto* row=stationTable_->item(stationTable_->currentRow(),0))
+                sectionPreview->request(path,view->snapshot(),points,1,row->data(Qt::UserRole).toDouble(),
+                                        false,{},measure,!view->keyboardPointMove(),row->data(Qt::UserRole+1).toInt());
+            return;
+        }
+        const auto p=view->pointMoveAnchor();const auto projection=view->projection();
+        const int kind=projection==HullProjection::Profile?2:projection==HullProjection::Plan?3:1;
+        sectionPreview->request(path,view->snapshot(),points,kind,kind==2?p.y:kind==3?p.z:p.x,
+                                view->axisPointMove(),view->selectedPoints(),measure,!view->keyboardPointMove());
+        const bool deferPaint=!view->keyboardPointMove();
+        for(auto* other:views_)if(other&&other!=view)other->setPendingPointMoves(points,deferPaint);
+        if(stationCanvas_&&stationCanvas_!=view&&stationEditor_->isVisible())stationCanvas_->setPendingPointMoves(points);
+    };
+    view->onDragRasterTargetChanged=[this,view,sectionPreview]{
+        if(view!=stationCanvas_)sectionPreview->originalTargetChanged();
+    };
+    view->onPointMovePreviewChanged=[this]{followPointPopup();};
+    view->canSubmitPointNudge=[this]{return session_.ready()&&!session_.busy()&&documentExit_==DocumentExit::None;};
+    view->onPointNudgeStepChanged=[this](double metres){
+        for(auto* canvas:views_)canvas->setPointNudgeStep(metres);
+        if(stationCanvas_)stationCanvas_->setPointNudgeStep(metres);
+        if(!preferencesStore_)return;
+        QSettings settings(preferencesStore_->filename()+".views.ini",QSettings::IniFormat);
+        settings.setValue("modeling/nudge_step_metres",metres);
+        settings.sync();
+        if(settings.status()!=QSettings::NoError)
+            showStatusMessage(uiText("无法保存微调步长。"),StudioMessageRole::Warning);
+    };
+    view->pointNudgeObstruction=[this,view]{
+        return pointPopup_&&pointPopup_->isVisible()&&pointPopup_->window()==view->window()
+            ?QRect(view->mapFromGlobal(pointPopup_->mapToGlobal(QPoint())),pointPopup_->size()):QRect{};
+    };
+    view->onPointsMoved = [this,view,sectionPreview](QVector<fs::PointMove> moves) {
+        if(session_.busy()||!session_.ready()||!view->snapshot()||view->snapshot()->documentId!=session_.model()->documentId ||
+           view->snapshot()->revision!=session_.model()->revision){
+            sectionPreview->hold();
+            for(auto* canvas:views_){canvas->setPendingPointMoves({});canvas->setMoveSectionPreview({});}
+            if(stationCanvas_){stationCanvas_->setPendingPointMoves({});stationCanvas_->setMoveSectionPreview({});}
+            followPointPopup();
+            return;
+        }
+        // Drop the gesture overlay now; ignore any in-flight preview for this gesture.
+        sectionPreview->hold();
+        for(auto* canvas:views_){canvas->retainReleasedCreases();canvas->setDragSectionComparison({});}
+        // Keep the released control net on screen while the worker rebuilds the hull.
+        for(const auto& move:moves)releasedCurvePositions_.insert(move.id,move.position);
+        for(auto* canvas:views_)canvas->setPendingPointMoves(moves);
+        if(stationCanvas_){stationCanvas_->setPendingPointMoves(moves);stationCanvas_->setMoveSectionPreview({});}
+        followPointPopup();
+        if(!session_.movePoints(moves)){
+            sectionPreview->hold();
+            releasedCurvePositions_.clear();
+            for(auto* canvas:views_){canvas->setPendingPointMoves({});canvas->setMoveSectionPreview({});}
+            if(stationCanvas_)stationCanvas_->setPendingPointMoves({});
+            followPointPopup();
+        }
+    };
+    view->onEditRejected = [this](const QString& message) { showStatusMessage(message,StudioMessageRole::Warning); };
+    view->onRepeatEntityClick=[this,view](HullEntity kind,fs::EntityId id,QPoint at){showEntityPopup(view,kind,id,at);};
+    view->onEntitySelectionChanged=[this](HullEntity kind,QSet<fs::EntityId> ids){selectEntities(kind,std::move(ids));};
+    view->onBackgroundAction=[this,view](const QString& operation,QPointF position){backgroundAction(view,operation,position);};
+    view->onBackgroundChanged=[this,view](const QJsonObject& changes){
+        if(view->snapshot()==session_.model()&&session_.ready()&&!session_.busy())session_.editBackground(view->backgroundView(),"update",{{"changes",changes}});
+    };
+    view->onFlowPlacementEnded=[this]{endFlowline();};
+    view->onPointPlacementEnded=[this]{endPointPlacement();};
+    view->onPointCreationRequested=[this,view](fs::Vec3 p){
+        if(placementUndos_||!session_.ready())return;
+        if(session_.busy()){
+            if(submittingPlacement_ && placementSource_ && placementSource_->documentId==session_.model()->documentId){waitingPlacements_.append({view,p});updatePlacementPreview();}
+            return;
+        }
+        submitPlacement(view,p);
+    };
+    view->onViewAction=[this,view](const QString& action){viewAction(view,action);};
+    view->onViewSettingsChanged=[this,view](const QString&){refreshLightDialog(view);};
+    if(view->projection()==HullProjection::Perspective)
+        view->onOrbitGestureCompleted=[this]{finishRotationGuide(true);};
+    view->onFlowRequested=[this](int projection,QPointF source){session_.editAuxiliary("create_flow",{{"view",projection},{"source",QJsonArray{source.x(),source.y()}}});};
+}
+
 void MainWindow::updateModel() {
     const auto changed=coordinatesChanged_;
     const std::array<double,3> draft{coordinates_[0]->value(),coordinates_[1]->value(),coordinates_[2]->value()};
@@ -599,6 +644,9 @@ void MainWindow::updateModel() {
         }
     }
     if (fresh) {loadDisplayDefaults();selection_.clear();selectionOrder_.clear();pointSelectionHasBatchOrder_=false;hiddenControlLayers_.clear();endFlowline();endPointPlacement();clearDisplayChanges();}
+    // The committed import enables reference curves in this document. A restored
+    // local setting must not mask that change, and its stored value stays intact.
+    if(session_.publishingReferenceCurveImport()&&model->showMarkers)restoredDisplay_.remove("show_markers");
     const auto presentation=displayModel();
     layers_->setSnapshot(model,session_.historyStates(),session_.layerIdHighWater());
     const auto changes=layers_->projectedVisibilityChanges();
@@ -643,6 +691,7 @@ void MainWindow::updateModel() {
     if(linesDialog_->isVisible())linesLayers_->setModel(model);
     shownDocument_ = model->documentId; shownUnits_ = model->units;
     if(sections_)sections_->setSnapshot(model,session_.historyStates());
+    if(stationEditor_&&stationEditor_->isVisible())refreshStationEditor();
     selectPoints(selection_);
     if(createdPoint&&pendingPointView_){selectedPointView_.clear();if(!placementUndos_&&waitingPlacements_.isEmpty()&&pendingPointView_->pointPlacement()){selectedPointView_=pendingPointView_;showPointPopup(pendingPointView_,createdPoint);}pendingPointView_.clear();}
     else followPointPopup();
@@ -652,6 +701,7 @@ void MainWindow::updateModel() {
     if(startCurveMotion)curveEditMotion_->start();
 }
 void MainWindow::updateState() {
+    if(auto* replay=findChild<QPushButton*>("TutorialRotationGuide"))replay->setEnabled(session_.ready());
     save_->setProperty("studio_opens_dialog",session_.sourcePath().isEmpty());
     for (auto* action : findChildren<QAction*>()) {
         if (action->property("file_operation") == "resume_current") {
@@ -719,6 +769,7 @@ void MainWindow::updateState() {
         lock_->setEnabled(pointSelection&&limits.found>limits.lockedCount);
         unlock_->setEnabled(pointSelection&&limits.locked);
     }
+    updateStationEditorActions();
     updateDocumentTitle();
     if (session_.busy()) statusBar()->showMessage(uiText(session_.model() ? "正在更新模型…" : "正在打开船模…"));
 }
@@ -775,6 +826,7 @@ void MainWindow::selectPoints(QSet<fs::EntityId> ids,HullView* source) {
     if(old!=selected_||!selected_)pointPropertiesPage_=false;
     if(!selected_){selectedPointView_.clear();if(pointPopup_)pointPopup_->hide();}
     for (auto* view : views_) view->setSelectedPoints(selection_);
+    if(stationCanvas_&&stationEditor_->isVisible())stationCanvas_->setSelectedPoints(selection_);
     if(auto* preview=dynamic_cast<MoveSectionPreview*>(findChild<QObject*>("move_section_preview")))
         preview->setOriginalSelection(selection_);
     updateCoordinates(); updateState();
@@ -995,6 +1047,10 @@ void MainWindow::updatePlacementPreview(){
     QSet<fs::EntityId> hidden;for(int i=0;i<std::min<int>(placementUndos_-omit,placedTail_.size());++i)hidden.insert(placedTail_.at(placedTail_.size()-1-i));
     if(pointPopup_&&pointPopup_->isVisible()&&hidden.contains(pointPopup_->pointId())){pointPopup_->setProperty("placement_undo_hidden",true);pointPopup_->hide();}
     for(auto *view:views_)if(view){view->setPlacementUndoPreview(hidden);view->setPendingPlacements(points);}
+    if(stationCanvas_){
+        stationCanvas_->setPlacementUndoPreview(hidden);
+        stationCanvas_->setPendingPlacements(points);
+    }
 }
 void MainWindow::operationCompleted(const QString& method) {
     if(method=="modeling"){
@@ -1029,6 +1085,9 @@ void MainWindow::operationCompleted(const QString& method) {
     if((method=="load"||method=="recover")&&startupRestoreNotice_)startupRestoreNotice_->dismiss();
     restoringFile_.clear();
     updateState();
+    if(method=="load"&&!session_.sourcePath().isEmpty()&&
+       ((!workflow_&&!startupProbe_)||property("observe_rotation_guide").toBool()))
+        requestRotationGuide(false);
     if(method=="save"){
         for(const auto& task:calculationWindows_){
             const auto key=calculationInputKey(*task);

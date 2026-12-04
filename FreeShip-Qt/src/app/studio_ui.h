@@ -81,7 +81,7 @@ private:
     QTimer* closeMenuTimer_;
     QPoint lastMenuPointer_;
     bool hasMenuPointer_=false,keepMenuRelease_=false;
-    QPointer<QToolButton> pendingMenuButton_,openMenuButton_,hoveredMenuButton_;
+    QPointer<QToolButton> pendingMenuButton_,openMenuButton_,hoveredMenuButton_,pressedDirectButton_;
     QPointer<QMenu> openMenu_;
     int iconSize_=20;
     int startupLayoutWidth_=0;

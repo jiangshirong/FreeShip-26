@@ -2,6 +2,7 @@
 #include "studio_ui.h"
 #include "main_window.h"
 #include "plates_dialog.h"
+#include <QPainterPath>
 #include "pdf_preview_probe.h"
 #include "studio_automatic_number.h"
 #include <QSpinBox>
@@ -387,12 +388,24 @@ void MainWindow::platesStep(const QString& operation){
                     const QPointF center=item->mapToScene(localCenter);
                     const auto offset=plate.offset;
                     auto* presets=platesDialog_->rotationPresets_;
+                    sheet->viewport()->grab();
+                    const auto originalName=platesDialog_->namePlacements_.value(row);
+                    bool nameClearDuringDrag=true,nameLeaderFollowsPlate=false;
                     workflowCase("assembly.presets-initially-hidden",presets->isHidden());
                     auto dragSide=[&](int side){
                         const QPoint start=sheet->mapFromScene(item->mapToScene(localCenter+QPointF(side*plate.bounds.width()*.20,0)));
                         const QPoint finish=start+QPoint(0,18);
                         sendMouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::ControlModifier);
                         sendMouse(QEvent::MouseMove,finish,Qt::LeftButton,Qt::ControlModifier);
+                        const auto frame=sheet->viewport()->grab();
+                        const auto name=platesDialog_->namePlacements_.value(row);
+                        QPainterPath box;box.addRect(name.rect);
+                        const auto screen=item->deviceTransform(sheet->viewportTransform());
+                        nameClearDuringDrag&=!name.rect.isEmpty()&&!name.backed&&
+                            !item->shape().intersects(screen.inverted().map(box));
+                        nameLeaderFollowsPlate|=!originalName.rect.isEmpty()&&
+                            QLineF(name.leader,originalName.leader).length()>1;
+                        if(side>0)frame.save(workflowOutput_+"/views/rotation-name.png");
                         sendMouse(QEvent::MouseButtonRelease,finish,Qt::NoButton,Qt::ControlModifier);
                         return plate.rotation-angle;
                     };
@@ -400,6 +413,7 @@ void MainWindow::platesStep(const QString& operation){
                     plate.rotation=angle;platesDialog_->placePlate(row);
                     const auto rightAngle=dragSide(1);
                     workflowCase("assembly.ctrl-rotate-opposite-sides",leftAngle>0&&rightAngle<0);
+                    workflowCase("assembly.name-avoids-rotating-plate",nameClearDuringDrag&&nameLeaderFollowsPlate);
                     workflowCase("assembly.ctrl-rotate-fixed-center",QLineF(item->mapToScene(localCenter),center).length()<1e-8&&plate.offset==offset);
                     const auto rotated=plate.rotation;
                     bool exact=presets->isVisibleTo(platesDialog_);
@@ -661,6 +675,27 @@ void MainWindow::platesStep(const QString& operation){
                 QElapsedTimer wait;wait.start();
                 while(buttons&&!buttons->button(QDialogButtonBox::Ok)->isEnabled()&&wait.elapsed()<3000)waitForPdfPreview(10);
                 dialog->grab().save(workflowOutput_+"/plate-pdf-fit-settings.png");
+                const auto originalLanguage=uiLanguage();
+                const bool chineseLoaded=setUiLanguage("zh").isEmpty();
+                waitForPdfPreview(20);
+                const auto chinesePreview=preview->grab().toImage();
+                const bool englishLoaded=setUiLanguage("en").isEmpty();
+                waitForPdfPreview(20);
+                const auto switchedPreview=preview->grab().toImage();
+                const bool englishTitle=dialog->windowTitle()==QString(uiText("板材展开"))+" · PDF";
+                const bool keptFit=fit->isChecked()&&!a->isVisible()&&!b->isVisible()&&ratio&&ratio->isVisible();
+                dialog->grab().save(workflowOutput_+"/plate-pdf-after-language-switch.png");
+                fit->setChecked(false);
+                fit->setChecked(true);
+                waitForPdfPreview(350);
+                const auto freshEnglish=preview->grab().toImage();
+                workflowCase("plates.pdf-fit-preview-retranslated",
+                    chineseLoaded&&englishLoaded&&keptFit&&chinesePreview!=switchedPreview&&switchedPreview==freshEnglish);
+                workflowCase("plates.pdf-window-title-retranslated",englishTitle);
+                workflowCase("plates.pdf-export-after-language-switch",
+                    platesDialog_->exportFile(workflowOutput_+"/fit-after-language-switch.pdf","pdf").isEmpty());
+                setUiLanguage(originalLanguage);
+                waitForPdfPreview(20);
                 b->setValue(150.5);a->setValue(1.5);
                 workflowCase("plates.pdf-scale-preview-animates",observePdfPreviewMotion(dialog,[&]{fit->setChecked(false);}));
                 dialog->grab().save(workflowOutput_+"/plate-pdf-fixed-settings.png");

@@ -20,16 +20,18 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QSpinBox>
+#include <QStyleOptionViewItem>
 #include <QTableWidget>
 #include <QTabWidget>
 #include <QTimer>
 #include <QToolTip>
+#include <QRadioButton>
 #include <QToolButton>
 #include <QTransform>
 #ifdef Q_OS_WIN
@@ -187,10 +189,13 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
     if(auto* browse=dialog->findChild<QPushButton*>("ComparisonBrowse");browse&&!browse->isHidden())
         throw std::runtime_error("Unexpected model file picker in section comparison");
     const auto close=qScopeGuard([&]{dialog->close();editor.close();});
-    auto* stations=dialog->findChild<QComboBox*>("ComparisonStation");
+    auto* stations=dialog->findChild<QTableWidget*>("ComparisonStation");
+    auto* referenceStations=dialog->findChild<QTableWidget*>("ComparisonReferenceStation");
     auto* canvas=dialog->findChild<QWidget*>("ComparisonCanvas");
     auto* sources=dialog->findChild<QComboBox*>("ComparisonSource");
-    if(!stations||!canvas||!sources)throw std::runtime_error("Station comparison controls unavailable");
+    auto* modelSource=dialog->findChild<QRadioButton*>("ComparisonHullSource");
+    if(!stations||!referenceStations||!canvas||!sources||!modelSource)
+        throw std::runtime_error("Station comparison controls unavailable");
     const auto wait=[&](auto done){
         QElapsedTimer elapsed;
         elapsed.start();
@@ -203,23 +208,65 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
             turn.exec();
         }
     };
-    wait([&]{return sources->isEnabled();});
+    wait([&]{return stations->isEnabled();});
     if(cmd.contains("reference_tab")){
-        if(sources->count()!=2)throw std::runtime_error("Expected open reference tab");
-        sources->setCurrentIndex(1);
+        if(!modelSource->isEnabled()||sources->count()!=1)throw std::runtime_error("Expected open reference tab");
+        modelSource->click();
     }
-    const int row=stations->findData(cmd["station_index"].toInt(-1));
+    const auto rowById=[](QTableWidget& table,int id){
+        for(int i=0;i<table.rowCount();++i)if(table.item(i,0)->data(Qt::UserRole).toInt()==id)return i;
+        return -1;
+    };
+    const int row=rowById(*stations,cmd["station_index"].toInt(-1));
     if(row<0)throw std::runtime_error("Requested comparison station unavailable");
-    stations->setCurrentIndex(row);
-    wait([&]{return canvas->property("ready").toBool();});
-    QJsonObject evidence{{"station_index",stations->currentData().toInt()}};
-    QJsonArray visibleStations;
-    for(int i=0;i<stations->count();++i)visibleStations.append(stations->itemData(i).toInt());
+    const double x=stations->item(row,0)->data(Qt::UserRole+1).toDouble();
+    wait([&]{return referenceStations->rowCount()>0;});
+    const auto refX=cmd["reference_x_mm"].toDouble(x);
+    int referenceRow=rowById(*referenceStations,cmd["reference_station_index"].toInt(-1));
+    if(referenceRow<0&&!cmd.contains("reference_station_index")){
+        for(int i=0;i<referenceStations->rowCount();++i)
+            if(std::abs(referenceStations->item(i,0)->data(Qt::UserRole+1).toDouble()-refX)<.1){referenceRow=i;break;}
+    }
+    if(referenceRow<0)throw std::runtime_error("Requested reference station unavailable");
+    referenceStations->setCurrentCell(referenceRow,0);
+    stations->setCurrentCell(row,0);
+    const auto drawn=[&]{
+        return canvas->property("ready").toBool() ||
+            (cmd["allow_unpaired"].toBool()&&canvas->property("referenceContourCount").toInt()>0&&
+             canvas->property("hullContourCount").toInt()>0);
+    };
+    wait(drawn);
+    const auto current=[](const QTableWidget* table){return table->item(table->currentRow(),0);};
+    QJsonObject evidence{{"station_index",current(stations)->data(Qt::UserRole).toInt()},
+        {"station_x_mm",x},{"reference_station_index",current(referenceStations)->data(Qt::UserRole).toInt()},
+        {"reference_x_mm",current(referenceStations)->data(Qt::UserRole+1).toDouble()},
+        {"reference_selection_preserved",referenceStations->currentRow()==referenceRow},
+        {"contours_drawn",canvas->property("referenceContourCount").toInt()>0&&canvas->property("hullContourCount").toInt()>0}};
+    QJsonArray visibleStations,referencePositions;
+    for(int i=0;i<stations->rowCount();++i)visibleStations.append(stations->item(i,0)->data(Qt::UserRole).toInt());
+    for(int i=0;i<referenceStations->rowCount();++i)referencePositions.append(referenceStations->item(i,0)->data(Qt::UserRole+1).toDouble());
+    const auto tableEvidence=[](const QTableWidget* table){
+        QJsonArray headers,rows;
+        for(int column=0;column<table->columnCount();++column)headers.append(table->horizontalHeaderItem(column)->text());
+        for(int row=0;row<table->rowCount();++row)rows.append(QJsonObject{{"number",table->item(row,0)->text()},
+            {"x",table->item(row,1)->text()},{"x_mm",table->item(row,0)->data(Qt::UserRole+1).toDouble()}});
+        return QJsonObject{{"headers",headers},{"rows",rows},
+            {"columns_width",table->horizontalHeader()->length()},{"viewport_width",table->viewport()->width()},
+            {"caption_width",table->fontMetrics().horizontalAdvance(table->accessibleName())},
+            {"vertical_scroll",table->verticalScrollBar()->maximum()>0},
+            {"horizontal_scroll",table->horizontalScrollBar()->maximum()>0}};
+    };
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    evidence["hull_table"]=tableEvidence(stations);
+    evidence["reference_table"]=tableEvidence(referenceStations);
+    canvas->grab();
+    evidence["legend"]=QJsonArray::fromStringList(canvas->property("legendLabels").toStringList());
     evidence["available_stations"]=visibleStations;
+    evidence["available_reference_x_mm"]=referencePositions;
     for(const char* key:{"maximumMm","referenceYmm","referenceZmm","modelYmm","modelZmm"}){
         const auto value=canvas->property(key);
-        if(!value.isValid())throw std::runtime_error("Station comparison metric missing");
-        evidence[key]=value.toDouble();
+        if(value.isValid())evidence[key]=value.toDouble();
+        else if(!cmd["allow_unpaired"].toBool())throw std::runtime_error("Station comparison metric missing");
     }
     if(cmd["check_interaction"].toBool()){
         auto view=canvas->grab();
@@ -270,6 +317,15 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
         if(!dialog->grab().save(path))throw std::runtime_error("Cannot save comparison view");
         evidence["image"]=path;
     }
+    if(cmd["compact_layout"].toBool()){
+        const auto normal=dialog->size();
+        dialog->resize(normal.width(),dialog->minimumSizeHint().height());
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        evidence["short_hull_table"]=tableEvidence(stations);
+        evidence["short_reference_table"]=tableEvidence(referenceStations);
+        dialog->resize(normal);
+    }
     if(editCurrent){
         const auto previous=canvas->property("comparison_revision").toULongLong();
         const bool nonModal=dialog->isVisible()&&!dialog->isModal()&&!QApplication::activeModalWidget();
@@ -277,7 +333,8 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
         wait([&]{return canvas->property("comparison_revision").toULongLong()>previous&&canvas->property("ready").toBool();});
         evidence["live_update"]=QJsonObject{{"nonmodal",nonModal&&dialog->isVisible()},
             {"before",evidence["maximumMm"]},{"after",canvas->property("maximumMm").toDouble()},
-            {"same_station",evidence["station_index"].toInt()==stations->currentData().toInt()}};
+            {"same_station",evidence["station_index"].toInt()==current(stations)->data(Qt::UserRole).toInt()&&
+                            evidence["reference_x_mm"].toDouble()==current(referenceStations)->data(Qt::UserRole+1).toDouble()}};
     }
     return evidence;
 }
@@ -308,13 +365,17 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
     if(cmd["measure_station_shell"].toBool())dialog->setProperty("measure_station_shell",true);
     dialog->findChild<QComboBox*>("FrameContourType")->setCurrentIndex(cmd.contains("kit")?2:cmd["thickness"].toDouble()>0?1:0);
     QJsonObject evidence;
+    auto* list=dialog->findChild<QTableWidget*>("FrameStations");
+    if(!list)throw std::runtime_error("Missing section station table");
+    if(cmd["uncheck_all"].toBool()){
+        for(int row=0;row<list->rowCount();++row)list->item(row,0)->setCheckState(Qt::Unchecked);
+    }
     if(cmd["exercise_check_sweep"].toBool()){
-        auto* list=dialog->findChild<QListWidget*>("FrameStations");
-        if(!list||list->count()<3||!list->isVisibleTo(dialog))throw std::runtime_error("Missing checkable stations");
+        if(list->rowCount()<3||!list->isVisibleTo(dialog))throw std::runtime_error("Missing checkable stations");
         auto* viewport=list->viewport();
         const auto states=[list]{
             QJsonArray values;
-            for(int row=0;row<list->count();++row)values.append(list->item(row)->checkState()==Qt::Checked);
+            for(int row=0;row<list->rowCount();++row)values.append(list->item(row,0)->checkState()==Qt::Checked);
             return values;
         };
         const auto mouse=[viewport](QEvent::Type type,QPoint at){
@@ -323,9 +384,14 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
                 type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
             QApplication::sendEvent(viewport,&event);
         };
-        const int checkX=list->style()->pixelMetric(QStyle::PM_IndicatorWidth,nullptr,list)/2+3;
-        const QPoint first(checkX,list->visualItemRect(list->item(0)).center().y());
-        const QPoint third(checkX,list->visualItemRect(list->item(2)).center().y());
+        const auto indicator=[list](int row){
+            const auto* item=list->item(row,0);
+            QStyleOptionViewItem option;
+            option.initFrom(list);option.widget=list;option.rect=list->visualItemRect(item);
+            option.features=QStyleOptionViewItem::HasCheckIndicator;option.checkState=item->checkState();
+            return list->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,list).center();
+        };
+        const QPoint first=indicator(0),third=indicator(2);
         const auto sweep=[&]{
             mouse(QEvent::MouseButtonPress,first);
             mouse(QEvent::MouseMove,third);
@@ -474,33 +540,81 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
         observe("cap-on",[&]{cap->setChecked(true);});
         evidence["preview_motion"]=edits;
     }
-    auto* list=dialog->findChild<QListWidget*>("FrameStations");
     QJsonArray selected;
-    for(int i=0;i<list->count();++i) if(list->item(i)->checkState()==Qt::Checked) selected.append(list->item(i)->data(Qt::UserRole).toInt());
+    for(int row=0;row<list->rowCount();++row) if(list->item(row,0)->checkState()==Qt::Checked)
+        selected.append(list->item(row,0)->data(Qt::UserRole).toInt());
     evidence["indices"]=selected;
+    if(list->isVisibleTo(dialog)){
+        QJsonArray headers,positions;
+        for(int column=0;column<list->columnCount();++column)headers.append(list->horizontalHeaderItem(column)->text());
+        for(int row=0;row<list->rowCount();++row)positions.append(list->item(row,1)->text());
+        evidence["station_headers"]=headers;evidence["station_positions"]=positions;
+        if(cmd["capture_station_status"].toBool()){
+            bool numbersFit=list->rowCount()>0;
+            for(int row=0;row<list->rowCount();++row){
+                const auto* item=list->item(row,0);
+                QStyleOptionViewItem option;
+                option.initFrom(list);option.widget=list;option.rect=list->visualItemRect(item);
+                option.font=list->font();option.fontMetrics=QFontMetrics(option.font);
+                option.features=QStyleOptionViewItem::HasCheckIndicator|QStyleOptionViewItem::HasDisplay;
+                option.checkState=item->checkState();option.text=item->text();
+                const auto indicator=list->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&option,list);
+                const int remaining=option.rect.right()-indicator.right();
+                numbersFit=numbersFit&&remaining>=option.fontMetrics.horizontalAdvance(option.text)+6;
+            }
+            evidence["station_numbers_fit"]=numbersFit;
+        }
+    }
     const auto name=cmd["label"].toString();
     evidence["message"]=status()->text();
     const bool enabled=dialog->findChild<QAbstractButton*>("FrameDxf")->isEnabled();evidence["export_enabled"]=enabled;
     evidence["pdf_enabled"]=dialog->findChild<QAbstractButton*>("FramePdf")->isEnabled();
-    if(cmd["capture_warning"].toBool()){
+    if(cmd["invalid"].toBool()||cmd["capture_warning"].toBool()||cmd["capture_station_status"].toBool()){
         const auto mode=dialog->findChild<QComboBox*>("FrameContourType")->currentIndex();
         auto* grid=dialog->findChild<QTableWidget*>(mode==2?"KitStations":"MouldStations");
         QJsonArray states;
-        if(grid&&grid->isVisibleTo(dialog))for(int row=0;row<grid->rowCount();++row){
-            auto* cell=grid->item(row,2);
-            const auto reason=cell->toolTip();
+        const auto record=[&](QAbstractItemView* view,int number,const QIcon& icon,
+                              const QString& reason,const QRect& itemRect){
             QString hover;
-            if(!reason.isEmpty()){
-                const auto point=grid->visualItemRect(cell).center();
-                QHelpEvent help(QEvent::ToolTip,point,grid->viewport()->mapToGlobal(point));
-                QApplication::sendEvent(grid->viewport(),&help);
+            if(cmd["capture_warning"].toBool()&&!reason.isEmpty()){
+                const auto point=itemRect.center();
+                QHelpEvent help(QEvent::ToolTip,point,view->viewport()->mapToGlobal(point));
+                QApplication::sendEvent(view->viewport(),&help);
                 hover=QToolTip::isVisible()?QToolTip::text():QString{};
                 QToolTip::hideText();
             }
-            states.append(QJsonObject{{"number",grid->item(row,0)->text().toInt()},
-                {"warning",!cell->icon().isNull()},{"reason",reason},{"hover",hover}});
+            const bool passed=!icon.isNull()&&reason.isEmpty();
+            int greenPixels=0;
+            if(passed){
+                const auto image=icon.pixmap(18,18).toImage();
+                for(int y=0;y<image.height();++y)for(int x=0;x<image.width();++x){
+                    const auto color=image.pixelColor(x,y);
+                    if(color.alpha()>160&&color.green()>color.red()+25&&color.green()<160)++greenPixels;
+                }
+            }
+            states.append(QJsonObject{{"number",number},{"warning",!icon.isNull()&&!reason.isEmpty()},
+                {"passed",passed},{"green_pixels",greenPixels},
+                {"reason",reason},{"hover",hover}});
+        };
+        if(mode==0){
+            for(int row=0;row<list->rowCount();++row){
+                const auto* status=list->item(row,2);
+                const int number=list->item(row,0)->data(Qt::UserRole).toInt()+1;
+                record(list,number,status->icon(),status->toolTip(),list->visualItemRect(status));
+            }
+        }else if(grid&&grid->isVisibleTo(dialog)){
+            for(int row=0;row<grid->rowCount();++row){
+                const auto* cell=grid->item(row,2);
+                record(grid,grid->item(row,0)->text().toInt(),cell->icon(),cell->toolTip(),grid->visualItemRect(cell));
+            }
         }
         evidence["station_status"]=states;
+    }
+    if(cmd["capture_station_status"].toBool()){
+        const auto path=folder+'/'+name+"-status.png";
+        evidence["station_status_image"]=dialog->grab().save(path)?path:QString{};
+    }
+    if(cmd["capture_warning"].toBool()){
         auto* preview=dialog->findChild<QWidget*>("StationTemplatePreview");
         const auto image=preview->grab().toImage();
         int diagnosticPixels=0,outlinePixels=0;

@@ -53,7 +53,18 @@ QJsonObject catalog(const QString& id,QString* error,const QString& directory = 
 }
 QString lookup(const QString& source){
     static const QString winding=QStringLiteral("截面方向不一致，请检查参与静水力计算的面朝向。");
-    if(source.startsWith(winding+QStringLiteral(" X=")))return lookup(winding)+source.mid(winding.size());
+    if(source.startsWith(winding+QStringLiteral(" X="))){
+        static const QRegularExpression location(QStringLiteral(" X=([-+0-9.eE]+ m) "));
+        auto details=source.mid(winding.size());
+        details.replace(location,QStringLiteral(" · ")+lookup(QStringLiteral("横剖站位置 %1")).arg(QStringLiteral("\\1"))+QStringLiteral(" "));
+        return lookup(winding)+details;
+    }
+    const auto stationPrefix=QStringLiteral("横剖站 X=");
+    if(source.startsWith(stationPrefix)){
+        const int separator=source.indexOf(u'：',stationPrefix.size());
+        if(separator>0)return lookup(QStringLiteral("横剖站位置 %1：%2")).arg(
+            source.mid(stationPrefix.size(),separator-stationPrefix.size()),lookup(source.mid(separator+1)));
+    }
     const auto split=source.indexOf(QChar(4));
     const auto plain=split<0?source:source.mid(split+1);
     // Units are scientific notation, not translated UI vocabulary. This also

@@ -7,6 +7,7 @@
 #include "studio_ui.h"
 #include "studio_flow_layout.h"
 #include "studio_block_button.h"
+#include "studio_table.h"
 #include "ui_language.h"
 #include <QComboBox>
 #include <QFile>
@@ -17,12 +18,16 @@
 #include <QPushButton>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPromise>
+#include <QRadioButton>
+#include <QScrollBar>
 #include <QSignalBlocker>
+#include <QTableWidget>
 #include <QThreadPool>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -84,6 +89,34 @@ void runGeometry(QObject* owner,Work work,Done done) {
     });
 }
 const QColor modelColor(29,75,105), referenceColor(0,131,110), gapColor(179,73,20);
+
+QString stationUnit(bool imperial){return imperial?QStringLiteral("ft"):QStringLiteral("m");}
+void setStationHeaders(QTableWidget& table,bool imperial){
+    table.setHorizontalHeaderLabels({uiText("序号"),QStringLiteral("X (%1)").arg(stationUnit(imperial))});
+}
+void appendStation(QTableWidget& table,int id,double xMm,bool imperial){
+    const int row=table.rowCount();
+    table.insertRow(row);
+    auto* number=new QTableWidgetItem(QString::number(id+1));
+    number->setData(Qt::UserRole,id);
+    number->setData(Qt::UserRole+1,xMm);
+    table.setItem(row,0,number);
+    auto* coordinate=new QTableWidgetItem(QString::number(xMm/(imperial?304.8:1000.),'f',3));
+    coordinate->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    table.setItem(row,1,coordinate);
+}
+const QTableWidgetItem* selectedStation(const QTableWidget& table){
+    return table.item(table.currentRow(),0);
+}
+int stationAtX(const QTableWidget& table,double x){
+    int row=-1;
+    double best=fs::stationMatchToleranceMm;
+    for(int i=0;i<table.rowCount();++i){
+        const double distance=std::abs(table.item(i,0)->data(Qt::UserRole+1).toDouble()-x);
+        if(distance<=best){best=distance;row=i;}
+    }
+    return row;
+}
 }
 
 class ComparisonCanvas final : public QWidget {
@@ -95,6 +128,8 @@ public:
         clearHover();
         labelBox_={};
         data=std::move(next);
+        setProperty("referenceContourCount",data.reference.size());
+        setProperty("hullContourCount",data.model.size());
         const auto* d=data.pairing?&data.pairing->maximum:nullptr;
         setProperty("ready",d!=nullptr);
         setProperty("maximumMm",d?QVariant(d->maximumMm):QVariant());
@@ -145,21 +180,25 @@ protected:
     void resizeEvent(QResizeEvent* event) override {clearHover();QWidget::resizeEvent(event);}
     void paintEvent(QPaintEvent*) override{
         QPainter p(this);p.fillRect(rect(),Qt::white);p.setRenderHint(QPainter::Antialiasing);
-        int legendX=12;
+        const auto labels=legendLabels();
+        setProperty("legendLabels",labels);
+        int legendX=12,legendY=9+fontMetrics().height()/2;
         const auto legend=[&](QColor color,Qt::PenStyle style,const QString& text){
-            const int y=9+fontMetrics().height()/2;
-            p.setPen(QPen(color,2,style));p.drawLine(legendX,y,legendX+25,y);
-            p.setPen(QColor(39,54,63));p.drawText(legendX+31,y+(fontMetrics().ascent()-fontMetrics().descent())/2,text);
+            const auto visible=fontMetrics().elidedText(text,Qt::ElideRight,width()-legendX-43);
+            p.setPen(QPen(color,2,style));p.drawLine(legendX,legendY,legendX+25,legendY);
+            p.setPen(QColor(39,54,63));
+            p.drawText(legendX+31,legendY+(fontMetrics().ascent()-fontMetrics().descent())/2,visible);
             legendX+=44+fontMetrics().horizontalAdvance(text);
         };
-        legend(modelColor,Qt::SolidLine,uiText("船体横剖线"));
-        legend(referenceColor,Qt::DashLine,modelReference?uiText("参考船模"):uiText("参考曲线"));
+        legend(modelColor,Qt::SolidLine,labels[0]);
+        if(legendWraps(labels)){legendX=12;legendY+=fontMetrics().height()+6;}
+        legend(referenceColor,Qt::DashLine,labels[1]);
         if(data.reference.isEmpty())return;
         const QRectF area=plotArea();
         if(area.isEmpty())return;
         const auto plot=plotTransform();
         if(property("contourToCanvas").value<QTransform>()!=plot)setProperty("contourToCanvas",QVariant::fromValue(plot));
-        p.setClipRect(QRectF(rect()).adjusted(0,18+fontMetrics().height(),0,0));
+        p.setClipRect(QRectF(rect()).adjusted(0,18+legendHeight(),0,0));
         p.save();p.setWorldTransform(plot);
         auto draw=[&](const QVector<QPolygonF>& lines,QColor color,Qt::PenStyle style){
             QPen pen(color,2,style);pen.setCosmetic(true);p.setPen(pen);
@@ -200,12 +239,24 @@ protected:
         p.fillRect(box,Qt::white);p.drawText(box,Qt::AlignCenter,text);
     }
 private:
+    QStringList legendLabels() const{
+        if(modelReference)return {uiText("横剖线（当前船模）"),uiText("横剖线（参考船模）")};
+        return {uiText("横剖线","station_comparison_legend"),uiText("参考曲线")};
+    }
+    bool legendWraps(const QStringList& labels) const{
+        const auto metrics=fontMetrics();
+        return 99+metrics.horizontalAdvance(labels[0])+metrics.horizontalAdvance(labels[1])>width();
+    }
+    int legendHeight() const{
+        const int height=fontMetrics().height();
+        return height+(legendWraps(legendLabels())?height+6:0);
+    }
     QRectF labelBox(const QTransform& plot,QPointF r,QPointF m,const QString& text){
         if(!labelBox_.isEmpty()&&labelCanvasSize_==size()&&labelFont_==font()&&labelText_==text)return labelBox_;
         const QFontMetricsF metrics(font());
         const QSizeF size(metrics.horizontalAdvance(text)+10,metrics.height()+6);
         const auto anchor=(r+m)/2;
-        const auto labelArea=QRectF(rect()).adjusted(6,22+fontMetrics().height(),-6,-6);
+        const auto labelArea=QRectF(rect()).adjusted(6,22+legendHeight(),-6,-6);
         fs::presentation::LabelLayout placement;
         placement.begin(labelArea,0,false);
         for(const auto* paths:{&data.model,&data.reference})for(const auto& path:*paths)
@@ -223,7 +274,7 @@ private:
         return labelBox_;
     }
     QString maximumLabel() const {return QString(uiText("最大偏差 ≈ %1 mm")).arg(data.pairing->maximum.maximumMm,0,'f',2);}
-    QRectF plotArea() const {return QRectF(rect()).adjusted(15,26+fontMetrics().height(),-15,-35);}
+    QRectF plotArea() const {return QRectF(rect()).adjusted(15,26+legendHeight(),-15,-35);}
     QTransform plotTransform() const {
         const auto area=plotArea();
         const double scale=std::min(area.width()/std::max(.01,bounds_.width()),area.height()/std::max(.01,bounds_.height()));
@@ -256,9 +307,11 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
          preferredStation_(preferredStation),models_(std::move(sources)){
     setObjectName("StationComparison");setWindowTitle(compareModels?uiText("比较船模"):uiText("横剖线对照"));setStudioWindowIcon(this,"Sections");
     if(!compareModels)setProperty("studio_caption_maximize",true);
-    resize(compareModels?880:735,compareModels?650:515);
+    resize(compareModels?880:940,compareModels?650:540);
     auto* layout=new QVBoxLayout(this);
     auto* sourceBar=new QHBoxLayout;layout->addLayout(sourceBar);
+    QRadioButton* curveSource=nullptr;
+    QRadioButton* modelSource=nullptr;
     if(compareModels){
         auto* chipPanel=new QWidget;
         chipPanel->setObjectName("ComparisonSourceChips");
@@ -289,12 +342,27 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
         if(!models_.isEmpty())activeSource_=1;
         rebuildSourceChips();
     }else{
-        sourceBar->addWidget(new QLabel(uiText("对照来源")));
-        sources_=new QComboBox;sources_->setObjectName("ComparisonSource");sourceBar->addWidget(sources_,1);
-        sources_->addItem(uiText("参考曲线"));
+        curveSource=new QRadioButton(uiText("参考曲线"));
+        curveSource->setObjectName("ComparisonCurveSource");
+        curveSource->setChecked(true);
+        modelSource=new QRadioButton(uiText("参考船模"));
+        modelSource->setObjectName("ComparisonHullSource");
+        modelSource->setEnabled(!models_.isEmpty());
+        if(models_.isEmpty())modelSource->setToolTip(uiText("请先打开船模。"));
+        if(models_.size()==1){
+            const auto& name=models_.front().label;
+            modelSource->setText(modelSource->text()+" · "+modelSource->fontMetrics().elidedText(name,Qt::ElideMiddle,240));
+            modelSource->setToolTip(name);
+        }
+        sourceBar->addWidget(curveSource);
+        sourceBar->addWidget(modelSource);
+        sources_=new QComboBox;sources_->setObjectName("ComparisonSource");
+        sources_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        sources_->setMinimumContentsLength(16);
         for(const auto& source:models_)sources_->addItem(source.label);
-        sources_->setEnabled(false);
-        connect(sources_,&QComboBox::currentIndexChanged,this,&StationComparisonDialog::changeSource);
+        sources_->hide();
+        sourceBar->addWidget(sources_);
+        sourceBar->addStretch(1);
     }
     QTabWidget* tabs=nullptr;
     if(compareModels){
@@ -303,13 +371,58 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
         tabs->addTab(parameters_,uiText("船模参数"));
         auto* sectionPage=new QWidget;tabs->addTab(sectionPage,uiText("横剖线对照"));layout=new QVBoxLayout(sectionPage);
     }
-    auto* bar=new QHBoxLayout;layout->addLayout(bar);
-    bar->addWidget(new QLabel(uiText("横剖线")));station_=new QComboBox;station_->setObjectName("ComparisonStation");bar->addWidget(station_);
-    bar->addStretch();
-    canvas_=new ComparisonCanvas;canvas_->setObjectName("ComparisonCanvas");canvas_->setMinimumSize(300,190);layout->addWidget(canvas_,1);
+    auto* content=new QHBoxLayout;layout->addLayout(content,1);
+    if(compareModels){
+        auto* bar=new QHBoxLayout;layout->insertLayout(0,bar);
+        bar->addWidget(new QLabel(uiText("横剖线")));
+        station_=new QComboBox;station_->setObjectName("ComparisonStation");bar->addWidget(station_);
+        bar->addStretch();
+        connect(station_,&QComboBox::currentIndexChanged,this,[this]{if(station_->isEnabled())compareSelected();});
+    }else{
+        const auto addTable=[&](const char* name,QLabel* title){
+            auto* column=new QVBoxLayout;
+            auto* table=new QTableWidget(0,2);
+            table->setObjectName(name);
+            table->setAccessibleName(title->text());
+            table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            table->setSelectionBehavior(QAbstractItemView::SelectRows);
+            table->setSelectionMode(QAbstractItemView::SingleSelection);
+            table->verticalHeader()->hide();
+            setStationHeaders(*table,model->units=="imperial");
+            table->resizeColumnsToContents();
+            const auto adjustWidth=[table,title]{
+                const auto* scrollbar=table->verticalScrollBar();
+                const int scrollbarWidth=scrollbar->maximum()>0?scrollbar->sizeHint().width():0;
+                const int columnsWidth=table->horizontalHeader()->length();
+                table->setFixedWidth(std::max(title->sizeHint().width(),
+                                             columnsWidth+scrollbarWidth+2*table->frameWidth()+4));
+            };
+            connect(table->horizontalHeader(),&QHeaderView::sectionResized,table,adjustWidth);
+            connect(table->verticalScrollBar(),&QScrollBar::rangeChanged,table,adjustWidth);
+            adjustWidth();
+            configureStudioDataTable(table,true);
+            column->addWidget(title);column->addWidget(table,1);
+            content->addLayout(column);
+            connect(table,&QTableWidget::currentCellChanged,this,[this](int row,int,int previousRow,int){
+                if(row!=previousRow)compareSelected();
+            });
+            return table;
+        };
+        hullStations_=addTable("ComparisonStation",new QLabel(uiText("当前船模")));
+        referenceTitle_=new QLabel(uiText("参考曲线"));
+        referenceStations_=addTable("ComparisonReferenceStation",referenceTitle_);
+        connect(curveSource,&QRadioButton::toggled,this,[this](bool useCurves){
+            sources_->setVisible(!useCurves&&sources_->count()>1);
+            changeSource(useCurves?0:sources_->currentIndex()+1);
+        });
+        connect(sources_,&QComboBox::currentIndexChanged,this,[this,modelSource](int row){
+            if(modelSource->isChecked())changeSource(row+1);
+        });
+    }
+    canvas_=new ComparisonCanvas;canvas_->modelReference=compareModels;
+    canvas_->setObjectName("ComparisonCanvas");canvas_->setMinimumSize(300,190);content->addWidget(canvas_,compareModels?1:4);
     status_=new QLabel;status_->setWordWrap(true);status_->setTextInteractionFlags(Qt::TextSelectableByMouse);layout->addWidget(status_);
     if(tabs)connect(tabs,&QTabWidget::currentChanged,this,[this](int){compareSelected();});
-    connect(station_,&QComboBox::currentIndexChanged,this,[this]{if(station_->isEnabled())compareSelected();});
     readCurrentHull(std::move(model),std::move(inputPath),std::move(stateFile));
 }
 void StationComparisonDialog::updateCurrentHull(std::shared_ptr<const fs::ModelSnapshot> model,
@@ -319,23 +432,19 @@ void StationComparisonDialog::updateCurrentHull(std::shared_ptr<const fs::ModelS
     readCurrentHull(std::move(model),path,stateFile);
 }
 void StationComparisonDialog::setStations(const fs::ModelSnapshot& model){
-    const bool imperial=model.units=="imperial";
-    const double factor=imperial?304.8:1000.;
-    stationItems_.clear();stationPositions_.clear();
-    for(const auto& s:model.sections)if(s.kind==1){
-        const auto label=QStringLiteral("%1    X = %2 %3").arg(s.index+1).arg(s.distance,0,'g',9).arg(imperial?"ft":"m");
-        stationItems_.append({label,s.index});
-        stationPositions_.append(s.distance*factor);
-    }
+    stationItems_.clear();
+    for(const auto& s:model.sections)if(s.kind==1)stationItems_.append({s.index,s.distance});
 }
 void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSnapshot> model,QString path,QString stateFile){
-    if(const auto current=station_->currentData(Qt::UserRole+1);current.isValid())preferredX_=current;
+    if(station_){
+        if(const auto current=station_->currentData(Qt::UserRole+1);current.isValid())preferredX_=current;
+        station_->setEnabled(false);
+    }
     if(preparing_)preparing_->store(true);
     if(comparing_)comparing_->store(true);
     requestedModel_=model;
     document_.reset();
-    station_->setEnabled(false);
-    if(sources_)sources_->setEnabled(false);
+    if(hullStations_)hullStations_->setEnabled(false);
     if(browse_)browse_->setEnabled(false);
     showStatus(uiText("正在读取横剖线…"));
     preparing_=std::make_shared<std::atomic_bool>(false);
@@ -361,27 +470,10 @@ void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSna
             else {updateParameterModels();compareSelected();}
             return;
         }
-        references_.clear();
-        // Match each group once, including when neighbouring stations are unusually close.
-        QVector<std::pair<double,int>> positions;
-        for(qsizetype row=0;row<stationItems_.size();++row)positions.append({stationPositions_[row],stationItems_[row].second});
-        std::sort(positions.begin(),positions.end());
-        for(auto& group:result.groups){
-            const auto it=std::lower_bound(positions.cbegin(),positions.cend(),group.xMm,[](const auto& a,double x){return a.first<x;});
-            auto best=it;
-            if(it!=positions.cbegin() && (it==positions.cend() || group.xMm-(it-1)->first < it->first-group.xMm))best=it-1;
-            if(best==positions.cend())continue;
-            const auto distance=[&](auto p){return std::abs(p->first-group.xMm);};
-            if(distance(best)>fs::stationMatchToleranceMm ||
-               (best!=positions.cbegin() && std::abs(distance(best-1)-distance(best))<1e-9) ||
-               (best+1!=positions.cend() && std::abs(distance(best+1)-distance(best))<1e-9))continue;
-            auto found=references_.find(best->second);
-            if(found==references_.end())references_.insert(best->second,std::move(group));
-            else {found->linesMm+=group.linesMm;if(found->side!=group.side)found->side=fs::ReferenceSide::Both;}
-        }
-        sources_->setEnabled(true);
-        if(references_.isEmpty()&&!models_.isEmpty()&&activeSource_==0)sources_->setCurrentIndex(1);
-        else {refreshStations();compareSelected();}
+        references_=std::move(result.groups);
+        refreshStations();
+        refreshReferenceStations();
+        compareSelected();
     });
 }
 StationComparisonDialog::~StationComparisonDialog(){
@@ -459,16 +551,40 @@ void StationComparisonDialog::updateParameterModels(){
     parameters_->setModels(std::move(hulls));
 }
 void StationComparisonDialog::refreshStations(){
+    const bool imperial=requestedModel_->units=="imperial";
+    const double factor=imperial?304.8:1000.;
+    if(hullStations_){
+        const auto* current=selectedStation(*hullStations_);
+        const auto x=current?current->data(Qt::UserRole+1):QVariant{};
+        const QSignalBlocker block(hullStations_);
+        hullStations_->setRowCount(0);
+        setStationHeaders(*hullStations_,imperial);
+        int preferred=-1;
+        for(int i=0;i<stationItems_.size();++i){
+            const auto& [id,position]=stationItems_[i];
+            appendStation(*hullStations_,id,position*factor,imperial);
+            if(id==preferredStation_)preferred=i;
+        }
+        if(x.isValid()){
+            const int restored=stationAtX(*hullStations_,x.toDouble());
+            if(restored>=0)preferred=restored;
+        }
+        if(preferred<0&&hullStations_->rowCount())preferred=0;
+        hullStations_->setCurrentCell(preferred,0);
+        hullStations_->setEnabled(hullStations_->rowCount()>0);
+        refreshStudioDataTable(hullStations_);
+        return;
+    }
     if(const auto current=station_->currentData(Qt::UserRole+1);current.isValid())preferredX_=current;
     const QSignalBlocker block(station_);
     station_->clear();
     int selected=-1;
     for(qsizetype i=0;i<stationItems_.size();++i){
-        const auto& [label,id]=stationItems_[i];
-        if(activeSource_<=0&&!references_.contains(id))continue;
+        const auto& [id,position]=stationItems_[i];
+        const auto label=QStringLiteral("%1 · %2 %3").arg(id+1).arg(position,0,'f',3).arg(stationUnit(imperial));
         station_->addItem(label,id);
         const int row=station_->count()-1;
-        const auto x=stationPositions_[i];
+        const auto x=position*factor;
         station_->setItemData(row,x,Qt::UserRole+1);
         if(preferredX_.isValid()?std::abs(x-preferredX_.toDouble())<=fs::stationMatchToleranceMm:id==preferredStation_)
             selected=row;
@@ -476,10 +592,34 @@ void StationComparisonDialog::refreshStations(){
     if(selected>=0)station_->setCurrentIndex(selected);
     station_->setEnabled(station_->count()>0);
 }
+void StationComparisonDialog::refreshReferenceStations(){
+    const auto* current=selectedStation(*referenceStations_);
+    const auto* hull=selectedStation(*hullStations_);
+    const QVariant x=current?current->data(Qt::UserRole+1):(hull?hull->data(Qt::UserRole+1):QVariant{});
+    const QSignalBlocker block(referenceStations_);
+    referenceStations_->setRowCount(0);
+    const bool imperial=activeSource_>0?models_.at(activeSource_-1).snapshot->units=="imperial"
+                                        :requestedModel_->units=="imperial";
+    setStationHeaders(*referenceStations_,imperial);
+    if(activeSource_>0){
+        if(referenceDocument_){
+            const auto& model=*models_.at(activeSource_-1).snapshot;
+            const double factor=imperial?304.8:1000.;
+            for(const auto& section:model.sections)if(section.kind==1)
+                appendStation(*referenceStations_,section.index,section.distance*factor,imperial);
+        }
+    }else{
+        for(int i=0;i<references_.size();++i)
+            appendStation(*referenceStations_,i,references_[i].xMm,imperial);
+    }
+    if(x.isValid())referenceStations_->setCurrentCell(stationAtX(*referenceStations_,x.toDouble()),0);
+    referenceStations_->setEnabled(referenceStations_->rowCount()>0);
+    refreshStudioDataTable(referenceStations_);
+}
 void StationComparisonDialog::changeSource(int row){
     if(comparing_)comparing_->store(true);
-    activeSource_=row;referenceDocument_.reset();canvas_->display({});
-    canvas_->modelReference=row>0;
+    activeSource_=row;referenceDocument_.reset();canvas_->modelReference=row>0||parameters_;
+    canvas_->display({});
     if(parameters_){
         for(auto* chip:chips_->parentWidget()->findChildren<QToolButton*>("ComparisonModelChip"))
             chip->setChecked(chip->property("source_index").toInt()==row);
@@ -493,7 +633,13 @@ void StationComparisonDialog::changeSource(int row){
         return;
     }
     if(loadingSource_)loadingSource_->store(true);
-    refreshStations();
+    {
+        const QSignalBlocker block(referenceStations_);
+        referenceStations_->setRowCount(0);
+    }
+    referenceTitle_->setText(row>0?uiText("参考船模"):uiText("参考曲线"));
+    referenceStations_->setAccessibleName(referenceTitle_->text());
+    refreshReferenceStations();
     if(row<=0){compareSelected();return;}
     loadingSource_=std::make_shared<std::atomic_bool>(false);
     showStatus(uiText("正在读取横剖线…"));
@@ -502,7 +648,9 @@ void StationComparisonDialog::changeSource(int row){
     },[this,token=loadingSource_](Prepared result){
         if(token->load())return;
         if(!result.error.isEmpty()){showStatus(uiText(result.error),true);return;}
-        referenceDocument_=std::move(result.document);compareSelected();
+        referenceDocument_=std::move(result.document);
+        refreshReferenceStations();
+        compareSelected();
     });
 }
 void StationComparisonDialog::showStatus(const QString& text,bool error){
@@ -513,33 +661,45 @@ void StationComparisonDialog::compareSelected(){
     if(comparing_)comparing_->store(true);
     if(!document_)return;
     canvas_->display({});
+    int index=-1,otherIndex=-1;
+    fs::StationReference ref;
     if(parameters_){
         if(!activeSource_) {showStatus({});return;}
         if(!parameters_->isHidden())return;
         if(!station_->count()){showStatus(uiText("请选择横剖站。"));return;}
+        index=station_->currentData().toInt();
+    }else{
+        if(activeSource_>0&&!referenceDocument_)return;
+        if(referenceStations_->rowCount()==0&&activeSource_==0){
+            showStatus(uiText("请先导入横剖参考曲线。"));return;
+        }
+        const auto* hull=selectedStation(*hullStations_);
+        const auto* selected=selectedStation(*referenceStations_);
+        if(!hull||!selected){showStatus(uiText("请选择横剖站。"));return;}
+        index=hull->data(Qt::UserRole).toInt();
+        const int id=selected->data(Qt::UserRole).toInt();
+        if(activeSource_>0)otherIndex=id;
+        else ref=references_.at(id);
     }
-    if(!activeSource_&&station_->currentIndex()<0){
-        showStatus(uiText("没有与横剖站匹配的可见参考曲线。"),true);return;
-    }
-    const int index=station_->currentData().toInt();
-    const auto found=references_.constFind(index);
     if(activeSource_ && !referenceDocument_)return;
-    if(!activeSource_ && (found==references_.cend() || !document_)){
-        showStatus(uiText("此站没有可见的参考曲线。请选择参考船模，或导入此站的参考曲线。"),true);return;
-    }
     showStatus(uiText("正在读取横剖线…"));
     comparing_=std::make_shared<std::atomic_bool>(false);
-    const auto ref=activeSource_?fs::StationReference{}:*found;
-    runGeometry<Comparison>(this,[index,ref,other=referenceDocument_,doc=document_,token=comparing_]{
+    runGeometry<Comparison>(this,[index,otherIndex,ref,other=referenceDocument_,doc=document_,token=comparing_]{
         Comparison result;fs::frames::Options options;options.indices.insert(index);
         auto stations=fs::frames::sectionTemplates(*doc,options,*token);
         if(token->load())return result;
         if(stations.isEmpty())throw std::runtime_error("请选择横剖站。");
         if(!stations.first().error.isEmpty()){result.error=stations.first().error;return result;}
         if(other){
-            const double units=other->imperial?304.8:1000.;
-            const fs::native_geometry::SectionInput section{1,index,{1,0,0,float(-stations.first().x/units)}};
-            auto cuts=fs::frames::sectionTemplatesAt(*other,{section},options,*token);
+            QList<fs::frames::Station> cuts;
+            if(otherIndex>=0){
+                options.indices={otherIndex};
+                cuts=fs::frames::sectionTemplates(*other,options,*token);
+            }else{
+                const double units=other->imperial?304.8:1000.;
+                const fs::native_geometry::SectionInput section{1,index,{1,0,0,float(-stations.first().x/units)}};
+                cuts=fs::frames::sectionTemplatesAt(*other,{section},options,*token);
+            }
             if(token->load())return result;
             if(cuts.isEmpty()||!cuts.first().error.isEmpty()||cuts.first().outlines.isEmpty()){
                 result.error=cuts.isEmpty()||cuts.first().error.isEmpty()?QStringLiteral("参考船模在此位置没有横剖线。"):cuts.first().error;return result;

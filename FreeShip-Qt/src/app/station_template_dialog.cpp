@@ -2,7 +2,9 @@
 #include "station_template_dialog.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
+#include "solve_status_table.h"
 #include "studio_row_actions.h"
+#include "studio_table.h"
 #include "studio_motion.h"
 #include "studio_ui.h"
 #include "ui_language.h"
@@ -23,11 +25,11 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QListView>
-#include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPromise>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QStyledItemDelegate>
@@ -38,7 +40,6 @@
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -429,25 +430,54 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     kit->addWidget(stock_);
     kit->addStretch();
     auto* middle=new QHBoxLayout;root->addLayout(middle,1);
-    stations_=new QListWidget;stations_->setObjectName("FrameStations");stations_->setMaximumWidth(245);
+    stations_=new QTableWidget(0,3);stations_->setObjectName("FrameStations");
+    stations_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    stations_->setSelectionMode(QAbstractItemView::SingleSelection);
+    stations_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    stations_->setItemDelegateForColumn(2,new SolveStatusDelegate(stations_));
+    stations_->verticalHeader()->hide();
+    const auto unit=QStringLiteral("X (%1)").arg(model_->units=="imperial"?"ft":"m");
+    const auto stationHeaders=[this,unit]{stations_->setHorizontalHeaderLabels({uiText("站"),unit,uiText("状态")});};
+    stationHeaders();bindUiRefresh(stations_,stationHeaders);
     applyStudioScrollbars(stations_);middle->addWidget(stations_);
     int first=-1;
     QList<const fs::Section*> modelStations;
     for(const auto& s:model_->sections) if(s.kind==1) {
         modelStations.append(&s);
         kit_.nextOrder=std::max(kit_.nextOrder,s.index+1);
-        // FBM station positions have single precision. Display their shortest
-        // round-tripping decimal so 2.9 m is also recognisable in the station list.
-        char digits[48];
-        const auto value=std::to_chars(digits,digits+sizeof digits,float(s.distance));
-        auto* item=new QListWidgetItem(QStringLiteral("%1     X = %2 %3").arg(s.index+1).arg(QString::fromLatin1(digits,value.ptr-digits))
-                        .arg(model_->units=="imperial"?"ft":"m"),stations_);
-        item->setData(Qt::UserRole,s.index);item->setFlags(item->flags()|Qt::ItemIsUserCheckable);
+        const int row=stations_->rowCount();
+        stations_->insertRow(row);
+        auto* item=new QTableWidgetItem(QString::number(s.index+1));
+        item->setData(Qt::UserRole,s.index);
         const bool checked=selected.isEmpty()||selected.contains(s.index);
         item->setCheckState(checked?Qt::Checked:Qt::Unchecked);
-        if(checked && first<0) first=stations_->count()-1;
+        stations_->setItem(row,0,item);
+        auto* position=new QTableWidgetItem(QString::number(s.distance,'f',3));
+        position->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+        stations_->setItem(row,1,position);
+        stations_->setItem(row,2,new QTableWidgetItem);
+        if(checked && first<0) first=row;
     }
-    stations_->setCurrentRow(first);
+    stations_->resizeColumnsToContents();
+    // The shared table fitter measures text separately from the native checkbox.
+    QStyleOptionViewItem stationCell;
+    stationCell.initFrom(stations_);stationCell.widget=stations_;
+    stationCell.features=QStyleOptionViewItem::HasCheckIndicator;
+    const auto* stationStyle=stations_->style();
+    const int indicator=stationStyle->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&stationCell,stations_).width();
+    stations_->setProperty("studio_first_column_control_width",
+                           indicator+2*stationStyle->pixelMetric(QStyle::PM_FocusFrameHMargin,&stationCell,stations_)+2);
+    const auto fitStations=[this]{
+        const auto* bar=stations_->verticalScrollBar();
+        const int scrollbarWidth=bar->maximum()>0?bar->sizeHint().width():0;
+        const int contents=stations_->horizontalHeader()->length()+scrollbarWidth+2*stations_->frameWidth()+4;
+        stations_->setFixedWidth(qMin(245,contents));
+    };
+    fitStations();
+    connect(stations_->horizontalHeader(),&QHeaderView::sectionResized,this,fitStations);
+    connect(stations_->verticalScrollBar(),&QScrollBar::rangeChanged,this,fitStations);
+    configureStudioDataTable(stations_,true);
+    stations_->setCurrentCell(first,0);
     std::stable_sort(modelStations.begin(),modelStations.end(),[](const auto* a,const auto* b){
         return a->index<b->index;
     });
@@ -483,15 +513,15 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     actions->addWidget(pdf_);actions->addWidget(dxf_);
     timer_=new QTimer(this);timer_->setSingleShot(true);
     connect(timer_,&QTimer::timeout,this,&StationTemplateDialog::generate);
-    connect(stations_,&QListWidget::itemChanged,this,[this]{schedule();});
-    connect(stations_,&QListWidget::currentRowChanged,this,[this]{refresh();});
+    connect(stations_,&QTableWidget::itemChanged,this,[this](const QTableWidgetItem* item){if(item->column()==0)schedule();});
+    connect(stations_,&QTableWidget::currentCellChanged,this,[this](int row,int,int previousRow,int){if(row!=previousRow)refresh();});
     connect(type_,&QComboBox::currentIndexChanged,this,[this,updateType]{updateType();schedule();});
     connect(layer_,&QComboBox::currentIndexChanged,this,[this]{schedule();});
     connect(thickness_,&QDoubleSpinBox::valueChanged,this,[this]{schedule(true);});
     connect(cap_,&QCheckBox::toggled,this,[this]{schedule(true);});
     connect(stock_,&QDoubleSpinBox::valueChanged,this,[this]{schedule(true);});
     connect(pdf_,&QPushButton::clicked,this,&StationTemplateDialog::configurePdf);
-    bindUiRefresh(this,[this]{updateStationWarnings();refresh();});
+    bindUiRefresh(this,[this]{updateStationStatuses();refresh();});
     connect(dxf_,&QPushButton::clicked,this,[this]{save(false);});
     schedule();
 }
@@ -514,6 +544,7 @@ void StationTemplateDialog::createStationTable(StationTable& table,const QString
     rows->horizontalHeader()->setHighlightSections(false);
     rows->setEditTriggers(QAbstractItemView::EditKeyPressed|QAbstractItemView::AnyKeyPressed);
     rows->setItemDelegateForColumn(1,new StationCoordinateEditor(rows));
+    rows->setItemDelegateForColumn(2,new SolveStatusDelegate(rows));
     table.add=rows->addHeaderButton("添加站位");
     table.add->setObjectName(name+QStringLiteral("AddStation"));
     applyStudioScrollbars(rows);
@@ -609,7 +640,7 @@ void StationTemplateDialog::schedule(bool animate) {
     if(cancel_) cancel_->store(true);
     cancel_=std::make_shared<std::atomic_bool>(false);sheets_.clear();error_.clear();stationWarnings_.clear();pending_=true;
     animatePreview_=animate;
-    updateStationWarnings();
+    updateStationStatuses();
     refresh();timer_->start(80);
 }
 void StationTemplateDialog::generate() {
@@ -619,8 +650,8 @@ void StationTemplateDialog::generate() {
     const auto* rows=mode==0?nullptr:kit?kit_.rows:mould_.rows;
     QList<GeometryCache::StationPosition> positions;
     if(!rows){
-        for(int i=0;i<stations_->count();++i) if(stations_->item(i)->checkState()==Qt::Checked)
-            options.indices.insert(stations_->item(i)->data(Qt::UserRole).toInt());
+        for(int row=0;row<stations_->rowCount();++row) if(stations_->item(row,0)->checkState()==Qt::Checked)
+            options.indices.insert(stations_->item(row,0)->data(Qt::UserRole).toInt());
     }else{
         for(int row=0;row<rows->rowCount();++row){
             const auto* number=rows->item(row,0);
@@ -724,56 +755,56 @@ void StationTemplateDialog::generate() {
         }
         sheets_=std::move(result.sheets);error_=std::move(result.error);
         stationWarnings_=std::move(result.stationWarnings);pending_=false;
-        updateStationWarnings();refresh(animatePreview_);
+        updateStationStatuses();refresh(animatePreview_);
     });
 }
-void StationTemplateDialog::updateStationWarnings() {
+void StationTemplateDialog::updateStationStatuses() {
     const int mode=type_->currentIndex();
     auto warnings=stationWarnings_;
-    for(const auto& sheet:sheets_)
+    QSet<int> completed;
+    for(const auto& sheet:sheets_){
+        if(sheet.number>0)completed.insert(sheet.number);
         if(!sheet.error.isEmpty())warnings.insert(sheet.number,sheet.error);
-    const auto icon=style()->standardIcon(QStyle::SP_MessageBoxWarning);
-    {
-        const QSignalBlocker block(stations_);
-        for(int i=0;i<stations_->count();++i) {
-            auto* item=stations_->item(i);
-            const auto reason=mode==0?uiText(warnings.value(item->data(Qt::UserRole).toInt()+1)):QString{};
-            if(item->toolTip()==reason)continue;
-            item->setToolTip(reason);
-            item->setIcon(reason.isEmpty()?QIcon{}:icon);
-        }
     }
-    for(auto* rows:{mould_.rows,kit_.rows}){
+    const auto warningIcon=style()->standardIcon(QStyle::SP_MessageBoxWarning);
+    const auto successIcon=studioIcon("MessageSuccess");
+    const auto update=[&](QTableWidget* rows,bool active){
         const QSignalBlocker block(rows);
         for(int row=0;row<rows->rowCount();++row){
             const int number=rows->item(row,0)->data(Qt::UserRole).toInt()+1;
             auto* status=rows->item(row,2);
-            const auto reason=warnings.value(number);
-            const bool active=(mode==1&&rows==mould_.rows)||(mode==2&&rows==kit_.rows);
-            const auto tip=active&&!reason.isEmpty()?uiText(reason):QString{};
-            if(status->toolTip()==tip)continue;
+            const auto reason=active?warnings.value(number):QString{};
+            const auto tip=reason.isEmpty()?QString{}:uiText(reason);
+            const bool passed=active&&reason.isEmpty()&&completed.contains(number);
+            const auto description=passed?QString(uiText("站位正常")):tip;
+            if(status->toolTip()==tip&&status->data(Qt::AccessibleTextRole).toString()==description&&
+               status->icon().isNull()==(tip.isEmpty()&&!passed))continue;
             status->setToolTip(tip);
-            status->setData(Qt::AccessibleTextRole,tip);
-            status->setIcon(tip.isEmpty()?QIcon{}:icon);
+            status->setData(Qt::AccessibleTextRole,description);
+            status->setIcon(passed?successIcon:reason.isEmpty()?QIcon{}:warningIcon);
         }
-    }
+    };
+    update(stations_,mode==0);
+    update(mould_.rows,mode==1);
+    update(kit_.rows,mode==2);
 }
 void StationTemplateDialog::refresh(bool animate) {
     const int mode=type_->currentIndex();
     const bool kit=mode==2;
     const auto* rows=mode==0?nullptr:kit?kit_.rows:mould_.rows;
     const auto* row=rows?rows->item(rows->currentRow(),0):nullptr;
-    const auto* listed=stations_->currentItem();
+    const auto* listed=stations_->item(stations_->currentRow(),0);
     const int current=rows?(row?row->data(Qt::UserRole).toInt()+1:0):
         (listed?listed->data(Qt::UserRole).toInt()+1:0);
-    const frames::Station *shown=nullptr,*spine=nullptr,*failed=nullptr;
+    const frames::Station *shown=nullptr,*spine=nullptr;
+    bool hasStationWarnings=!stationWarnings_.isEmpty();
     for(const auto& s:sheets_) {
         if(s.number==current) shown=&s;
         if(kit && s.number==0) spine=&s;
-        if(!s.error.isEmpty() && (!failed || s.number==current)) failed=&s;
+        if(!s.error.isEmpty()) hasStationWarnings=true;
     }
     if(!pending_)preview_->display(shown,spine,animate);
-    const bool valid=!pending_&&!sheets_.isEmpty()&&!failed&&error_.isEmpty()&&stationWarnings_.isEmpty();
+    const bool valid=!pending_&&!sheets_.isEmpty()&&!hasStationWarnings&&error_.isEmpty();
     const bool ready=valid&&!writing_;
     const bool wholeFits=sheets_.size()<=frames::maximumPdfPages;
     dxf_->setEnabled(ready);pdf_->setEnabled(ready&&wholeFits);
@@ -782,18 +813,12 @@ void StationTemplateDialog::refresh(bool animate) {
     if(writing_) status=uiText("正在导出…");
     else if(pending_) status=uiText("正在生成横剖断面…");
     else if(!error_.isEmpty()) {status=uiText(error_);warning=true;}
-    else if(failed) {status=QString(uiText("站 %1：%2")).arg(failed->number).arg(uiText(failed->error));warning=true;}
-    else if(!stationWarnings_.isEmpty()){
-        const auto found=stationWarnings_.contains(current)?current:*std::min_element(stationWarnings_.keyBegin(),stationWarnings_.keyEnd());
-        status=QString(uiText("站 %1：%2")).arg(found).arg(uiText(stationWarnings_.value(found)));
-        warning=true;
-    }
-    else if(sheets_.isEmpty()){
+    else if(!hasStationWarnings&&sheets_.isEmpty()){
         if(kit)status=uiText("至少需要两个站位。可用表头的加号添加站位。");
         else if(rows)status=uiText("可用表头的加号添加站位。");
         else status=uiText("请选择横剖站。");
     }
-    else if(!wholeFits) {status=uiText("PDF 超过 500 页，请减少所选站位。");warning=true;}
+    else if(!hasStationWarnings&&!wholeFits) {status=uiText("PDF 超过 500 页，请减少所选站位。");warning=true;}
     message_->setMessage(status,warning?StudioMessageRole::Warning:StudioMessageRole::Feedback,pending_||writing_);
 }
 void StationTemplateDialog::configurePdf() {

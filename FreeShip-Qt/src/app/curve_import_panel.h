@@ -63,7 +63,8 @@ public:
     }
     QJsonObject navigationEvidence()const{
         return {{"projections",projectionBuilds_},{"vertices",vertexCount_},{"raster_builds",rasterBuilds_},{"raster_hits",rasterHits_},
-                {"zoom",camera().zoom},{"pan_x",camera().pan.x()},{"pan_y",camera().pan.y()}};
+                {"zoom",camera().zoom},{"pan_x",camera().pan.x()},{"pan_y",camera().pan.y()},
+                {"fitted_paths",int(std::count_if(fitted_.cbegin(),fitted_.cend(),[](const auto& path){return !path.isEmpty();}))}};
     }
     std::function<void(int)> onPick;
 
@@ -124,13 +125,16 @@ protected:
             last_=event->position();gesture_=Gesture::Pan;
             hovered_=-1;setCursor(Qt::ClosedHandCursor);event->accept();update();return;
         }
+        if(event->button()==Qt::MiddleButton&&canOrbit()&&gesture_!=Gesture::Pan){
+            press_=last_=event->position();
+            gesture_=Gesture::ReadyToOrbit;
+            showHover(press_,true);
+            event->accept();return;
+        }
         if(event->button()!=Qt::LeftButton){event->ignore();return;}
         if(gesture_==Gesture::Pan){event->accept();return;}
         press_=last_=event->position();
-        if(event->modifiers().testFlag(Qt::ControlModifier)){
-            gesture_=canOrbit()?Gesture::ReadyToOrbit:Gesture::None;
-            showHover(press_,true);
-        }else gesture_=Gesture::Pick;
+        gesture_=event->modifiers().testFlag(Qt::ControlModifier)?Gesture::None:Gesture::Pick;
         event->accept();
     }
     void mouseMoveEvent(QMouseEvent* event)override {
@@ -141,7 +145,8 @@ protected:
             }
             gesture_=Gesture::None;update();
         }
-        if(!event->buttons().testFlag(Qt::LeftButton))gesture_=Gesture::None;
+        const bool orbiting=gesture_==Gesture::ReadyToOrbit||gesture_==Gesture::Orbit;
+        if(!event->buttons().testFlag(orbiting?Qt::MiddleButton:Qt::LeftButton))gesture_=Gesture::None;
         const auto fromPress=position-press_;
         if(gesture_==Gesture::Pick&&fromPress.manhattanLength()>=3)gesture_=Gesture::None;
         if(gesture_==Gesture::ReadyToOrbit&&fromPress.manhattanLength()>=3){
@@ -167,6 +172,11 @@ protected:
             event->accept();update();return;
         }
         if(gesture_==Gesture::Pan){event->accept();return;}
+        if(event->button()==Qt::MiddleButton&&(gesture_==Gesture::ReadyToOrbit||gesture_==Gesture::Orbit)){
+            gesture_=Gesture::None;
+            showHover(event->position(),false);
+            event->accept();return;
+        }
         if(event->button()!=Qt::LeftButton){event->ignore();return;}
         const auto gesture=std::exchange(gesture_,Gesture::None);
         if(gesture==Gesture::Pick&&(event->position()-press_).manhattanLength()<3){
@@ -383,7 +393,7 @@ public:
             button->setFixedSize(30,30);
             button->setProperty("curvePreviewProjection",view.icon);
             bindUiText(button,"toolTip",view.id==HullProjection::Perspective?
-                "透视图 · Ctrl + 左键拖动旋转":view.caption);
+                "透视图 · 鼠标中键拖动旋转":view.caption);
             bindUiText(button,"accessibleName",view.caption);
             views->addButton(button,int(view.id));
             button->setChecked(view.id==HullProjection::Perspective);
@@ -419,14 +429,10 @@ public:
         connect(table_,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* item){
             if(item->column()!=0)return;
             if(item->checkState()==Qt::Checked)fixed_.insert(item->row());else fixed_.remove(item->row());
-            schedule();
+            schedule(true);
         });
         connect(table_,&QTableWidget::currentCellChanged,this,[this]{updateHighlight();});
-        canvas_->onPick=[this](int row){
-            table_->setCurrentCell(row,1);
-            auto* item=table_->item(row,0);
-            if(item)item->setCheckState(item->checkState()==Qt::Checked?Qt::Unchecked:Qt::Checked);
-        };
+        canvas_->onPick=[this](int row){table_->setCurrentCell(row,1);};
         if(format_=="surface"){
             guideButton_=new QPushButton;
             bindUiText(guideButton_,"text","另载参考曲线…");
@@ -462,8 +468,13 @@ public:
         statusArea->setWidget(statusContents);
         applyStudioScrollbars(statusArea);
         outer->addWidget(statusArea,3,0,1,2);
-        timer_.setSingleShot(true);timer_.setInterval(100);
+        timer_.setSingleShot(true);
         connect(&timer_,&QTimer::timeout,this,[this]{calculate();});
+        busyTimer_.setSingleShot(true);
+        busyTimer_.setInterval(300);
+        connect(&busyTimer_,&QTimer::timeout,this,[this]{
+            status_->setMessage(uiText("正在计算曲线预览…"),StudioMessageRole::Feedback,true);
+        });
         bindUiRefresh(this,[this]{
             const QSignalBlocker block(table_);
             table_->setHorizontalHeaderLabels({uiText("固定"),uiText("名称"),uiText("最大偏差（mm）")});
@@ -488,6 +499,8 @@ public:
         if(path!=path_){
             path_=std::move(path);guide_.clear();fixed_.clear();loadedPath_.clear();loadedGuide_.clear();
             source_={};guides_={};rebuildRows();
+        }else if(options_.textCurveUnits!=options.textCurveUnits){
+            loadedPath_.clear();source_={};
         }else if(options_.columns==options.columns&&options_.rows==options.rows&&options_.symmetric==options.symmetric)return;
         options_=options;schedule();
     }
@@ -499,8 +512,8 @@ public:
             if(*it>=source_.curves.size())it=fixed_.erase(it);else ++it;
         rebuildRows();schedule();
     }
-    bool requiresPreview()const{return !fixed_.isEmpty()||!guide_.isEmpty();}
-    bool ready()const{return bool(preview_);}
+    bool requiresPreview()const{return !fixed_.isEmpty()||!guide_.isEmpty()||(preview_&&!previewCurrent_);}
+    bool ready()const{return previewCurrent_;}
     const fs::exchange::Document& document()const{return preview_->document;}
     std::function<void()> changed;
 
@@ -538,20 +551,33 @@ private:
         canvas_->setCurves(std::move(raw),preview_?preview_->comparisons:CurveImportCanvas::Fits{});
         updateHighlight();
     }
-    void schedule() {
+    void updateDeviations() {
+        const QSignalBlocker block(table_);
+        for(int i=0;i<table_->rowCount();++i){
+            auto* item=table_->item(i,2);
+            item->setText(preview_?QLocale().toString(preview_->comparisons[i].maximumMm,'f',3):QStringLiteral("—"));
+        }
+    }
+    void schedule(bool preservePreview = false) {
         if(cancel_)cancel_->store(true);
-        timer_.stop();preview_.reset();previewError_.clear();
+        timer_.stop();previewCurrent_=false;previewError_.clear();
         if(guideButton_)guideButton_->setEnabled(!path_.isEmpty());
         if(removeGuide_)removeGuide_->setVisible(!guide_.isEmpty());
-        {const QSignalBlocker block(table_);for(int i=0;i<table_->rowCount();++i){
-            table_->item(i,2)->setText(QStringLiteral("—"));table_->item(i,2)->setForeground(QBrush());
-        }}
-        updateCanvas();
-        if(path_.isEmpty())status_->clear();
+        const bool keepPreview=preservePreview&&preview_;
+        if(keepPreview)updateHighlight();
         else{
-            if(status_->text().isEmpty()||!status_->property("studio_message_busy").toBool())
-                status_->setMessage(uiText("正在计算曲线预览…"),StudioMessageRole::Feedback,true);
-            timer_.start();
+            preview_.reset();
+            updateDeviations();
+            updateCanvas();
+        }
+        if(path_.isEmpty()){
+            busyTimer_.stop();status_->clear();
+        }else{
+            if(!status_->property("studio_message_busy").toBool()){
+                status_->clear();
+                if(!busyTimer_.isActive())busyTimer_.start();
+            }
+            timer_.start(keepPreview?0:100);
         }
         if(changed)changed();
     }
@@ -567,8 +593,7 @@ private:
             const bool reload=loadedPath_!=path||loadedGuide_!=guide;
             if(!result.source.curves.isEmpty()){loadedPath_=path;source_=std::move(result.source);}
             if(guide.isEmpty()||!result.guides.curves.isEmpty()){loadedGuide_=guide;guides_=std::move(result.guides);}
-            if(reload)rebuildRows();
-            updateCanvas();
+            if(reload){rebuildRows();updateCanvas();}
         };
         connect(watcher,&QFutureWatcher<Work>::resultReadyAt,this,[watcher,cancel,publishSource](int index){
             if(index==0&&!cancel->load()){auto raw=watcher->resultAt(0);publishSource(raw);}
@@ -578,13 +603,9 @@ private:
             if(cancel->load())return;
             publishSource(result);
             preview_=std::move(result.preview);
-            if(preview_){
-                const QSignalBlocker block(table_);
-                for(int i=0;i<table_->rowCount();++i){
-                    const auto value=preview_->comparisons[i].maximumMm;
-                    table_->item(i,2)->setText(QLocale().toString(value,'f',3));
-                }
-            }
+            previewCurrent_=bool(preview_);
+            updateDeviations();
+            busyTimer_.stop();
             previewError_=std::move(result.error);
             if(previewError_.isEmpty())status_->clear();
             else status_->setMessage(uiDiagnosticText(previewError_),StudioMessageRole::Warning);
@@ -597,7 +618,7 @@ private:
             promise.start();
             Work result;
             try{
-                result.source=cached.curves.isEmpty()?fs::exchange::readTextCurveSource(path):cached;
+                result.source=cached.curves.isEmpty()?fs::exchange::readTextCurveSource(path,options.textCurveUnits):cached;
                 if(!guide.isEmpty())result.guides=cachedGuides.curves.isEmpty()?fs::exchange::readTextCurveSource(guide):cachedGuides;
             }catch(const std::exception& e){result.error=QString::fromUtf8(e.what());}
             promise.addResult(result);
@@ -614,8 +635,9 @@ private:
     QString previewError_;
     QSet<int> fixed_;
     std::optional<Preview> preview_;
+    bool previewCurrent_=false;
     std::shared_ptr<std::atomic_bool> cancel_;
-    QTimer timer_;
+    QTimer timer_,busyTimer_;
     CurveImportCanvas* canvas_=nullptr;
     QTableWidget* table_=nullptr;
     QPushButton *guideButton_=nullptr,*removeGuide_=nullptr;

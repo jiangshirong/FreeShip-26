@@ -24,6 +24,7 @@ class ObjImportLayerTree;
 class StudioAutomaticNumber;
 class QStackedWidget;
 class CurveImportPanel;
+class CurveImportUnitSelector;
 class ExchangeDialog final:public QDialog {
 public:
     ExchangeDialog(ModelSession& session,bool importing,QString format,QWidget* parent=nullptr);
@@ -87,6 +88,7 @@ private:
     QString exportPath_,exportDocument_;quint64 exportRevision_=0;bool exporting_=false,cancelled_=false;
     GridPreviewPanel* preview_=nullptr;
     CurveImportPanel* curveImport_=nullptr;
+    CurveImportUnitSelector* curveUnits_=nullptr;
     PrintHullPanel* printHull_=nullptr;
     QCheckBox* printMode_=nullptr;
     QStackedWidget* printUnits_=nullptr;

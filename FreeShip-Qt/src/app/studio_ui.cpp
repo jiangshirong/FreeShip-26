@@ -14,6 +14,7 @@
 #include <QStyleOptionViewItem>
 #include "studio_caption.h"
 #include "studio_menu_icons.h"
+#include "studio_read_ui.h"
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
@@ -282,7 +283,11 @@ constexpr int MenuStatusGutter = 29;
 constexpr int MenuHelpWidth = 20;
 constexpr int MenuRowHeight = 32;
 constexpr int MenuGroupGap = 12;
+constexpr int MenuKeycapGap = 8;
 constexpr QSize FormatIconSize(44, 24);
+QString menuKeycapHint(const QWidget* menu,const QStyleOptionMenuItem& item){
+    return menu->property("studio_menu_keycaps").toBool()?item.text.section('\t',1,1).trimmed():QString{};
+}
 void decorateStudioMenu(QMenu* menu){
     for(auto* action:menu->actions()){
         if(action->isSeparator()||!action->icon().isNull())continue;
@@ -887,8 +892,11 @@ public:
             return {size.width(),MenuGroupGap};
         if (type != CT_MenuItem || !isMenuRow(item, widget)) return size;
         const int help=widget->property("studio_menu_has_help").toBool()?MenuHelpWidth:0;
-        return {std::max(140, item->fontMetrics.horizontalAdvance(studioMenuCaption(item->text)) + menuTextInset(widget) + MenuStatusGutter+help),
-                std::max(size.height(), MenuRowHeight)};
+        const auto key=menuKeycapHint(widget,*item);
+        const int keyWidth=key.isEmpty()?0:item->fontMetrics.horizontalAdvance(key)+20+MenuKeycapGap;
+        const int keyHeight=key.isEmpty()?0:item->fontMetrics.height()+14;
+        return {std::max(140, item->fontMetrics.horizontalAdvance(studioMenuCaption(item->text)) + menuTextInset(widget) + MenuStatusGutter+help+keyWidth),
+                std::max({size.height(),MenuRowHeight,keyHeight})};
     }
 
     void drawItemText(QPainter* painter,const QRect& rect,int flags,const QPalette& palette,bool enabled,const QString& text,QPalette::ColorRole role=QPalette::NoRole)const override {
@@ -993,12 +1001,26 @@ public:
         auto font = item->font;
         if (item->menuItemType == QStyleOptionMenuItem::DefaultItem) font.setBold(true);
         painter->setFont(font);
-        const auto caption=studioMenuCaption(item->text);
+        const bool iconOnly=action&&action->property("studio_menu_icon_only").toBool()&&!item->icon.isNull();
         const bool hasHelp=action&&!action->property("studio_menu_help").toString().isEmpty();
-        auto label = row.adjusted(menuTextInset(widget), 0, -MenuStatusGutter-(hasHelp?MenuHelpWidth:0), 0);
-        const auto alignment = visualAlignment(item->direction, Qt::AlignLeft | Qt::AlignVCenter);
-        const int mnemonic = styleHint(SH_UnderlineShortcut, item, widget) ? Qt::TextShowMnemonic : Qt::TextHideMnemonic;
-        notation::draw(*painter,visual(label),int(alignment)|mnemonic,caption);
+        if(!iconOnly){
+            const auto label=row.adjusted(menuTextInset(widget),0,-MenuStatusGutter-(hasHelp?MenuHelpWidth:0),0);
+            const auto alignment=visualAlignment(item->direction,Qt::AlignLeft|Qt::AlignVCenter);
+            const int mnemonic=styleHint(SH_UnderlineShortcut,item,widget)?Qt::TextShowMnemonic:Qt::TextHideMnemonic;
+            const auto caption=studioMenuCaption(item->text);
+            notation::draw(*painter,visual(label),int(alignment)|mnemonic,caption);
+            const auto key=menuKeycapHint(widget,*item);
+            if(!key.isEmpty()){
+                const QFontMetrics metrics(font);
+                const int height=metrics.height()+8;
+                const QRect cap(label.left()+metrics.horizontalAdvance(caption)+MenuKeycapGap,
+                    row.top()+(row.height()-height)/2,metrics.horizontalAdvance(key)+20,height);
+                painter->save();
+                if(!enabled)painter->setOpacity(painter->opacity()*.55);
+                studioPaintKeyPart(*painter,{key,{},true},visual(cap));
+                painter->restore();
+            }
+        }
 
         if(hasHelp){
             const auto center=menuHelpRect(row,item->direction).center();
@@ -1519,35 +1541,67 @@ bool StudioBar::eventFilter(QObject* watched,QEvent* event){
     if(watched==window()&&event->type()==QEvent::LanguageChange)
         QTimer::singleShot(0,this,[this]{layoutButtons();});
     const auto type=event->type();
+    const auto clearDirectPress=[this]{
+        if(pressedDirectButton_)pressedDirectButton_->setDown(false);
+        pressedDirectButton_.clear();
+    };
     // Popup grabs can route pointer motion to another widget without sending
     // Leave to the tool button. Keyboard use also supersedes a pending hover.
     if(type==QEvent::KeyPress||type==QEvent::Shortcut){
+        clearDirectPress();
         setHoveredMenuButton(nullptr);
         hoverMenuTimer_->stop();pendingMenuButton_.clear();
     }
     const bool click=type==QEvent::MouseButtonPress||type==QEvent::MouseButtonDblClick||type==QEvent::MouseButtonRelease;
     const bool tracking=click||type==QEvent::MouseMove||type==QEvent::WindowActivate;
     if(tracking&&!toolbarPointerReceiver(watched,window(),openMenu_)){
+        clearDirectPress();
         setHoveredMenuButton(nullptr);
         hoverMenuTimer_->stop();pendingMenuButton_.clear();keepMenuRelease_=false;
         return QWidget::eventFilter(watched,event);
     }
-    if(auto* modal=QApplication::activeModalWidget();modal&&modal!=window())
+    if(auto* modal=QApplication::activeModalWidget();modal&&modal!=window()){
+        clearDirectPress();
         return QWidget::eventFilter(watched,event);
+    }
     if(click){
         const auto* mouse=static_cast<QMouseEvent*>(event);
-        if(event->type()!=QEvent::MouseButtonRelease){hoverMenuTimer_->stop();pendingMenuButton_.clear();}
+        if(type!=QEvent::MouseButtonRelease){
+            clearDirectPress();hoverMenuTimer_->stop();pendingMenuButton_.clear();
+        }
         if(mouse->button()==Qt::LeftButton){
-            if(event->type()==QEvent::MouseButtonRelease&&keepMenuRelease_){
+            const auto global=mouse->globalPosition().toPoint();
+            if(type==QEvent::MouseButtonRelease&&pressedDirectButton_){
+                const auto target=pressedDirectButton_;
+                clearDirectPress();
+                if(buttonAt(global)==target&&target->isEnabled())
+                    QTimer::singleShot(0,target.data(),[target]{
+                        if(target&&target->isVisible()&&target->isEnabled())target->click();
+                    });
+                return true;
+            }
+            if(type==QEvent::MouseButtonRelease&&keepMenuRelease_){
                 keepMenuRelease_=false;trackHoverMenu(mouse->globalPosition().toPoint(),false);return true;
             }
-            if(event->type()!=QEvent::MouseButtonRelease&&isVisible()){
+            if(type!=QEvent::MouseButtonRelease&&isVisible()){
                 // Clicking and hovering use one non-blocking popup path. Do not
                 // enter QToolButton's nested exec() loop and then race its replay
                 // of the same outside press/release against the hover controller.
-                const auto global=mouse->globalPosition().toPoint();
-                if(auto* button=buttonAt(global);button&&button->property("studio_hover_popup").toBool()&&button->isEnabled()){
-                    openButtonMenu(button);keepMenuRelease_=true;return true;
+                if(auto* button=buttonAt(global);button&&button->isEnabled()){
+                    if(button->property("studio_hover_popup").toBool()){
+                        openButtonMenu(button);keepMenuRelease_=true;return true;
+                    }
+                    // A hover popup can receive the press over a direct
+                    // toolbar button. Retain the target until release so
+                    // dismissing the popup cannot swallow the click.
+                    auto* popup=QApplication::activePopupWidget();
+                    if(openMenu_&&popup&&!openMenu_->frameGeometry().contains(global)&&
+                       !popup->frameGeometry().contains(global)){
+                        pressedDirectButton_=button;
+                        openMenu_->close();
+                        if(pressedDirectButton_)pressedDirectButton_->setDown(true);
+                        return true;
+                    }
                 }
             }
         }
@@ -1567,11 +1621,17 @@ bool StudioBar::eventFilter(QObject* watched,QEvent* event){
         // A popup grabs mouse delivery. Use that event's position to switch
         // toolbar menus even while the receiving widget is the previous menu.
         const auto* mouse=static_cast<QMouseEvent*>(event);
+        if(pressedDirectButton_){
+            if(mouse->buttons().testFlag(Qt::LeftButton))
+                pressedDirectButton_->setDown(buttonAt(mouse->globalPosition().toPoint())==pressedDirectButton_);
+            else clearDirectPress();
+        }
         auto* button=mouse->buttons()==Qt::NoButton?buttonAt(mouse->globalPosition().toPoint()):nullptr;
         setHoveredMenuButton(button);
         queueHoverMenu(button);
         trackHoverMenu(mouse->globalPosition().toPoint(),mouse->buttons()!=Qt::NoButton);
     }else if(event->type()==QEvent::ApplicationDeactivate){
+        clearDirectPress();
         setHoveredMenuButton(nullptr);
         hoverMenuTimer_->stop();closeMenuTimer_->stop();pendingMenuButton_.clear();
         if(openMenu_)openMenu_->close();

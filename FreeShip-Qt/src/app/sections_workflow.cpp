@@ -17,12 +17,14 @@
 #include <QKeyEvent>
 #include <QItemSelectionModel>
 #include <QLabel>
+#include <QLayout>
 #include <QPushButton>
 #include <QToolButton>
 #include <QHeaderView>
 #include <QScrollBar>
 #include <QShortcut>
 #include <QTableWidget>
+#include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
 #include <algorithm>
@@ -97,6 +99,31 @@ void MainWindow::sectionsStep(const QString& method){
             layerDialog_->reject();
             sections_->grab().save(workflowOutput_+"/section-dialog.png");
             auto* definitions=table();
+            auto* tabs=sections_->findChild<QTabWidget*>();
+            QPushButton *comparison=nullptr,*templates=nullptr;
+            for(auto* button:sections_->findChildren<QPushButton*>()){
+                if(button->property("section_operation")=="compare")comparison=button;
+                if(button->property("section_operation")=="templates")templates=button;
+            }
+            if(!tabs||!comparison||!templates)throw std::runtime_error("Missing section toolbar");
+            const auto bounds=[this](const QWidget* child){return QRect(child->mapTo(sections_,QPoint{}),child->size());};
+            const auto originalSize=sections_->size();
+            sections_->resize(sections_->minimumWidth(),originalSize.height());
+            sections_->layout()->activate();
+            const auto compareRect=bounds(comparison),exportRect=bounds(templates);
+            const auto tableRect=bounds(definitions),tabRect=bounds(tabs->tabBar());
+            workflowCase("section-station-actions-share-tab-row-at-minimum-width",
+                comparison->isVisible()&&templates->isVisible()&&compareRect.right()<exportRect.left()&&
+                compareRect.top()==exportRect.top()&&tabRect.right()<compareRect.left()&&
+                compareRect.top()<=tabRect.bottom()&&exportRect.right()<sections_->width()&&
+                exportRect.bottom()<tableRect.top());
+            workflowCase("section-table-reaches-bottom-margin",sections_->height()-1-tableRect.bottom()
+                ==sections_->layout()->contentsMargins().bottom());
+            tabs->setCurrentIndex(1);
+            workflowCase("section-station-actions-hide-on-other-tabs",!comparison->isVisible()&&!templates->isVisible());
+            tabs->setCurrentIndex(0);
+            sections_->resize(originalSize);
+            sections_->layout()->activate();
             QDir().mkpath(workflowOutput_+"/icons");QJsonArray iconEvidence;
             const auto observeIcon=[&](const QString& operation,const QIcon& icon){
                 for(int size:{18,20})for(qreal ratio:{1.,1.25,2.}){

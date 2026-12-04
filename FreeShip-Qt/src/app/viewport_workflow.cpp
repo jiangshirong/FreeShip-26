@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Hidden production menus, modeless light controls and current-view export.
 #include "studio_ui.h"
+#include "studio_numeric.h"
 #include "main_window.h"
 #include "point_coordinate_popup.h"
 #include <QDoubleSpinBox>
@@ -67,6 +68,7 @@ void MainWindow::viewportStep(){
         const auto restartPhase=property("viewport_test_phase").toString();
         if(!restartPhase.isEmpty()){
             const QStringList modes{"inspect_lines","inspect_faces","shade_3","fill"};
+            const std::array<HullEntity,4> picks{HullEntity::Layer,HullEntity::Curve,HullEntity::Edge,HullEntity::Face};
             const QMenu* visibility=nullptr;
             for(const auto* button:studioBar_->buttons())
                 if(button->defaultAction() && button->defaultAction()->objectName()=="StudioObserve")
@@ -95,6 +97,7 @@ void MainWindow::viewportStep(){
             if(restartPhase=="write"){
                 for(size_t i=0;i<views_.size();++i){
                     view=views_[i];
+                    if(!view->chooseSelectionMode(picks[i]))return;
                     if(!switchMode(view,modes[i]))return;
                 }
                 auto* popup=menu();auto* lens=action(popup,"focal_mm",90);
@@ -111,6 +114,7 @@ void MainWindow::viewportStep(){
                 auto* button=views_[i]->findChild<QToolButton*>("HullDisplayMode");
                 workflowCase("persist-mode-"+QString::number(i),views_[i]->displayModeKey()==modes[i]&&
                              button&&button->property("display_mode")==modes[i]&&!button->icon().isNull());
+                workflowCase("persist-viewport-selection-mode-"+QString::number(i),views_[i]->preferredSelectionKind()==picks[i]);
             }
             workflowCase("persist-camera-light-axis",views_.back()->focalLength()==90 && views_.back()->light().ambient==51 &&
                 views_.back()->light().enabled && views_.back()->coordinateAxis()==3 && views_.front()->coordinateAxis()==0);
@@ -124,6 +128,102 @@ void MainWindow::viewportStep(){
         }
         {
             setAttribute(Qt::WA_DontShowOnScreen);show();QApplication::processEvents();
+            const std::array<HullEntity,4> picks{HullEntity::Curve,HullEntity::Edge,HullEntity::Layer,HullEntity::Face};
+            bool selectionCorners=true,selectionMenus=true,keys=true,shortcutLabels=true;
+            for(size_t i=0;i<views_.size();++i){
+                auto* canvas=views_[i];
+                auto* picker=canvas->findChild<QToolButton*>("HullSelectionMode");
+                auto* display=canvas->findChild<QToolButton*>("HullDisplayMode");
+                if(!picker||!display||!picker->menu()){selectionCorners=selectionMenus=keys=shortcutLabels=false;continue;}
+                const QRect selectRect=picker->geometry(),displayRect=display->geometry();
+                const bool nearBottom=displayRect.center().y()>canvas->height()/2;
+                selectionCorners=selectionCorners&&selectRect.x()==displayRect.x()&&
+                    (nearBottom?selectRect.bottom()+5==displayRect.top():displayRect.bottom()+5==selectRect.top());
+                const auto entries=picker->menu()->actions();
+                selectionMenus=selectionMenus&&entries.size()==6&&
+                    std::all_of(entries.begin(),entries.end(),[](const auto* entry){return entry->isCheckable()&&!entry->icon().isNull();});
+                shortcutLabels&=picker->menu()->property("studio_menu_keycaps").toBool();
+                for(qsizetype j=0;j<entries.size();++j){
+                    const auto* entry=entries[j];
+                    shortcutLabels&=!studioMenuCaption(entry->text()).isEmpty()&&
+                        entry->text().section('\t',1)==QString::number(j+1)&&
+                        entry->shortcut()==QKeySequence(Qt::Key_1+int(j));
+                }
+                if(i==3){
+                    auto* popup=picker->menu();
+                    QTimer capture;
+                    capture.setSingleShot(true);
+                    connect(&capture,&QTimer::timeout,this,[&]{
+                        shortcutLabels&=popup->isVisible()&&popup->grab().save(workflowOutput_+"/selection-mode-menu.png");
+                        popup->hide();
+                    });
+                    capture.start(180);picker->click();QApplication::processEvents();capture.stop();
+                }
+                if(i%2==0){
+                    for(auto* entry:entries)if(entry->property("viewport_selection_mode")==int(picks[i]))entry->trigger();
+                }else{
+                    const int key=i==1?Qt::Key_2:Qt::Key_3;
+                    QKeyEvent press(QEvent::KeyPress,key,Qt::NoModifier);
+                    QApplication::sendEvent(canvas,&press);
+                    keys=keys&&press.isAccepted();
+                }
+                keys=keys&&picker->property("selection_mode").toInt()==int(picks[i]);
+            }
+            workflowCase("selection-buttons-stack-inward-from-display-buttons",selectionCorners&&selectionMenus);
+            workflowCase("selection-menus-display-number-shortcuts",shortcutLabels);
+            workflowCase("selection-menus-and-number-keys-change-one-viewport",
+                keys&&std::equal(views_.begin(),views_.end(),picks.begin(),
+                    [](const auto* canvas,HullEntity kind){return canvas->selectionKind()==kind;}));
+            grab().save(workflowOutput_+"/viewport-selection-modes.png");
+            const std::array<HullEntity,6> numberedModes{
+                HullEntity::Point,HullEntity::Edge,HullEntity::Face,HullEntity::Layer,HullEntity::Curve,HullEntity::Flowline
+            };
+            bool popupKeys=true,popupEscape=true;
+            QJsonArray keyObservations;
+            for(auto* canvas:views_){
+                auto* picker=canvas->findChild<QToolButton*>("HullSelectionMode");
+                auto* popup=picker?picker->menu():nullptr;
+                if(!popup){popupKeys=popupEscape=false;continue;}
+                const auto before=std::array{
+                    views_[0]->selectionKind(),views_[1]->selectionKind(),
+                    views_[2]->selectionKind(),views_[3]->selectionKind()
+                };
+                bool sentKeys=false;
+                QTimer useKeys;
+                useKeys.setSingleShot(true);
+                connect(&useKeys,&QTimer::timeout,this,[&]{
+                    sentKeys=true;
+                    popupKeys&=popup->isVisible();
+                    for(int number:{2,3,4,5,6,1}){
+                        const int key=Qt::Key_0+number;
+                        const auto mode=numberedModes[number-1];
+                        QKeyEvent override(QEvent::ShortcutOverride,key,Qt::NoModifier);
+                        QApplication::sendEvent(popup,&override);
+                        QKeyEvent press(QEvent::KeyPress,key,Qt::NoModifier,QString::number(number));
+                        QApplication::sendEvent(popup,&press);
+                        keyObservations.append(QJsonObject{{"view",int(canvas->projection())},{"key",number},
+                            {"override",override.isAccepted()},{"visible",popup->isVisible()},
+                            {"mode",int(canvas->selectionKind())}});
+                        popupKeys&=override.isAccepted()&&popup->isVisible()&&
+                            canvas->selectionKind()==mode&&picker->property("selection_mode").toInt()==int(mode);
+                        for(auto* item:popup->actions())
+                            popupKeys&=item->isChecked()==(item->property("viewport_selection_mode").toInt()==int(mode));
+                        for(size_t j=0;j<views_.size();++j)
+                            if(views_[j]!=canvas)popupKeys&=views_[j]->selectionKind()==before[j];
+                    }
+                    QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                    QApplication::sendEvent(popup,&escape);
+                    popupEscape&=!popup->isVisible()&&canvas->selectionKind()==HullEntity::Point;
+                    popup->hide();
+                });
+                useKeys.start(0);picker->click();QApplication::processEvents();useKeys.stop();
+                popupKeys&=sentKeys;
+                popupEscape&=sentKeys;
+            }
+            workflowArtifacts_["selection_popup_keys"]=keyObservations;
+            workflowCase("selection-popup-number-keys-switch-repeatedly-in-own-viewport",popupKeys);
+            workflowCase("selection-popup-escape-closes-and-keeps-mode",popupEscape);
+            for(auto* canvas:views_)canvas->setSelectionKind(HullEntity::Point);
             const QStringList targets{"inspect_lines","fill","shade_3","inspect_faces"};
             const std::array<bool,4> right{false,true,true,false},bottom{true,true,false,false};
             bool corners=true,localModes=true,opens=true;
@@ -290,6 +390,128 @@ void MainWindow::viewportStep(){
             for(int z=0;z<2;++z)for(int x=0;x<4;++x)sample->points.append(fs::ControlPoint{fs::EntityId(1+x+4*z),{double(x),0,double(z)}});
             sample->faces={{101,1,{1,2,6,5}},{102,1,{2,3,7,6}}};
             sample->edges={{11,1,5},{12,2,6,true},{13,3,7},{14,4,8},{15,1,2},{16,2,3},{17,3,4},{18,5,6},{19,6,7},{20,7,8}};
+            {
+                auto* active=QApplication::activeWindow();
+                QJsonArray widths;
+                bool stable=true,animated=false;
+                for(auto tool:{HullTransform::Move,HullTransform::Scale,HullTransform::Rotate})
+                    for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){
+                        HullView canvas;
+                        canvas.setAttribute(Qt::WA_DontShowOnScreen);
+                        canvas.resize(500,350);
+                        canvas.setProjection(HullProjection::Profile);
+                        canvas.setAnimationsEnabled(false);
+                        canvas.setStudioAppearance(true);
+                        canvas.setSnapshot(sample);
+                        canvas.setFillVisible(false);
+                        canvas.setSelectionKind(kind);
+                        canvas.setTransformTool(tool);
+                        canvas.show();
+                        QApplication::setActiveWindow(&canvas);
+                        canvas.setFocus();
+                        canvas.fit();
+                        const auto click=[&](double x,double z,Qt::KeyboardModifiers keys){
+                            const auto p=canvas.project({x,0,z});
+                            QMouseEvent press(QEvent::MouseButtonPress,p,canvas.mapToGlobal(p),Qt::LeftButton,Qt::LeftButton,keys);
+                            QMouseEvent release(QEvent::MouseButtonRelease,p,canvas.mapToGlobal(p),Qt::LeftButton,Qt::NoButton,keys);
+                            QApplication::sendEvent(&canvas,&press);
+                            QApplication::sendEvent(&canvas,&release);
+                        };
+                        if(kind==HullEntity::Point){
+                            click(0,0,Qt::NoModifier);
+                            if(tool!=HullTransform::Move){
+                                // Keep the move handle from claiming the next point.
+                                click(2,1,Qt::ControlModifier);
+                            }
+                        }else click(kind==HullEntity::Edge?0.:.5,.5,Qt::NoModifier);
+                        const auto fieldWidths=[&]{
+                            QJsonArray values;
+                            for(const auto axis:QStringLiteral("XYZ")){
+                                const auto* field=canvas.findChild<QDoubleSpinBox*>(QStringLiteral("TransformDelta")+axis);
+                                const auto* input=field?field->findChild<QLineEdit*>():nullptr;
+                                values.append(QJsonArray{field&&field->isVisible()?field->width():0,
+                                                        input&&input->isVisible()?input->width():0});
+                            }
+                            return values;
+                        };
+                        const auto first=fieldWidths();
+                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                        const auto shown=fieldWidths();
+                        // A Studio window's Show handler scans all descendant forms.
+                        configureStudioNumericForms(&canvas);
+                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                        const auto afterFormFit=fieldWidths();
+                        const auto key=[&](int value){
+                            QKeyEvent e(QEvent::KeyPress,value,Qt::NoModifier);
+                            QApplication::sendEvent(&canvas,&e);
+                        };
+                        key(tool==HullTransform::Move?Qt::Key_S:Qt::Key_G);
+                        key(tool==HullTransform::Move?Qt::Key_G:tool==HullTransform::Scale?Qt::Key_S:Qt::Key_R);
+                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                        const auto switched=fieldWidths();
+                        bool usable=first==shown&&shown==afterFormFit&&afterFormFit==switched;
+                        for(const auto& entry:first){
+                            const auto pair=entry.toArray();
+                            usable&=entry==first.at(0)&&pair.at(0).toInt()>=48&&pair.at(0).toInt()<80&&pair.at(1).toInt()>=32;
+                        }
+                        stable&=usable;
+                        QJsonObject observed{{"tool",int(tool)},{"kind",int(kind)},
+                            {"first",first},{"shown",shown},{"after_form_fit",afterFormFit},{"after_shortcut",switched}};
+                        if(tool==HullTransform::Rotate&&kind==HullEntity::Edge){
+                            auto* panel=canvas.findChild<QWidget*>("TransformValueEditor");
+                            auto* field=canvas.findChild<QDoubleSpinBox*>("TransformDeltaY");
+                            auto* input=field?field->findChild<QLineEdit*>():nullptr;
+                            if(panel&&input){
+                                const auto savedMotion=qApp->property("studio_motion_enabled");
+                                qApp->setProperty("studio_motion_enabled",true);
+                                canvas.setAnimationsEnabled(true);
+                                panel->grab().save(workflowOutput_+"/transform-editor-compact.png");
+                                input->setFocus();
+                                const auto type=[&](const QString& digits){
+                                    input->selectAll();
+                                    for(auto ch:digits){
+                                        QKeyEvent press(QEvent::KeyPress,0,Qt::NoModifier,QString(ch));
+                                        QApplication::sendEvent(input,&press);
+                                    }
+                                };
+                                const auto wait=[](int msec){
+                                    QEventLoop clock;
+                                    QTimer::singleShot(msec,&clock,&QEventLoop::quit);
+                                    clock.exec(QEventLoop::ExcludeUserInputEvents);
+                                };
+                                const QString digits="-179"+field->locale().decimalPoint()+"12345678";
+                                const int compact=field->width();
+                                type(digits);
+                                const int initialGrow=field->width();
+                                wait(48);
+                                const int duringGrow=field->width();
+                                wait(180);
+                                const int expanded=field->width();
+                                const auto expandedRows=fieldWidths();
+                                const bool intact=input->text()==digits&&input->cursorPosition()==digits.size()&&
+                                    input->width()>=input->fontMetrics().horizontalAdvance(digits)&&
+                                    expandedRows[0]==expandedRows[1]&&expandedRows[1]==expandedRows[2];
+                                panel->grab().save(workflowOutput_+"/transform-editor-expanded.png");
+                                type("0");
+                                const int initialShrink=field->width();
+                                wait(48);
+                                const int duringShrink=field->width();
+                                wait(180);
+                                const int settled=field->width();
+                                animated=intact&&initialGrow==compact&&duringGrow>compact&&expanded>duringGrow&&
+                                    initialShrink==expanded&&duringShrink<expanded&&duringShrink>compact&&settled==compact;
+                                observed["animation_widths"]=QJsonArray{compact,initialGrow,duringGrow,expanded,
+                                    initialShrink,duringShrink,settled};
+                                qApp->setProperty("studio_motion_enabled",savedMotion);
+                            }
+                        }
+                        widths.append(observed);
+                    }
+                QApplication::setActiveWindow(active);
+                workflowArtifacts_["transform_editor_widths"]=widths;
+                workflowCase("transform-input-width-is-stable-from-first-selection",stable);
+                workflowCase("transform-input-width-animates-with-edited-text",animated);
+            }
             { // Isolate the pending frame: suppress all other ink and compare the old and new crease positions.
                 HullView release;release.resize(500,320);release.setProjection(HullProjection::Profile);release.setAnimationsEnabled(false);
                 auto staged=std::make_shared<fs::ModelSnapshot>(*sample);auto topology=std::make_shared<fs::SurfaceTopology>();
@@ -389,11 +611,91 @@ void MainWindow::viewportStep(){
                 view->setSnapshot(sample);view->finishPresentation();view->fit();
             }
             // Do not count legend swatches: inspect the middle of each actual edge.
-            auto nearColor=[&](const QImage& image,double x,double z,QColor color){const QPoint pt=at(x,z).toPoint();
+            auto nearColor=[&](const QImage& image,double x,double z,QColor color){const QPoint pt=(at(x,z)*image.devicePixelRatio()).toPoint();
                 for(int dx=-2;dx<=2;++dx)for(int dy=-9;dy<=9;++dy){const auto c=image.pixelColor(pt+QPoint(dx,dy));
                     if(abs(c.red()-color.red())+abs(c.green()-color.green())+abs(c.blue()-color.blue())<70)return true;}return false;};
+            const auto mouse=[&](QEvent::Type type,QPointF point,Qt::KeyboardModifiers modifiers=Qt::NoModifier){
+                QMouseEvent event(type,point,point,
+                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,modifiers);
+                QApplication::sendEvent(view,&event);
+            };
             if(!view->selectDisplayMode("inspect_lines"))return;
             const auto linesImage=view->image();workflowCase("edge-types-visible-on-geometry",nearColor(linesImage,0,.5,QColor("#14699e"))&&nearColor(linesImage,3,.5,QColor("#a12677"))&&nearColor(linesImage,1,.5,QColor("#ac4a00")));
+            {
+                for(int kind=1;kind<=4;++kind)view->setSectionVisible(kind,true);
+                const auto edgeScreen=view->grab().toImage();
+                const auto edgeExport=view->image();
+                view->selectDisplayMode("wireframe");
+                const auto wireframe=view->image();
+                auto guides=std::make_shared<fs::ModelSnapshot>(*sample);
+                ++guides->revision;
+                for(int kind=1;kind<=4;++kind){
+                    fs::Section section;
+                    section.kind=kind;
+                    section.paths={{{.3,0,.12*kind},{2.7,0,.12*kind}}};
+                    guides->sections.append(section);
+                }
+                const auto path=[](double z){return fs::SectionSpline{{{.3,0,z},{2.7,0,z}},{true,true}};};
+                guides->showControlCurves=guides->showFlowlines=guides->showMarkers=true;
+                guides->controlCurves.append(fs::AuxiliaryCurve{31,{},0x991174,path(.6)});
+                guides->flowlines.append(fs::AuxiliaryCurve{32,{},0x227736,path(.72)});
+                guides->markers.append(fs::ReferenceMarker{0,true,0x223973,path(.84)});
+                view->setSnapshot(guides);view->finishPresentation();
+                workflowCase("wireframe-still-displays-auxiliary-lines",view->image()!=wireframe);
+                view->selectDisplayMode("inspect_lines");
+                workflowCase("line-types-excludes-auxiliary-lines-from-canvas-and-legend",
+                    view->grab().toImage()==edgeScreen&&view->image()==edgeExport);
+                workflowCase("line-types-keeps-boundary-crease-and-loose-edge-pickable",
+                    view->entityAt(at(0,.5))==11&&view->entityAt(at(1,.5))==12&&view->entityAt(at(3,.5))==14);
+                auto curves=std::make_shared<fs::ModelSnapshot>(*guides);
+                ++curves->revision;
+                curves->controlCurves.append(fs::AuxiliaryCurve{33,{},0x991174,path(.40)});
+                curves->flowlines.append(fs::AuxiliaryCurve{34,{},0x227736,path(.28)});
+                view->setSnapshot(curves);view->finishPresentation();view->selectDisplayMode("wireframe");
+                auto stroke=[&](double from,double to,Qt::KeyboardModifiers modifiers=Qt::NoModifier){
+                    mouse(QEvent::MouseButtonPress,at(1.45,from),modifiers);
+                    mouse(QEvent::MouseMove,at(1.45,(from+to)/2),modifiers);
+                    mouse(QEvent::MouseButtonRelease,at(1.45,to),modifiers);
+                };
+                for(const auto kind:{HullEntity::Curve,HullEntity::Flowline}){
+                    const bool flow=kind==HullEntity::Flowline;
+                    const QString prefix=flow?"flowline-":"control-curve-";
+                    const fs::EntityId upper=flow?32:31,lower=flow?34:33;
+                    const double z=flow?.72:.60;
+                    view->setSelectionKind(kind);
+                    mouse(QEvent::MouseButtonPress,at(1.45,.12));
+                    mouse(QEvent::MouseMove,at(1.45,.94));
+                    const auto preview=view->grab().toImage();
+                    preview.save(workflowOutput_+"/"+prefix+"stroke-preview.png");
+                    const bool highlighted=nearColor(preview,2.25,z,QColor("#a04322"));
+                    workflowCase(prefix+"stroke-highlight-before-release",
+                        view->selectedEntities().isEmpty()&&highlighted,
+                        QString("selected=%1 highlighted=%2 pixel=%3,%4").arg(view->selectedEntities().size()).arg(highlighted)
+                            .arg(at(2.25,z).x()).arg(at(2.25,z).y()));
+                    mouse(QEvent::MouseButtonRelease,at(1.45,.94));
+                    workflowCase(prefix+"stroke-selects-only-active-curve-type",view->selectedEntities()==QSet<fs::EntityId>{upper,lower});
+                    mouse(QEvent::MouseButtonPress,at(1.45,z));mouse(QEvent::MouseButtonRelease,at(1.45,z));
+                    workflowCase(prefix+"click-still-selects-one",view->selectedEntities()==QSet<fs::EntityId>{upper});
+                    stroke(.15,.47,Qt::ControlModifier);
+                    workflowCase(prefix+"stroke-adds-to-selection",view->selectedEntities()==QSet<fs::EntityId>{upper,lower});
+                    mouse(QEvent::MouseButtonPress,at(1.45,.5));mouse(QEvent::MouseMove,at(1.45,.93));
+                    QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                    QApplication::sendEvent(view,&escape);
+                    mouse(QEvent::MouseButtonRelease,at(1.45,.93));
+                    workflowCase(prefix+"stroke-escape-preserves-selection",view->selectedEntities()==QSet<fs::EntityId>{upper,lower});
+                }
+                auto hidden=std::make_shared<fs::ModelSnapshot>(*curves);
+                ++hidden->revision;
+                hidden->showControlCurves=hidden->showFlowlines=false;
+                view->setSnapshot(hidden);view->finishPresentation();
+                bool hiddenIgnored=true;
+                for(const auto kind:{HullEntity::Curve,HullEntity::Flowline}){
+                    view->setSelectionKind(kind);stroke(.12,.94);hiddenIgnored&=view->selectedEntities().isEmpty();
+                }
+                workflowCase("curve-stroke-ignores-hidden-curves",hiddenIgnored);
+                view->setSnapshot(sample);view->finishPresentation();
+            }
             for(const auto& mode:{QStringLiteral("inspect_faces"),QStringLiteral("inspect_lines")}){
                 view->selectDisplayMode("wireframe");
                 view->setSelectionKind(HullEntity::Point);
@@ -412,12 +714,12 @@ void MainWindow::viewportStep(){
                 withNet.save(workflowOutput_+"/"+mode+"-control-points.png");
                 view->setSelectedPoints({});
             }
-            const auto mouse=[&](QEvent::Type type,QPointF point,Qt::KeyboardModifiers modifiers=Qt::NoModifier){
-                QMouseEvent event(type,point,point,
-                    type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
-                    type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,modifiers);
-                QApplication::sendEvent(view,&event);
-            };
+            view->selectDisplayMode("wireframe");
+            view->setSelectionKind(HullEntity::Layer);
+            mouse(QEvent::MouseButtonPress,at(.5,.5));mouse(QEvent::MouseButtonRelease,at(.5,.5));
+            workflowCase("layer-mode-click-selects-all-visible-faces-in-layer",
+                view->entityAt(at(.5,.5))==1&&view->selectedEntities()==QSet<fs::EntityId>{101,102});
+            view->setSelectedEntities(HullEntity::Face,{});
             const auto sweep=[&](HullEntity kind,QSet<fs::EntityId> expected){view->selectDisplayMode(kind==HullEntity::Face?"inspect_faces":"inspect_lines");
                 if(view->selectionKind()!=kind)return false;
                 mouse(QEvent::MouseButtonPress,at(-.1,.5));mouse(QEvent::MouseMove,at(1.5,.5));mouse(QEvent::MouseButtonRelease,at(2.7,.65));
@@ -439,24 +741,24 @@ void MainWindow::viewportStep(){
             };
             workflowCase("selected-faces-axis-moves-unique-vertices",dragAxis(1,.5,{1,2,3,5,6,7}));
             view->setSelectedEntities({101});
-            mouse(QEvent::MouseButtonPress,at(1.25,.3),Qt::ShiftModifier);
-            mouse(QEvent::MouseMove,at(1.55,.3),Qt::ShiftModifier);
-            mouse(QEvent::MouseButtonRelease,at(1.8,.3),Qt::ShiftModifier);
-            workflowCase("shift-stroke-adds-face",view->selectedEntities()==QSet<fs::EntityId>{101,102});
+            mouse(QEvent::MouseButtonPress,at(1.25,.3),Qt::ControlModifier);
+            mouse(QEvent::MouseMove,at(1.55,.3),Qt::ControlModifier);
+            mouse(QEvent::MouseButtonRelease,at(1.8,.3),Qt::ControlModifier);
+            workflowCase("ctrl-stroke-adds-face",view->selectedEntities()==QSet<fs::EntityId>{101,102});
             view->selectDisplayMode("inspect_lines");view->setSelectedEntities({11});
             workflowCase("selected-edge-axis-moves-both-ends",dragAxis(0,.5,{1,5}));
-            mouse(QEvent::MouseButtonPress,at(1.25,.2),Qt::ShiftModifier);
-            mouse(QEvent::MouseMove,at(1.85,.2),Qt::ShiftModifier);
-            mouse(QEvent::MouseButtonRelease,at(2.2,.2),Qt::ShiftModifier);
-            workflowCase("shift-stroke-adds-edge",view->selectedEntities()==QSet<fs::EntityId>{11,13});
+            mouse(QEvent::MouseButtonPress,at(1.25,.2),Qt::ControlModifier);
+            mouse(QEvent::MouseMove,at(1.85,.2),Qt::ControlModifier);
+            mouse(QEvent::MouseButtonRelease,at(2.2,.2),Qt::ControlModifier);
+            workflowCase("ctrl-stroke-adds-edge",view->selectedEntities()==QSet<fs::EntityId>{11,13});
             view->setSelectionKind(HullEntity::Curve);bool overrideHeld=view->selectionKind()==HullEntity::Edge;
             view->selectDisplayMode("wireframe");workflowCase("inspection-restores-latest-global-picker",overrideHeld&&view->selectionKind()==HullEntity::Curve);
             view->setSelectionKind(HullEntity::Point);
             view->setSelectedPoints({1});
-            mouse(QEvent::MouseButtonPress,at(.8,.2),Qt::ShiftModifier);
-            mouse(QEvent::MouseMove,at(1.1,.1),Qt::ShiftModifier);
-            mouse(QEvent::MouseButtonRelease,at(1.2,-.1),Qt::ShiftModifier);
-            workflowCase("shift-box-keeps-point-outside-box",view->selectedPoints()==QSet<fs::EntityId>{1,2});
+            mouse(QEvent::MouseButtonPress,at(.8,.2),Qt::ControlModifier);
+            mouse(QEvent::MouseMove,at(1.1,.1),Qt::ControlModifier);
+            mouse(QEvent::MouseButtonRelease,at(1.2,-.1),Qt::ControlModifier);
+            workflowCase("ctrl-box-keeps-point-outside-box",view->selectedPoints()==QSet<fs::EntityId>{1,2});
             // Dense curved panel. Pan across tile boundaries and return along the same track.
             auto dense=std::make_shared<fs::ModelSnapshot>();
             dense->documentId="dense-pan";dense->layers.append(fs::Layer{1,"shell"});
@@ -526,7 +828,7 @@ void MainWindow::viewportStep(){
                 QKeyEvent up(QEvent::KeyRelease,mods.testFlag(Qt::ShiftModifier)?Qt::Key_Shift:Qt::Key_Control,Qt::NoModifier);QApplication::sendEvent(picking,&up);
             };
             for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){
-                setSelectionKind(kind);selectPoints({});bool verified=false;
+                setSelectionKind(kind);picking->setSelectionKind(kind);selectPoints({});bool verified=false;
                 for(int y=12;y<picking->height()-12&&!verified;y+=9)for(int x=12;x<picking->width()-12&&!verified;x+=9){
                     const QPoint at(x,y);auto id=picking->entityAt(at);if(!id)continue;
                     click(at,Qt::NoModifier);click(at,Qt::NoModifier);
@@ -594,7 +896,7 @@ void MainWindow::viewportStep(){
                 if(pointPopup_)pointPopup_->hide();
             }
             for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){
-                setSelectionKind(kind);QList<QPair<fs::EntityId,QPointF>> hits;
+                setSelectionKind(kind);picking->setSelectionKind(kind);QList<QPair<fs::EntityId,QPointF>> hits;
                 const auto collect=[&](fs::Vec3 p){
                     const auto pixel=picking->project(p);if(!picking->rect().adjusted(8,8,-8,-8).contains(pixel.toPoint()))return;
                     const auto id=picking->entityAt(pixel);if(!id)return;
@@ -616,12 +918,12 @@ void MainWindow::viewportStep(){
                 if(hits.size()!=2){workflowCases_.append(QJsonObject{{"name",prefix+"-modifier-picking"},{"status","not_run"},{"message","Fixture has no two distinct pickable targets"}});continue;}
                 const auto selected=[&]{return kind==HullEntity::Point?selection_:entitySelection_;};
                 const auto selectFirst=[&]{if(kind==HullEntity::Point)selectPoints({hits[0].first});else selectEntities(kind,{hits[0].first});};
-                selectFirst();click(hits[1].second,Qt::ShiftModifier);
-                workflowCase(prefix+"-shift-click-adds",selected()==QSet<fs::EntityId>{hits[0].first,hits[1].first});
-                click(hits[1].second,Qt::ShiftModifier);
-                workflowCase(prefix+"-shift-click-removes",selected()==QSet<fs::EntityId>{hits[0].first});
+                selectFirst();click(hits[1].second,Qt::ControlModifier);
+                workflowCase(prefix+"-ctrl-click-adds",selected()==QSet<fs::EntityId>{hits[0].first,hits[1].first});
                 click(hits[1].second,Qt::ControlModifier);
-                workflowCase(prefix+"-ctrl-click-is-not-additive",selected()==QSet<fs::EntityId>{hits[1].first});
+                workflowCase(prefix+"-ctrl-click-removes",selected()==QSet<fs::EntityId>{hits[0].first});
+                click(hits[1].second,Qt::ShiftModifier);
+                workflowCase(prefix+"-shift-click-is-not-additive",selected()==QSet<fs::EntityId>{hits[1].first});
             }
             setSelectionKind(HullEntity::Point);selectPoints({});
         }

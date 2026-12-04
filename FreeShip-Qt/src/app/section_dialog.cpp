@@ -61,9 +61,22 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
     connect(addOne_,&QAction::triggered,this,[this]{add(false);});connect(addRange_,&QAction::triggered,this,[this]{add(true);});
     connect(clear_,&QAction::triggered,this,&SectionDialog::clearCurrent);
     tabs_=new QTabWidget;for(const auto* name:{uiText("横剖线"),uiText("纵剖线"),uiText("水线"),uiText("斜剖线")})tabs_->addTab(new QWidget,QString::fromUtf8(name));
+    auto* stationActions=new QWidget;
+    auto* actionRow=new QHBoxLayout(stationActions);
+    actionRow->setContentsMargins(0,0,0,0);
+    actionRow->setSpacing(6);
+    comparison_=new QPushButton(studioIcon("Sections"),uiText("横剖线对照…"));
+    comparison_->setProperty("section_operation","compare");
     templates_=new QPushButton(studioIcon("Print"),uiText("导出横剖面图…"));
-    templates_->setProperty("section_operation","templates");tabs_->setCornerWidget(templates_);
+    templates_->setProperty("section_operation","templates");
+    actionRow->addWidget(comparison_);
+    actionRow->addWidget(templates_);
+    tabs_->setCornerWidget(stationActions,Qt::TopRightCorner);
     connect(templates_,&QPushButton::clicked,this,[this]{if(onTemplates)onTemplates(selectedIndices());});
+    connect(comparison_,&QPushButton::clicked,this,[this]{
+        const auto ids=selectedIndices();
+        if(onComparison)onComparison(ids.isEmpty()?-1:*std::min_element(ids.cbegin(),ids.cend()));
+    });
     // A fixed pixel cap clips the tab labels when the dialog font grows.
     tabs_->setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed);layout->addWidget(tabs_);
     table_=new QTableWidget(0,3);table_->setObjectName("SectionDefinitions");
@@ -81,13 +94,6 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
     table_->horizontalHeader()->setMinimumSectionSize(55);
     table_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);table_->setColumnWidth(0,180);
     table_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);layout->addWidget(table_,1);
-    comparison_=new QPushButton(studioIcon("Sections"),uiText("横剖线对照…"));
-    comparison_->setProperty("section_operation","compare");
-    layout->addWidget(comparison_,0,Qt::AlignRight);
-    connect(comparison_,&QPushButton::clicked,this,[this]{
-        const auto ids=selectedIndices();
-        if(onComparison)onComparison(ids.isEmpty()?-1:*std::min_element(ids.cbegin(),ids.cend()));
-    });
     error_=new StudioMessage(StudioMessageRole::Warning);error_->setObjectName("SectionWarning");layout->addWidget(error_);
     connect(tabs_,&QTabWidget::currentChanged,this,[this]{refill();});
     connect(table_,&QTableWidget::itemSelectionChanged,this,&SectionDialog::selectionChanged);
@@ -179,9 +185,8 @@ void SectionDialog::submit(const QString& operation,int sectionKind,QJsonObject 
 void SectionDialog::setEditingEnabled(bool enabled){enabled_=enabled;table_->setEnabled(enabled);tabs_->setEnabled(enabled);updateActions();}
 void SectionDialog::updateActions(){
     addOne_->setEnabled(enabled_);addRange_->setEnabled(enabled_);clear_->setEnabled(enabled_&&table_->rowCount()>0);
-    templates_->setVisible(kind()==1);
+    tabs_->cornerWidget(Qt::TopRightCorner)->setVisible(kind()==1);
     templates_->setEnabled(enabled_ && !pending_ && model_);
-    comparison_->setVisible(kind()==1);
     comparison_->setEnabled(templates_->isEnabled() && table_->rowCount()>0);
 }
 void SectionDialog::selectionChanged(){updateActions();if(onSelection)onSelection(kind(),pending_?QSet<int>{}:selectedIndices());}

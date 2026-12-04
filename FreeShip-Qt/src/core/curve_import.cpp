@@ -4,6 +4,7 @@
 #include "curve_import.h"
 #include "native/geometry.h"
 #include "native/subdivision.h"
+#include <QFile>
 #include <QHash>
 #include <QSet>
 #include "exchange_text.h"
@@ -19,12 +20,28 @@ namespace {
 using Curve=QVector<Vec3>;
 [[noreturn]] void bad(const QString& why){throw std::invalid_argument(("曲线导入："+why).toUtf8().constData());}
 double stored(double x){volatile float f=float(x);if(!std::isfinite(f)||std::abs(f)>1e9)bad("坐标超出范围。");return f;}
-double value(QString text){bool ok=false;double n=text.trimmed().toDouble(&ok);if(!ok||!std::isfinite(n)||std::abs(n)>1e9)bad("无效数字："+text.left(40));return n;}
+double value(const QString& text, bool allowDecimalComma = false) {
+    QString number = text.trimmed();
+    if (allowDecimalComma)
+        number.replace(',', '.');
+    bool ok = false;
+    const double result = number.toDouble(&ok);
+    if (!ok || !std::isfinite(result) || std::abs(result) > 1e9)
+        bad("无效数字：" + text.left(40));
+    return result;
+}
 int count(QString text,int low,int high){bool ok=false;int n=text.trimmed().toInt(&ok);if(!ok||n<low||n>high)bad("数量或单位标识无效："+text.left(40));return n;}
 double scale(const QString& u){if(u=="m"||u=="ft")return 1;if(u=="mm")return .001;if(u=="cm")return .01;if(u=="in")return .0254;bad("未知单位。");}
-Vec3 point(QString line,double factor,bool fullPrecision){
+QString unitFromHeader(const QString& line) {
+    bool ok = false;
+    const int code = line.trimmed().toInt(&ok);
+    if (ok && code == 0) return QStringLiteral("m");
+    if (ok && code == 1) return QStringLiteral("ft");
+    return {};
+}
+Vec3 point(QString line,double factor,bool fullPrecision,bool allowDecimalComma){
     auto fields=line.simplified().split(' ',Qt::SkipEmptyParts);if(fields.size()!=3)bad("每行必须有 X Y Z 三个坐标。");
-    auto coordinate=[&](int at){const double v=value(fields[at])*factor;return fullPrecision?v:stored(v);};
+    auto coordinate=[&](int at){const double v=value(fields[at],allowDecimalComma)*factor;return fullPrecision?v:stored(v);};
     return {coordinate(0),coordinate(1),coordinate(2)};
 }
 struct Reader {
@@ -51,7 +68,8 @@ void appendCurve(Parsed& p,Curve& curve){
 }
 Parsed parse(Reader& r,const QString& format,const Options& o,bool fullPrecision=false){
     Parsed p;p.columns=o.columns?o.columns:8;int total=0;
-    auto add=[&](Curve& curve,QString line,double factor){if(++total>100000)bad("输入坐标超过 100000 个。");curve.append(point(line,factor,fullPrecision));};
+    const bool allowDecimalComma = format == "chines" || format == "surface";
+    auto add=[&](Curve& curve,QString line,double factor){if(++total>100000)bad("输入坐标超过 100000 个。");curve.append(point(line,factor,fullPrecision,allowDecimalComma));};
     if(format=="hull"){
         p.units="ft";p.density=1.0;
         const int chines=count(r.next(),2,256);QVector<Curve> basic(chines),intermediate(chines);
@@ -84,11 +102,17 @@ Parsed parse(Reader& r,const QString& format,const Options& o,bool fullPrecision
         }
         appendCurve(p,curve);
     }else{
-        p.units=count(r.next(),0,1)?"ft":"m";Curve curve;
+        const QString header = unitFromHeader(r.lines.first());
+        if (!header.isEmpty()) r.next();
+        const QString units = o.textCurveUnits.isEmpty() ? (header.isEmpty() ? QStringLiteral("m") : header)
+                                                       : o.textCurveUnits;
+        p.units = units == "ft" ? "ft" : "m";
+        const double factor = scale(units);
+        Curve curve;
         while(r.at<r.lines.size()){
             auto line=r.next().trimmed();
             if(line.compare("EOF",Qt::CaseInsensitive)==0){appendCurve(p,curve);r.end();break;}
-            if(line.isEmpty())appendCurve(p,curve);else add(curve,line,1);
+            if(line.isEmpty())appendCurve(p,curve);else add(curve,line,factor);
         }
         appendCurve(p,curve);
     }
@@ -475,9 +499,17 @@ int defaultSurfaceColumns(const QByteArray& bytes) {
     return surfaceColumns(parse(reader, "surface", {}).curves.size());
 }
 
-TextCurveSource textCurveSource(const QByteArray& bytes) {
+QString textCurveFileUnitHint(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return unitFromHeader(QString::fromUtf8(file.readLine(16386)));
+}
+
+TextCurveSource textCurveSource(const QByteArray& bytes,const QString& units) {
     Reader reader(bytes);
-    auto data=parse(reader,"surface",{},true);
+    Options options;
+    options.textCurveUnits = units;
+    auto data=parse(reader,"surface",options,true);
     return {data.units,std::move(data.curves)};
 }
 

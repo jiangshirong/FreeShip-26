@@ -15,8 +15,8 @@
 #include <array>
 #include <functional>
 
-enum class ShortcutGesture { None, Click, DoubleClick, TitleBarDoubleClick, Pan, Rotate, Box, Drag, Wheel };
-enum class ShortcutScope { None, Current, CurrentOrLines, Perspective, Point, PointEdgeFace };
+enum class ShortcutGesture { None, Click, DoubleClick, TitleBarDoubleClick, Pan, Rotate, Orbit, Box, Drag, Wheel };
+enum class ShortcutScope { None, Current, CurrentOrLines, Perspective, Point, PointEdgeFace, Plate, Table };
 
 inline QWidget* shortcutScopeIcons(ShortcutScope scope,const QString& description,QWidget* owner){
     auto* cell=new QWidget;
@@ -35,6 +35,11 @@ inline QWidget* shortcutScopeIcons(ShortcutScope scope,const QString& descriptio
         label->setPixmap(studioIcon(icon).pixmap(QSize(20,20),owner->devicePixelRatioF()));
         layout->addWidget(label);
     };
+    if (scope == ShortcutScope::Plate || scope == ShortcutScope::Table) {
+        add(row,scope==ShortcutScope::Plate?"PlatePiece":"ResultsTable",description);
+        row->addStretch();
+        return cell;
+    }
     if (scope == ShortcutScope::Point || scope == ShortcutScope::PointEdgeFace) {
         add(row, "Point", uiText("点"));
         if (scope == ShortcutScope::PointEdgeFace) {
@@ -82,14 +87,15 @@ protected:
         const QColor ink("#315b55"), accent("#007e74"), fill("#cae8da");
         if(gesture_==ShortcutGesture::Wheel){paintWheel(painter,ink,accent,fill);return;}
         if(gesture_==ShortcutGesture::TitleBarDoubleClick){paintTitleBarDoubleClick(painter,ink,accent,fill);return;}
-        const bool dragging=gesture_==ShortcutGesture::Pan||gesture_==ShortcutGesture::Rotate||
+        const bool orbit=gesture_==ShortcutGesture::Orbit;
+        const bool dragging=gesture_==ShortcutGesture::Pan||gesture_==ShortcutGesture::Rotate||orbit||
             gesture_==ShortcutGesture::Box||gesture_==ShortcutGesture::Drag;
         const bool right=gesture_==ShortcutGesture::Pan;
         const qreal progress=qBound(0.,(phase_-.15)/.58,1.);
         const bool active=dragging?(phase_>=.15&&phase_<.74):
             (phase_>.2&&phase_<.30)||(gesture_==ShortcutGesture::DoubleClick&&phase_>.39&&phase_<.49);
         const qreal x=dragging?4+51*progress:4;
-        const qreal y=gesture_==ShortcutGesture::Rotate?8+6*std::sin(progress*3.14159):8;
+        const qreal y=(gesture_==ShortcutGesture::Rotate||orbit)?8+6*std::sin(progress*3.14159):8;
         if(dragging){
             painter.setPen(QPen(QColor("#9dbdb1"),1,Qt::DashLine));
             if(gesture_==ShortcutGesture::Box){
@@ -99,7 +105,7 @@ protected:
         painter.setPen(QPen(ink,1.5));
         painter.setBrush(Qt::white);
         painter.drawRoundedRect(QRectF(x,y,18,26),8,8);
-        if(active){
+        if(active&&!orbit){
             QPainterPath button;
             const qreal edge=right?x+18:x, middle=x+9;
             button.moveTo(middle,y+1);
@@ -108,7 +114,10 @@ protected:
             painter.fillPath(button,fill);
         }
         painter.drawLine(QPointF(x+1,y+10),QPointF(x+17,y+10));
-        painter.drawLine(QPointF(x+9,y+1),QPointF(x+9,y+10));
+        if(orbit){
+            painter.setBrush(active?fill:Qt::white);
+            painter.drawRoundedRect(QRectF(x+7,y+2,4,7),2,2);
+        }else painter.drawLine(QPointF(x+9,y+1),QPointF(x+9,y+10));
         if(active&&!dragging){
             painter.setPen(QPen(accent,1.5));
             painter.setBrush(Qt::NoBrush);
@@ -200,6 +209,7 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         return source.isEmpty()?QString(uiText("当前工作区")):uiText(source);
     };
     for(const auto* action:owner->findChildren<QAction*>()){
+        if(action->property("viewport_selection_mode").isValid())continue;
         if(action->property("coordinate_axis").isValid())continue;
         const auto fileOperation=action->property("file_operation").toString();
         if(fileOperation=="save"||action->property("operation")=="delete")continue;
@@ -221,18 +231,22 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         for(const auto& key:shortcut->keys())add(group,description,key.toString(QKeySequence::NativeText),scope,ShortcutGesture::None,scopeIcons);
     }
     add(Selection,uiText("框选控制点"),uiText("空白处左键拖动"),uiText("点"),ShortcutGesture::Box,ShortcutScope::Point);
-    add(Selection,uiText("增选或取消选择"),uiText("Shift + 左键单击"),uiText("点、边、面"),ShortcutGesture::Click,ShortcutScope::PointEdgeFace,"Shift");
-    add(Selection,uiText("追加选择"),uiText("Shift + 左键拖动"),uiText("点、边、面"),ShortcutGesture::Drag,ShortcutScope::PointEdgeFace,"Shift");
+    add(Selection,uiText("增选或取消选择"),uiText("Ctrl + 左键单击"),uiText("点、边、面"),ShortcutGesture::Click,ShortcutScope::PointEdgeFace,"Ctrl");
+    add(Selection,uiText("追加选择"),uiText("Ctrl + 左键拖动"),uiText("点、边、面"),ShortcutGesture::Drag,ShortcutScope::PointEdgeFace,"Ctrl");
     add(Selection,uiText("查看点、边或面的详情"),uiText("再次单击同一已选对象"),uiText("点、边、面"),ShortcutGesture::Click,ShortcutScope::PointEdgeFace);
     add(Selection,uiText("移动"),"G",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
     add(Selection,uiText("缩放"),"S",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
     add(Selection,uiText("旋转"),"R",uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
     add(Selection,uiText("绕船中旋转"),QStringLiteral("R → R"),uiText("点、边、面"),ShortcutGesture::None,ShortcutScope::PointEdgeFace);
+    for(const auto* action:owner->findChildren<QAction*>())
+        if(action->property("viewport_selection_mode").isValid())
+            add(Selection,studioMenuCaption(action->text()),action->shortcut().toString(QKeySequence::NativeText),
+                uiText("当前视图"),ShortcutGesture::None,ShortcutScope::Current);
     add(View,uiText("平移视图"),uiText("右键拖动"),uiText("当前视图或型线图窗口"),ShortcutGesture::Pan,ShortcutScope::CurrentOrLines);
-    add(View,uiText("旋转视角"),uiText("Ctrl + 左键拖动"),uiText("透视图"),ShortcutGesture::Rotate,ShortcutScope::Perspective,"Ctrl");
-    add(Tools,uiText("旋转板片"),uiText("Ctrl + 左键拖动"),uiText("板材展开"),ShortcutGesture::Rotate,ShortcutScope::None,"Ctrl");
+    add(View,uiText("旋转视角"),uiText("鼠标中键拖动"),uiText("透视图"),ShortcutGesture::Orbit,ShortcutScope::Perspective);
+    add(Tools,uiText("旋转板片"),uiText("Ctrl + 左键拖动"),uiText("板材展开"),ShortcutGesture::Rotate,ShortcutScope::Plate,"Ctrl");
     add(View,uiText("缩放视图"),uiText("鼠标滚轮"),uiText("当前视图或型线图窗口"),ShortcutGesture::Wheel,ShortcutScope::CurrentOrLines);
-    add(Tools,uiText("缩放表格"),uiText("Ctrl + 鼠标滚轮"),uiText("计算结果表格"),ShortcutGesture::Wheel,ShortcutScope::None,"Ctrl");
+    add(Tools,uiText("缩放表格"),uiText("Ctrl + 鼠标滚轮"),uiText("计算结果表格"),ShortcutGesture::Wheel,ShortcutScope::Table,"Ctrl");
     add(View,uiText("缩放至全图"),uiText("空白处双击左键"),uiText("当前视图"),ShortcutGesture::DoubleClick,ShortcutScope::Current);
     if(languageShortcut)
         for(const auto& key:languageShortcut->keys())
@@ -255,7 +269,8 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
         table->setItemDelegate(new StudioWidgetCellDelegate(table));
         table->setItemDelegateForColumn(0, new StudioWidgetCellDelegate(table, {}, 0));
         table->setItemDelegateForColumn(2, new StudioWidgetCellDelegate(table, {}, 2));
-        table->setHorizontalHeaderLabels({uiText("操作"), uiText("按键或手势"), uiText(group == Selection ? "操作对象" : "可用位置")});
+        const auto scopeHeading=group==Selection?uiText("操作对象"):group==Tools?uiText("作用对象"):uiText("可用位置");
+        table->setHorizontalHeaderLabels({uiText("操作"), uiText("按键或手势"), scopeHeading});
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table->setSelectionMode(QAbstractItemView::NoSelection);
         table->setShowGrid(false);

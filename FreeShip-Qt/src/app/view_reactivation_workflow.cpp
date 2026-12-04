@@ -67,6 +67,117 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
     const auto wait=[](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
     auto* canvas=viewGrid_->parentWidget();const auto original=session_.model();const bool modified=session_.modified();
     QJsonArray samples;QDir().mkpath(workflowOutput_+"/views");
+    if(property("probe_high_precision_navigation").toBool()){
+        if(!original||original->precision!=3)throw std::runtime_error("The highest subdivision precision was not applied");
+        showStudioMainWindow(this);tabs_->setCurrentIndex(0);
+        for(auto* view:views_){view->setAnimationsEnabled(false);view->finishPresentation();}
+        wait(160);
+        QWidget* handle=nullptr;
+        for(auto* child:canvas->findChildren<QWidget*>(QString{},Qt::FindDirectChildrenOnly))
+            if(child->property("studio_view_divider_axis")=="xy"&&child->isVisible())handle=child;
+        if(!handle)throw std::runtime_error("Missing four-view divider");
+        const auto send=[](QWidget* widget,QEvent::Type type,QPoint at,Qt::MouseButton button,Qt::MouseButtons buttons,Qt::KeyboardModifiers modifiers){
+            QMouseEvent event(type,at,widget->mapToGlobal(at),button,buttons,modifiers);
+            QApplication::sendEvent(widget,&event);
+        };
+        const auto anchors=[&]{
+            QVector<QPointF> result;
+            for(auto* view:views_)result<<view->project(original->minimum)<<view->project(original->maximum);
+            return result;
+        };
+        const auto renders=[&]{
+            int total=0;for(auto* view:views_)total+=view->viewSettingsEvidence()["fill_renders"].toInt();
+            return total;
+        };
+        QJsonObject results;
+        const auto record=[&](const QString& key,HullView* view,bool rotate){
+            const QPoint start=view->rect().center(),travel(72,36);
+            const auto button=rotate?Qt::MiddleButton:Qt::RightButton;
+            const auto modifiers=Qt::NoModifier;
+            const auto initial=anchors();const int before=renders();
+            const auto beforeView=view->viewSettingsEvidence();
+            const bool gpu=beforeView["gpu"].toBool();
+            send(view,QEvent::MouseButtonPress,start,button,button,modifiers);
+            QElapsedTimer elapsed;
+            QJsonArray times,stages;
+            view->measureDragPaint=rotate;
+            bool allPaint=true;
+            constexpr int steps=16;
+            for(int i=1;i<=steps;++i){
+                const auto painted=view->paintCount;
+                elapsed.start();
+                send(view,QEvent::MouseMove,start+travel*i/steps,Qt::NoButton,button,modifiers);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                times.append(elapsed.nsecsElapsed()/1e6);
+                if(rotate)stages.append(view->dragPaintTimings);
+                allPaint&=view->paintCount>painted;
+            }
+            const int during=renders()-before;
+            const auto duringView=view->viewSettingsEvidence();
+            view->measureDragPaint=false;
+            const auto last=anchors();
+            elapsed.start();
+            send(view,QEvent::MouseButtonRelease,start+travel,button,Qt::NoButton,modifiers);
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            const double releaseMs=elapsed.nsecsElapsed()/1e6;
+            workflowCase("highest-precision."+key,allPaint&&initial!=last&&anchors()==last);
+            results[key]=QJsonObject{{"frames_ms",times},{"paint_stages",stages},{"fill_renders",during},{"gpu",gpu},{"release_ms",releaseMs},
+                {"orbit_section_previews",duringView["orbit_section_previews"].toInt()-beforeView["orbit_section_previews"].toInt()},
+                {"pan_frame_reuses",duringView["pan_frame_reuses"].toInt()-beforeView["pan_frame_reuses"].toInt()},
+                {"orbit_section_previews_after_release",view->viewSettingsEvidence()["orbit_section_previews"].toInt()-duringView["orbit_section_previews"].toInt()}};
+        };
+        const auto splitter=[&](const QString& key){
+            const QPoint start=handle->geometry().center(),travel(canvas->width()/9,canvas->height()/10);
+            const auto event=[&](QEvent::Type type,QPoint at,Qt::MouseButton button,Qt::MouseButtons buttons){
+                send(handle,type,handle->mapFrom(canvas,at),button,buttons,Qt::NoModifier);
+            };
+            event(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+            QElapsedTimer elapsed;QJsonArray times;
+            bool tracks=true;
+            const int before=renders();
+            constexpr int steps=16;
+            for(int i=1;i<=steps;++i){
+                const auto at=start+travel*i/steps;
+                std::array<quint64,4> previous{};
+                for(size_t j=0;j<views_.size();++j)previous[j]=views_[j]->paintCount;
+                elapsed.start();
+                event(QEvent::MouseMove,at,Qt::NoButton,Qt::LeftButton);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                times.append(elapsed.nsecsElapsed()/1e6);
+                tracks&=(handle->geometry().center()-at).manhattanLength()<=4;
+                for(size_t j=0;j<views_.size();++j)tracks&=views_[j]->paintCount>previous[j];
+            }
+            const int during=renders()-before;
+            const auto last=anchors();
+            elapsed.start();
+            event(QEvent::MouseButtonRelease,start+travel,Qt::LeftButton,Qt::NoButton);
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            const double releaseMs=elapsed.nsecsElapsed()/1e6;
+            workflowCase("highest-precision."+key,tracks&&last==anchors());
+            results[key]=QJsonObject{{"frames_ms",times},{"fill_renders",during},{"release_ms",releaseMs}};
+        };
+        const auto configure=[&](bool filled){
+            for(auto* view:views_){view->setFillVisible(filled);view->fit();}
+            wait(120);
+        };
+        configure(false);
+        record("wire_pan",views_[1],false);
+        record("wire_orbit",views_[3],true);
+        configure(false);
+        views_[3]->setFillVisible(true);
+        wait(120);
+        splitter("mixed_divider");
+        configure(true);
+        record("filled_pan",views_[3],false);
+        record("filled_orbit",views_[3],true);
+        configure(true);
+        splitter("filled_divider");
+        workflowCase("highest-precision.document-unchanged",session_.model()==original&&session_.modified()==modified);
+        workflowArtifacts_["high_precision_navigation"]=QJsonObject{{"precision",original->precision},
+            {"triangles",original->triangles.size()},{"control_faces",original->faces.size()},
+            {"width",canvas->width()},{"height",canvas->height()},{"operations",results}};
+        return;
+    }
     if(shaded){
         if(!original)throw std::runtime_error("Shaded divider replay requires a model");
         showStudioMainWindow(this);
@@ -358,7 +469,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
         selectEntities(HullEntity::Face,faces);
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         const auto sendStroke=[&](QEvent::Type type,QPoint at,Qt::MouseButton button,Qt::MouseButtons buttons){
-            QMouseEvent event(type,at,faceView->mapToGlobal(at),button,buttons,Qt::ShiftModifier);
+            QMouseEvent event(type,at,faceView->mapToGlobal(at),button,buttons,Qt::ControlModifier);
             QApplication::sendEvent(faceView,&event);
         };
         const QPoint origin(30,35),lineEnd(130,35);

@@ -272,7 +272,9 @@ void MainWindow::modelingAction(const QString& op){
         return;
     }
     if(op=="select_all"||op=="invert_selection"){
-        if(selectionKind_!=HullEntity::Point)setSelectionKind(HullEntity::Point);
+        const auto* view=selectionModeView();
+        if(selectionKind_!=HullEntity::Point||(view&&view->selectionKind()!=HullEntity::Point))
+            setSelectionKind(HullEntity::Point);
         QSet<fs::EntityId> ids;
         for(const auto& p:m->points)ids.insert(p.id);
         if(op=="invert_selection")ids.subtract(selection_);

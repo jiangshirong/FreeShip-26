@@ -3,13 +3,13 @@
 #include "core/model_snapshot.h"
 #include "station_reference_contours.h"
 #include <QDialog>
-#include <QHash>
 #include <atomic>
 #include <memory>
 
 namespace fs::native_geometry { struct DocumentInput; }
 class QComboBox;
 class QLabel;
+class QTableWidget;
 class QPushButton;
 class StudioFlowLayout;
 class ComparisonCanvas;
@@ -32,14 +32,18 @@ private:
     void compareSelected();
     void changeSource(int row);
     void refreshStations();
+    void refreshReferenceStations();
     void readCurrentHull(std::shared_ptr<const fs::ModelSnapshot> model,QString path,QString stateFile);
     void setStations(const fs::ModelSnapshot& model);
     void updateParameterModels();
     void rebuildSourceChips();
     void loadModelSources();
     void showStatus(const QString& text,bool error=false);
-    QComboBox* station_;
+    QComboBox* station_=nullptr;
     QComboBox* sources_=nullptr;
+    QTableWidget* hullStations_=nullptr;
+    QTableWidget* referenceStations_=nullptr;
+    QLabel* referenceTitle_=nullptr;
     QPushButton* browse_=nullptr;
     StudioFlowLayout* chips_=nullptr;
     QString currentName_;
@@ -60,9 +64,9 @@ private:
     ComparisonCanvas* canvas_;
     ComparisonParameters* parameters_=nullptr;
     std::shared_ptr<const fs::document::Fbm> currentFbm_;
-    QVector<QPair<QString,int>> stationItems_;
-    QVector<double> stationPositions_;
-    QHash<int,fs::StationReference> references_;
+    struct StationPosition { int index; double x; };
+    QVector<StationPosition> stationItems_;
+    QVector<fs::StationReference> references_;
     std::shared_ptr<const fs::native_geometry::DocumentInput> document_;
     std::shared_ptr<std::atomic_bool> preparing_,comparing_;
 };

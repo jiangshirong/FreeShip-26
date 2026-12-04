@@ -341,8 +341,8 @@ protected:
     }
 private:
     static constexpr int Open=280,Activate=1050,Finish=2280;
-    static constexpr const char* groups_[]{"选择","图层","视图","计算"};
-    static constexpr const char* groupIcons_[]{"SelectAll","Layers","Observe","Calculate"};
+    static constexpr const char* groups_[]{"点","图层","视图","计算"};
+    static constexpr const char* groupIcons_[]{"Point","Layers","Observe","Calculate"};
     static constexpr const char* results_[]{"points-selected","window-open","waterline-off","submenu-open"};
     QRect toolbarRect()const{
         const int left=qMax(14,(width()-524)/2);
@@ -496,7 +496,7 @@ protected:
     }
 };
 
-inline QDialog* showTutorialGuide(QWidget* owner){
+inline QDialog* showTutorialGuide(QWidget* owner, const std::function<void()>& replayRotation = {}, bool modelOpen = false){
     if(auto* existing=owner?owner->findChild<QDialog*>("TutorialGuide",Qt::FindDirectChildrenOnly):nullptr){
         if(existing->isVisible()){
             existing->raise();existing->activateWindow();return existing;
@@ -509,6 +509,17 @@ inline QDialog* showTutorialGuide(QWidget* owner){
     dialog.resize(1120,740);dialog.setMinimumSize(660,500);styleStudioReadDialog(&dialog);
     auto face=dialog.font();face.setPointSizeF(qMax(10.5,face.pointSizeF()));dialog.setFont(face);
     auto* layout=new QVBoxLayout(&dialog);layout->setContentsMargins(28,24,28,24);layout->setSpacing(24);
+    if(replayRotation){
+        auto* rotation=new QPushButton(&dialog);
+        rotation->setObjectName("TutorialRotationGuide");
+        bindUiText(rotation,"text","重播旋转视角引导");
+        rotation->setEnabled(modelOpen);
+        layout->addWidget(rotation,0,Qt::AlignLeft);
+        QObject::connect(rotation,&QPushButton::clicked,&dialog,[&dialog,replayRotation]{
+            dialog.close();
+            replayRotation();
+        });
+    }
     auto* sections=new QTabWidget(&dialog);
     sections->setObjectName("TutorialSections");
     layout->addWidget(sections,1);

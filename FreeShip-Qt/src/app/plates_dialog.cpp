@@ -40,6 +40,7 @@
 #include <QBuffer>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QTimer>
@@ -192,11 +193,63 @@ public:
     using QGraphicsScene::QGraphicsScene;
     double gridX=0,gridY=0;
     bool recordGeometry=false;
+    bool exportNames=false;
 protected:
     void drawBackground(QPainter* painter,const QRectF& rect)override{
         if(!recordGeometry)paintPlateBackground(*painter,rect,gridX,gridY);
     }
 };
+
+class PlateNameItem final:public QGraphicsSimpleTextItem {
+public:
+    PlateNameItem(const QString& name,QGraphicsItem* plate,const PlateScene& sheet)
+        :QGraphicsSimpleTextItem(name,plate),sheet_(sheet){setAcceptedMouseButtons(Qt::NoButton);}
+    void paint(QPainter* painter,const QStyleOptionGraphicsItem* option,QWidget* widget)override{
+        if(sheet_.exportNames)QGraphicsSimpleTextItem::paint(painter,option,widget);
+    }
+private:
+    const PlateScene& sheet_;
+};
+
+// A low-resolution coverage mask keeps placement queries independent of the
+// number of segments in the unfolded mesh, including exposed section curves.
+class PlateNameSpace {
+public:
+    explicit PlateNameSpace(QSize viewport)
+        :mask_((viewport.width()+step-1)/step,(viewport.height()+step-1)/step,QImage::Format_RGB32){mask_.fill(Qt::black);}
+    void add(QPainter& painter,const QTransform& transform,const QPainterPath& outline,
+             const QVector<QLineF>& boundary,const QVector<fs::PlateCurve>& curves,const PlateStyle& style){
+        painter.setWorldTransform(transform*QTransform::fromScale(1./step,1./step));
+        painter.fillPath(outline,Qt::white);
+        painter.drawLines(boundary);
+        for(const auto& curve:curves)if(style.sections[curve.kind-1])painter.drawPolyline(curve.points);
+        if(style.boxes)painter.drawRect(outline.boundingRect());
+    }
+    void measure(){
+        const int pitch=mask_.width()+1;
+        coverage_.fill(0,pitch*(mask_.height()+1));
+        for(int y=0;y<mask_.height();++y){
+            const auto* row=reinterpret_cast<const QRgb*>(mask_.constScanLine(y));
+            int count=0;
+            for(int x=0;x<mask_.width();++x){
+                count+=qRed(row[x])!=0;
+                coverage_[(y+1)*pitch+x+1]=coverage_[y*pitch+x+1]+count;
+            }
+        }
+    }
+    bool clear(const QRectF& box)const{
+        const int l=qFloor(box.left()/step),r=qCeil(box.right()/step);
+        const int t=qFloor(box.top()/step),b=qCeil(box.bottom()/step),pitch=mask_.width()+1;
+        return l>=0&&t>=0&&r<=mask_.width()&&b<=mask_.height()&&
+               coverage_[b*pitch+r]-coverage_[t*pitch+r]-coverage_[b*pitch+l]+coverage_[t*pitch+l]==0;
+    }
+    QImage& mask(){return mask_;}
+private:
+    static constexpr int step=4;
+    QImage mask_;
+    QVector<int> coverage_;
+};
+
 class PlateItem:public QGraphicsItem {
 public:
     quint64 paintCalls=0;
@@ -205,6 +258,7 @@ public:
     QVector<int> boundaryIndices;
     QHash<int,int> seamByEdge;
     std::function<void()> changed,selected;
+    QRectF nameInkBounds;
     PlateItem(fs::DevelopedPlate& p,double waterline,QColor waterColor):plate(p),underwaterColor(waterColor){
         setFlags(ItemIsMovable|ItemIsSelectable|ItemSendsGeometryChanges);
         setCacheMode(DeviceCoordinateCache);
@@ -236,6 +290,8 @@ public:
         screenFill=outline.path(vertices);screenUnder=wetOutline.path(vertices);
         for(int i=0;i<p.edges.size();++i){const auto& e=p.edges[i];if(e.boundary)boundaryIndices.append(i);QLineF line(plateScreen(p.points[e.a]),plateScreen(p.points[e.b]));(e.boundary?boundary:inner).append(line);
             if(e.error>1e-7)positive.append(line);else if(e.error< -1e-7)negative.append(line);}
+        nameInkBounds=screenFill.boundingRect();
+        for(const auto& curve:screenCurves)nameInkBounds=nameInkBounds.united(curve.points.boundingRect());
     }
     QRectF boundingRect()const override{return fill.boundingRect();}
     QPainterPath shape()const override{return fill;}
@@ -433,6 +489,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
                 painter->restore();
             }
         }
+        drawPlateNames(*painter);
         if(seam_<0&&!hovered_.valid()&&!singleEdge_.valid())return;
         painter->save();painter->setRenderHint(QPainter::Antialiasing);
         auto draw=[&](PlateEdgeHit hit,QColor color,double width){
@@ -467,6 +524,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
             painter->resetTransform();
             const QRectF viewport=view_->viewport()->rect();
             QVector<QRectF> occupied;
+            for(const auto& name:namePlacements_)occupied.append(name.rect);
             for(int plate:{seam.left,seam.right}){
                 if(!items_[plate]->isVisible())continue;
                 for(int end=0;end<seam.ends.size();++end){
@@ -625,6 +683,8 @@ void PlatesDialog::syncPlateVisibility(){
         refreshState();
         refreshDiagnosticFaces();
     }
+    nameLayoutDirty_=true;
+    view_->viewport()->update();
 }
 void PlatesDialog::generateIfNeeded(){
     if(session_.busy()||!session_.model())return;
@@ -700,6 +760,7 @@ void PlatesDialog::receive(const QJsonObject& object){
             resultModel_->revision==model->revision;
         const int active=append?currentPlate():-1;
         static_cast<PlateView*>(view_)->cancelRotation();
+        namePlacements_.clear();
         scene_->clear();items_.clear();
         if(append){
             // Place new plates below the existing layout, including temporarily hidden plates.
@@ -878,6 +939,8 @@ void PlatesDialog::positionChanged(int row){
         label->setText(QString("%1, %2").arg(v.x(),0,'g',6).arg(v.y(),0,'g',6));
     }
     updating_=false;
+    nameLayoutDirty_=true;
+    if(names_->isChecked())view_->viewport()->update();
 }
 void PlatesDialog::placePlate(int row){
     const auto& p=data_->plates[row];auto* item=items_[row];
@@ -897,19 +960,152 @@ void PlatesDialog::updateGrid() {
     scene->invalidate(scene->sceneRect(), QGraphicsScene::BackgroundLayer);
 }
 
+void PlatesDialog::drawPlateNames(QPainter& painter){
+    if(!data_||!names_->isChecked()){namePlacements_.clear();return;}
+    const QTransform sceneToView=painter.worldTransform();
+    const QSize size=view_->viewport()->size();
+    if(size.width()<16||size.height()<16)return;
+    const QRectF viewport(QPointF(6,6),QSizeF(size.width()-12,size.height()-12));
+    QFont nameFont=font();nameFont.setPointSize(fontSize_->value());
+    const QFontMetricsF metrics(nameFont,painter.device());
+    if(nameLayoutDirty_||sceneToView!=nameViewTransform_||size!=nameViewportSize_){
+        const auto previous=std::move(namePlacements_);
+        namePlacements_.clear();
+        QVector<int> visible;
+        QRectF visibleArea(QPointF{},size);
+        QVector<QRectF> occupied;
+        PlateNameSpace space(size);
+        {
+            QPainter mask(&space.mask());
+            mask.setPen(QPen(Qt::white,0));
+            for(int row=0;row<items_.size();++row){
+                const auto* item=static_cast<const PlateItem*>(items_[row]);
+                if(!item->isVisible())continue;
+                const auto transform=item->deviceTransform(sceneToView);
+                if(!transform.mapRect(item->nameInkBounds).intersects(visibleArea))continue;
+                space.add(mask,transform,item->screenFill,item->boundary,item->screenCurves,item->style);
+                if(transform.mapRect(item->boundingRect()).intersects(visibleArea))visible.append(row);
+                if(dimensions_->isChecked())for(auto* child:item->childItems())if(child->data(0).isValid())
+                    occupied.append(child->deviceTransform(sceneToView).mapRect(child->boundingRect()));
+            }
+        }
+        space.measure();
+        const int active=currentPlate();
+        if(const auto i=visible.indexOf(active);i>0)visible.move(i,0);
+        for(int row:visible){
+            const auto* item=static_cast<const PlateItem*>(items_[row]);
+            const auto transform=item->deviceTransform(sceneToView);
+            const QRectF bounds=transform.mapRect(item->boundingRect()).intersected(viewport);
+            if(bounds.isEmpty())continue;
+            const QPointF anchor=bounds.center();
+            const QString text=metrics.elidedText(item->plate.name,Qt::ElideRight,qMax(1.,viewport.width()-12));
+            const QSizeF labelSize(metrics.horizontalAdvance(text)+8,metrics.height()+4);
+            if(labelSize.height()>viewport.height())continue;
+            const auto centered=[&](QPointF center){
+                QRectF box(QPointF{},labelSize);box.moveCenter(center);return box;
+            };
+            const auto available=[&](const QRectF& box,bool avoidPlate){
+                const auto margin=box.adjusted(-2,-2,2,2);
+                if(!viewport.contains(margin)||(avoidPlate&&!space.clear(margin)))return false;
+                return std::none_of(occupied.cbegin(),occupied.cend(),[&](const QRectF& used){return used.intersects(margin);});
+            };
+            QVector<QLineF> screenEdges;
+            screenEdges.reserve(item->boundary.size());
+            for(const auto& edge:item->boundary)screenEdges.append(transform.map(edge));
+            const auto nearestEdge=[&](QPointF point){
+                QPointF nearest=anchor;
+                double best=std::numeric_limits<double>::infinity();
+                for(const auto& edge:screenEdges){
+                    const auto delta=edge.p2()-edge.p1();
+                    const double length=QPointF::dotProduct(delta,delta);
+                    if(length<=0)continue;
+                    const auto p=edge.p1()+delta*qBound(0.,QPointF::dotProduct(point-edge.p1(),delta)/length,1.);
+                    const auto d=p-point;const double distance=QPointF::dotProduct(d,d);
+                    if(distance<best){best=distance;nearest=p;}
+                }
+                return nearest;
+            };
+            const auto labelEdge=[](const QRectF& box,QPointF point){
+                return QPointF(qBound(box.left(),point.x(),box.right()),qBound(box.top(),point.y(),box.bottom()));
+            };
+            QRectF chosen;
+            const auto last=previous.value(row);
+            const auto retained=centered(last.rect.center()+anchor-last.anchor);
+            if(!last.rect.isEmpty()&&!last.backed&&available(retained,true)){
+                const auto edge=nearestEdge(retained.center());
+                if(QLineF(edge,labelEdge(retained,edge)).length()<38)chosen=retained;
+            }
+            double best=std::numeric_limits<double>::infinity();
+            const bool retainedPosition=!chosen.isEmpty();
+            for(double gap:{8.,22.,42.,72.,112.,168.,244.}){
+                if(retainedPosition||gap>best+64)break;
+                for(const QPointF direction:{QPointF(0,-1),{0,1},{-1,0},{1,0},{-1,-1},{1,-1},{-1,1},{1,1}}){
+                    const auto box=centered(anchor+QPointF(direction.x()*(gap+labelSize.width()/2),
+                                                           direction.y()*(gap+labelSize.height()/2)));
+                    if(!available(box,true))continue;
+                    const auto edge=nearestEdge(box.center());
+                    const double score=QLineF(edge,labelEdge(box,edge)).length()+gap*.2;
+                    if(score<best){best=score;chosen=box;}
+                }
+            }
+            if(chosen.isEmpty()){
+                double best=std::numeric_limits<double>::infinity();
+                for(double y=viewport.top()+2;y+labelSize.height()+2<=viewport.bottom();y+=12)
+                    for(double x=viewport.left()+2;x+labelSize.width()+2<=viewport.right();x+=12){
+                        const QRectF box(QPointF(x,y),labelSize);
+                        const auto delta=box.center()-anchor;
+                        const double distance=QPointF::dotProduct(delta,delta);
+                        if(distance<best&&available(box,true)){best=distance;chosen=box;}
+                    }
+            }
+            const bool backed=chosen.isEmpty();
+            if(backed){
+                for(double shift:{0.,-1.,1.,-2.,2.,-3.,3.}){
+                    const auto fallback=centered(anchor+QPointF(0,shift*(labelSize.height()+4)));
+                    if(available(fallback,false)){chosen=fallback;break;}
+                }
+            }
+            if(chosen.isEmpty())continue;
+            occupied.append(chosen);
+            namePlacements_.insert(row,{chosen,anchor,backed?anchor:nearestEdge(chosen.center()),backed});
+        }
+        nameViewTransform_=sceneToView;
+        nameViewportSize_=size;
+        nameLayoutDirty_=false;
+    }
+    painter.save();painter.resetTransform();painter.setFont(nameFont);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(QColor("#8c9fa2"),1));
+    for(const auto& label:namePlacements_)if(!label.backed){
+        const QPointF end(qBound(label.rect.left(),label.leader.x(),label.rect.right()),
+                          qBound(label.rect.top(),label.leader.y(),label.rect.bottom()));
+        painter.drawLine(label.leader,end);
+    }
+    for(auto it=namePlacements_.cbegin();it!=namePlacements_.cend();++it){
+        const auto& label=it.value();
+        if(label.backed)painter.fillRect(label.rect,Qt::white);
+        painter.setPen(QColor(44,58,73));
+        painter.drawText(label.rect,Qt::AlignCenter,
+            metrics.elidedText(data_->plates[it.key()].name,Qt::ElideRight,qMax(1.,viewport.width()-12)));
+    }
+    painter.restore();
+}
+
 void PlatesDialog::updateItems(){if(!data_||updating_)return;hovered_={};updating_=true;
     for(int i=0;i<items_.size();++i){auto* item=static_cast<PlateItem*>(items_[i]);auto&p=data_->plates[i];item->setVisible(p.visible);auto c=plateScreen(p.bounds.center());placePlate(i);
         item->style={fill_->isChecked(),interior_->isChecked(),errors_->isChecked(),dimensions_->isChecked(),names_->isChecked(),submerged_->isChecked(),boxes_->isChecked(),{}};
         for(int k=0;k<4;++k)item->style.sections[k]=sections_[k]->isChecked();
         for(auto* child:item->childItems())delete child;
-        auto label=[&](QString text,QPointF pt){auto* l=new QGraphicsSimpleTextItem(text,item);QFont font=this->font();font.setPointSize(fontSize_->value());l->setFont(font);l->setFlag(QGraphicsItem::ItemIgnoresTransformations);
+        auto label=[&](QString text,QPointF pt,bool name=false){auto* l=name?new PlateNameItem(text,item,*static_cast<PlateScene*>(scene_)):new QGraphicsSimpleTextItem(text,item);QFont font=this->font();font.setPointSize(fontSize_->value());l->setFont(font);l->setFlag(QGraphicsItem::ItemIgnoresTransformations);
             QColor background=fill_->isChecked()&&item->fill.contains(pt)?(submerged_->isChecked()&&item->under.contains(pt)?data_->underwaterColor:p.color):QColor(Qt::white);
             l->setBrush(background.lightness()<128?QColor(Qt::white):QColor(44,58,73));l->setPos(pt);return l;};
-        if(names_->isChecked())label(p.name,c);
+        if(names_->isChecked())label(p.name,c,true);
         if(dimensions_->isChecked())for(int k:p.corners){auto v=p.placement().map(p.points[k]);label(QString("%1, %2").arg(v.x(),0,'g',6).arg(v.y(),0,'g',6),plateScreen(p.points[k]))->setData(0,k);}
         item->update();}
     updateGrid();
     updating_=false;
+    nameLayoutDirty_=true;
+    view_->viewport()->update();
 }
 void PlatesDialog::fit(){if(!data_)return;hovered_={};QRectF rect;for(auto*i:items_)if(i->isVisible())rect=rect.united(i->sceneBoundingRect());if(rect.isEmpty())return;
     const auto d=qMax(rect.width(),rect.height())*.04;scene_->setSceneRect(rect.adjusted(-d,-d,d,d));view_->fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);}
@@ -1012,8 +1208,8 @@ struct PlatesDialog::PdfSheet {
     QRectF bounds,target;
     QRect page,physicalPaper;
     QFont font;
-    QString warning,unit;
-    double footerHeight=0,dpiScale=1,unitsToPixels=1,gridX=0,gridY=0;
+    QString unit;
+    double dpiScale=1,unitsToPixels=1,gridX=0,gridY=0;
 
     static void configure(QPdfWriter& pdf) {
         pdf.setPageSize(QPageSize(QPageSize::A4));
@@ -1051,7 +1247,7 @@ struct PlatesDialog::PdfSheet {
         }
         return result;
     }
-    void paint(QPainter& p,int col,int row,double k,QPair<int,int> grid,const QString& caption,bool includeWarning=true) {
+    void paint(QPainter& p,int col,int row,double k,QPair<int,int> grid,const QString& caption) {
         const auto [columns,rows]=grid;
         p.setFont(font);p.setPen(Qt::black);
         p.drawText(QRectF(0,0,page.width(),target.top()),Qt::AlignLeft|Qt::AlignVCenter,
@@ -1079,7 +1275,6 @@ struct PlatesDialog::PdfSheet {
             p.drawText(origin+(label.anchor-bounds.topLeft())*k+QPointF(0,p.fontMetrics().ascent()),label.text);
         }
         p.restore();
-        if(includeWarning)paintStudioMessage(p,QRectF(0,page.height()-footerHeight,page.width(),footerHeight),warning,StudioMessageRole::Warning,dpiScale);
     }
     QString write(const QString& path,double numerator,double denominator) {
         const double k=scale(numerator,denominator);
@@ -1119,16 +1314,14 @@ std::shared_ptr<PlatesDialog::PdfSheet> PlatesDialog::pdfSheet(bool prepare) {
     sheet->dpiScale=device.logicalDpiX()/96.;
     sheet->unitsToPixels=(data_->units==0?1000.:304.8)*device.logicalDpiX()/25.4;
     sheet->unit=data_->lengthUnit();
-    sheet->warning=uiText("展开图不包含材料成形余量；请检查边长和面积误差。");
     sheet->font=studioTextFont(QFont("Microsoft YaHei UI",10));
     if(sheet->font.pointSizeF()>0)sheet->font.setPixelSize(qRound(sheet->font.pointSizeF()*device.logicalDpiY()/72.));
     QImage metrics(1,1,QImage::Format_ARGB32_Premultiplied);
     metrics.setDotsPerMeterX(qRound(device.logicalDpiX()/0.0254));metrics.setDotsPerMeterY(qRound(device.logicalDpiY()/0.0254));
     QPainter mp(&metrics);mp.setFont(sheet->font);
     const double head=mp.fontMetrics().height()+16*sheet->dpiScale;
-    sheet->footerHeight=studioMessageHeight(mp,sheet->warning,sheet->page.width(),sheet->dpiScale);
     sheet->target={0,head,double(sheet->page.width()),
-        qMax(1.,sheet->page.height()-head-sheet->footerHeight-12*sheet->dpiScale)};
+        qMax(1.,sheet->page.height()-head-12*sheet->dpiScale)};
     mp.end();
     auto* plateScene=static_cast<PlateScene*>(scene_);
     sheet->gridX=plateScene->gridX;sheet->gridY=plateScene->gridY;
@@ -1162,7 +1355,6 @@ void PlatesDialog::chooseExport(const QString& format){
 
 bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     PdfExportDialog options(this);options.setObjectName("PlatePdfSettings");
-    options.setWindowTitle(QString(uiText("板材展开"))+" · PDF");
     if(hasPendingStudioDialog(this))return false;
     try {sheet=pdfSheet(false);}catch(const std::exception& e){status_->setMessage(uiText(e.what()),StudioMessageRole::Warning);return false;}
     PdfScaleInputs fields(QStringLiteral("PlatePdf"),100000);
@@ -1171,7 +1363,7 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     options.fit.setChecked(pdfDenominator_==0);
     options.setPageDimensions(QSizeF(297,210));
     options.addScale(&fields);
-    StudioMessage warning(StudioMessageRole::Warning,sheet->warning);
+    StudioMessage warning(StudioMessageRole::Warning,uiText("展开图不包含材料成形余量；请检查边长和面积误差。"));
     warning.setObjectName("PlatePdfWarning");options.addPreviewFooter(&warning);
     StudioMessage progress(StudioMessageRole::Feedback);
     progress.setMessage(uiText("正在生成预览…"),StudioMessageRole::Feedback,true);
@@ -1180,6 +1372,7 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     QLabel pages;pages.setObjectName("PlatePdfPageCount");
     options.scaleOptions.addRow(uiText("页数"),&pages);
     auto refresh=[&]{
+        options.setWindowTitle(QString(uiText("板材展开"))+" · PDF");
         const bool fit=options.fit.isChecked();
         const double numerator=fields.numerator.value(),denominator=fit?0:fields.denominator.value();
         const double k=sheet->scale(numerator,denominator);const auto grid=sheet->tiles(k);
@@ -1190,12 +1383,13 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
         const auto caption=sheet->caption(numerator,denominator);
         options.preview.showPage(sheet->physicalPaper.size(),k,0,[sheet,grid,caption](QPainter& p,QSizeF,double factor){
             p.translate(sheet->page.topLeft()-sheet->physicalPaper.topLeft());
-            sheet->paint(p,0,0,factor,grid,caption,false);
+            sheet->paint(p,0,0,factor,grid,caption);
         });
     };
     connect(&options.fit,&QCheckBox::toggled,&options,refresh);
     connect(&fields.numerator,&QDoubleSpinBox::valueChanged,&options,refresh);
     connect(&fields.denominator,&QDoubleSpinBox::valueChanged,&options,refresh);
+    bindUiRefresh(&options,refresh);
     refresh();
     using Prepared=QVector<PdfSheet::Ink>;
     auto* watcher=new QFutureWatcher<Prepared>(&options);
@@ -1225,7 +1419,7 @@ QString PlatesDialog::exportFile(const QString& path,const QString& format){
         if(!QStringList{"dxf","txt","json","png","pdf"}.contains(format))throw std::runtime_error(uiText("不支持的导出格式。"));
         if(format=="pdf")return pdfSheet()->write(path,pdfNumerator_,pdfDenominator_);
         QSaveFile file(path);if(!file.open(QIODevice::WriteOnly))return file.errorString();
-        if(format=="png"){UncachedPlateRender vectorRender(items_);QImage image(2400,1600,QImage::Format_RGB32);image.fill(Qt::white);QPainter painter(&image);scene_->clearSelection();QRectF bounds;for(auto*i:items_)if(i->isVisible())bounds=bounds.united(i->sceneBoundingRect());scene_->render(&painter,QRectF(40,40,2320,1520),bounds,Qt::KeepAspectRatio);painter.end();select(currentPlate());if(!image.save(&file,"PNG"))throw std::runtime_error(uiText("图片写入失败。"));}
+        if(format=="png"){QScopedValueRollback exportNames(static_cast<PlateScene*>(scene_)->exportNames,true);UncachedPlateRender vectorRender(items_);QImage image(2400,1600,QImage::Format_RGB32);image.fill(Qt::white);QPainter painter(&image);scene_->clearSelection();QRectF bounds;for(auto*i:items_)if(i->isVisible())bounds=bounds.united(i->sceneBoundingRect());scene_->render(&painter,QRectF(40,40,2320,1520),bounds,Qt::KeepAspectRatio);painter.end();select(currentPlate());if(!image.save(&file,"PNG"))throw std::runtime_error(uiText("图片写入失败。"));}
         else{std::array<bool,4> sections;for(int i=0;i<4;++i)sections[i]=sections_[i]->isChecked();auto bytes=format=="dxf"?data_->dxf(sections):format=="txt"?data_->text():QJsonDocument(data_->json()).toJson();if(file.write(bytes)!=bytes.size())return file.errorString();}
         if(!file.commit())return file.errorString();
         return {};

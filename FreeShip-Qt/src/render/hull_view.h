@@ -22,7 +22,7 @@ class QToolButton;
 
 enum class HullProjection { Profile, Plan, Body, Perspective };
 namespace fs::curveEdit {class Motion;}
-enum class HullEntity { Point, Edge, Face, Curve, Flowline };
+enum class HullEntity { Point, Edge, Face, Curve, Flowline, Layer };
 enum class BackgroundMode { None, Origin, Scale, Frame, TransparentColor };
 enum class HullTransform { Move, Rotate, Scale, RotateMidship };
 
@@ -35,6 +35,7 @@ public:
     void setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
                      std::shared_ptr<const fs::ModelSnapshot> presentation = {},bool drawingUnchanged=false,
                      const QSet<fs::EntityId>& visibilityChanges={});
+    void setStationSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,const fs::Section* station);
     void setLayerVisibilityPreview(const QSet<fs::EntityId>& changes);
     void setDisplayPreview(std::shared_ptr<const fs::ModelSnapshot> presentation);
     void setMoveSectionPreview(std::shared_ptr<const QVector<fs::Section>> sections);
@@ -55,7 +56,7 @@ public:
     void setPointNudgeStep(double metres);
     void resumePointNudge();
     void cancelPointNudge();
-    void setPendingPointMoves(const QVector<fs::PointMove>& moves);
+    void setPendingPointMoves(const QVector<fs::PointMove>& moves,bool deferPaint=false);
     void setPlateDiagnosticFaces(const QString& document, quint64 revision, QVector<QVector<fs::Vec3>> faces);
     void setFaceOrientationPreview(QSet<fs::EntityId> conflicts, QSet<fs::EntityId> flipped = {});
     QSet<fs::EntityId> selectedMissingFace(const QSet<fs::EntityId>& selection) const;
@@ -70,6 +71,11 @@ public:
     QSet<fs::EntityId> selectedPoints() const;
     void setSelectionKind(HullEntity kind);
     HullEntity selectionKind() const;
+    HullEntity preferredSelectionKind() const;
+    bool canChooseSelectionMode() const;
+    bool chooseSelectionMode(HullEntity kind);
+    bool chooseSelectionModeByKey(int key);
+    void installSelectionModeButton(const std::function<QIcon(const QString&)>& icon);
     void setSelectedEntities(QSet<fs::EntityId> ids);
     void setSelectedEntities(HullEntity kind,QSet<fs::EntityId> ids);
     QSet<fs::EntityId> selectedEntities() const;
@@ -174,6 +180,7 @@ public:
     std::function<void()> onPointPlacementEnded;
     std::function<void(QString)> onViewAction;
     std::function<void(const QString&)> onViewSettingsChanged;
+    std::function<void()> onOrbitGestureCompleted;
     std::function<void(QMenu&)> onPopulateContextMenu;
     std::function<void()> onShowControlNet;
 
@@ -200,8 +207,10 @@ private:
     struct State;
     std::unique_ptr<State> state_;
     QToolButton* displayModeButton_=nullptr;
+    QToolButton* selectionModeButton_=nullptr;
     Qt::Corner displayModeCorner_=Qt::TopRightCorner;
     void refreshDisplayModeButton();
+    void refreshSelectionModeButton();
     void positionDisplayModeButton();
     fs::EntityId repeatPoint_=0;
     QString projectionSourceKey() const;
@@ -212,6 +221,8 @@ private:
     bool canTransform()const;
     bool beginTransform(int axis,QPointF origin,bool handle,HullTransform tool=HullTransform::Move);
     void refreshTransformEditor();
+    void updateTransformEditorWidth();
+    void applyTransformEditorWidth(int width);
     void applyTransformValue(double amount);
     void applyTransformDeltas(const std::array<double,3>& deltas);
     void publishTransformPreview();

@@ -22,25 +22,34 @@ void MainWindow::auditViewportPdf(){
         view->resize(960,540);view->setFillVisible(filled);view->fit();view->finishPresentation();
         const auto projection=int(view->projection());
         const auto prefix=workflowOutput_+QString("/view-%1%2").arg(projection).arg(filled?"-filled":"");
-        const auto route=[&](const QString& destination,bool pan,bool cancel){
+        const auto route=[&](const QString& destination,bool pan,bool cancel,bool image=false){
             QContextMenuEvent event(QContextMenuEvent::Mouse,{20,20},view->mapToGlobal(QPoint(20,20)));
             QApplication::sendEvent(view,&event);
             QMenu* menu=nullptr;
             for(auto* candidate:view->findChildren<QMenu*>(QString{},Qt::FindDirectChildrenOnly))
                 if(candidate->isVisible())menu=candidate;
+            const QString exportOperation=image?"save_image":"export_pdf";
             QAction* entry=nullptr;int matches=0;bool print=false;
             if(menu)for(auto* action:menu->actions()){
                 const auto operation=action->property("view_operation").toString();
-                if(operation=="export_pdf"){entry=action;++matches;}
+                if(operation==exportOperation){entry=action;++matches;}
                 if(operation=="print")print=true;
             }
-            const bool ready=matches==1&&!print&&entry->isEnabled()&&!entry->icon().isNull()&&entry->property("studio_opens_dialog").toBool();
+            const bool ready=matches==1&&!print&&entry->isEnabled()&&!entry->icon().isNull()&&
+                entry->property("studio_opens_dialog").toBool()&&entry->property("studio_menu_icon_only").toBool()&&
+                !entry->text().isEmpty();
             if(!ready){if(menu)menu->close();return false;}
+            if(sample==0&&!image&&!pan&&!cancel){
+                QEventLoop settle;QTimer::singleShot(180,&settle,&QEventLoop::quit);settle.exec();
+                const auto screenshot=workflowOutput_+"/view-export-icons.png";
+                workflowCase("viewport-export-icons-picture",menu->grab().save(screenshot));
+                workflowArtifacts_["viewport_export_icons_picture"]=screenshot;
+            }
             bool handled=false;
             QTimer picker;picker.setInterval(10);
             connect(&picker,&QTimer::timeout,this,[&]{
                 auto* file=qobject_cast<QFileDialog*>(frontStudioDialog());
-                if(!file||file->property("view_operation")!="export_pdf_file")return;
+                if(!file||file->property("view_operation")!=exportOperation+"_file")return;
                 picker.stop();handled=true;
                 if(pan)view->panBy({37,19});
                 file->selectFile(destination);
@@ -58,6 +67,9 @@ void MainWindow::auditViewportPdf(){
         workflowCase("viewport-pdf-menu-"+QString::number(sample),saved);
         QJsonObject row{{"projection",projection},{"filled",filled},{"label",view->projectionLabel()},{"pdf",file}};
         if(sample==0){
+            const auto image=prefix+".png";
+            const auto before=view->image();
+            workflowCase("viewport-png-icon-saves-current-view",route(image,false,false,true)&&QImage(image)==before);
             const auto frozen=prefix+"-frozen.pdf",cancelled=prefix+"-cancelled.pdf";
             workflowCase("viewport-pdf-captures-before-dialog",route(frozen,true,false)&&QFileInfo(frozen).size()>0);
             workflowCase("viewport-pdf-can-cancel",route(cancelled,false,true)&&!QFileInfo::exists(cancelled));

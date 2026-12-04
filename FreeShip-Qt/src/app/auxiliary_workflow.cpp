@@ -42,7 +42,6 @@ void MainWindow::auxiliaryStep(const QString&){
                 const auto* p=m->point(e.a);if(p&&!p->locked&&p->batchMovable){edgeId=e.id;workflowPoint_=p->id;workflowOriginalPoint_=p->position;break;}
             }
             if(!edgeId)throw std::runtime_error("Fixture needs an unassigned edge with an editable point");
-            if(auto* a=action("select_edge"))a->trigger();else return;
             selectEntities(HullEntity::Edge,{edgeId});if(auto* a=action("create_control_curve"))a->trigger();return;
         }
         case 1:{
@@ -77,10 +76,10 @@ void MainWindow::auxiliaryStep(const QString&){
             for(const auto& c:m->flowlines)if(std::none_of(editingChanged_->flowlines.begin(),editingChanged_->flowlines.end(),[&](auto& old){return old.id==c.id;}))auxiliaryFlow_=c.id;
             captureWorkflow("flow");
             for(int i=0;i<int(views_.size());++i){views_[i]->setFillVisible(false);views_[i]->setControlNetVisible(false);views_[i]->finishPresentation();views_[i]->image().save(workflowOutput_+"/views/curves-"+QString::number(i)+".png");}
-            if(auto* a=action("select_curve"))a->trigger();else return;selectEntities(HullEntity::Curve,{auxiliaryCurve_});remove();return;
+            endFlowline();selectEntities(HullEntity::Curve,{auxiliaryCurve_});remove();return;
         case 6:captureWorkflow("deleted_curve");session_.undo();return;
         case 7:
-            captureWorkflow("restored_curve");if(auto* a=action("select_flow"))a->trigger();else return;selectEntities(HullEntity::Flowline,{auxiliaryFlow_});remove();return;
+            captureWorkflow("restored_curve");selectEntities(HullEntity::Flowline,{auxiliaryFlow_});remove();return;
         case 8:captureWorkflow("deleted_flow");session_.undo();return;
         case 9:
             captureWorkflow("restored_flow");workflowArtifacts_["saved_file"]=workflowOutput_+"/saved.fbm";session_.save(workflowOutput_+"/saved.fbm");return;

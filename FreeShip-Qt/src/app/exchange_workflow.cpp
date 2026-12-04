@@ -34,6 +34,7 @@
 #include <QTabWidget>
 #include <QThread>
 #include <QToolButton>
+#include <QVariantAnimation>
 
 namespace {
 QJsonArray observeCurveNavigation(CurveImportPanel& panel,bool dense){
@@ -282,9 +283,33 @@ void MainWindow::exchangeStep(const QString& method){
         if(c["cancel_before_submit"].toBool()){d->reject();return;}
         bool hasPath=false;
         auto* layers=dynamic_cast<ObjImportLayerTree*>(d->findChild<QTreeWidget*>("ObjImportLayers"));
+        auto* curveUnits=d->findChild<QWidget*>("CurveImportUnits");
+        const auto unitButtons=curveUnits?curveUnits->findChildren<QToolButton*>("CurveImportUnitOption"):QList<QToolButton*>{};
+        const auto unitButton=[&](const QString& unit)->QToolButton*{
+            for(auto* button:unitButtons)if(button->property("curve_unit").toString()==unit)return button;
+            return nullptr;
+        };
         const bool layersBeforeSelection=layers&&layers->topLevelItemCount()>0;
         for(auto*w:d->findChildren<QLineEdit*>())if(w->property("exchange_field")=="path"){hasPath=true;w->setText(c["path"].toString());}
         workflowCase(key+".path-field-only-on-import",hasPath==(c["method"]=="import"));
+        if(c.contains("expected_curve_unit")){
+            QStringList checked;
+            QJsonArray captions;
+            for(auto* button:unitButtons)if(button->isChecked())checked.append(button->property("curve_unit").toString());
+            for(auto* button:unitButtons)captions.append(button->text());
+            workflowArtifacts_[key+"_unit_buttons"]=captions;
+            const auto expected=c["expected_curve_unit"].toString();
+            workflowCase(key+".curve-unit-preselection",unitButtons.size()==3&&
+                         checked==(expected.isEmpty()?QStringList{}:QStringList{expected}));
+            const auto* metres=unitButton("m");const auto* millimetres=unitButton("mm");const auto* feet=unitButton("ft");
+            const auto combos=d->findChildren<QComboBox*>();
+            const bool hasUnitDropdown=std::any_of(combos.cbegin(),combos.cend(),[](const auto* combo){
+                return combo->isVisible()&&combo->property("exchange_field")=="units";
+            });
+            workflowCase(key+".curve-unit-buttons-on-one-row",metres&&millimetres&&feet&&metres->isVisible()&&
+                millimetres->isVisible()&&feet->isVisible()&&metres->y()==millimetres->y()&&millimetres->y()==feet->y()&&
+                metres->geometry().right()<millimetres->x()&&millimetres->geometry().right()<feet->x()&&!hasUnitDropdown);
+        }
         for(auto*w:d->findChildren<QLineEdit*>()){
             auto field=w->property("exchange_number").toString();
             auto refs=options["references"].toObject();
@@ -294,6 +319,7 @@ void MainWindow::exchangeStep(const QString& method){
         }
         for(auto*w:d->findChildren<QCheckBox*>()){auto field=w->property("exchange_field").toString();if(options.contains(field))w->setChecked(options[field].toBool());}
         for(auto*w:d->findChildren<QComboBox*>()){auto field=w->property("exchange_field").toString();if(options.contains(field))w->setCurrentIndex(w->findData(options[field].toString()));}
+        if(auto* button=unitButton(options["units"].toString()))button->click();
         QStringList modes;
         const auto requestedMode=options["obj_import_mode"].toString(options["control_net"].toBool()?"control":"mesh");
         for(auto* card:d->findChildren<QToolButton*>("ObjModeCard")){
@@ -442,11 +468,16 @@ void MainWindow::exchangeStep(const QString& method){
                 QString importMessage;
                 for(auto* label:d->findChildren<QLabel*>())
                     if(label->isVisible()&&label->property("exchange_status").toBool()){importMessage=label->text();break;}
+                auto* canvas=dynamic_cast<CurveImportCanvas*>(panel->findChild<QWidget*>("CurveImportCanvas"));
+                QJsonArray deviations;
+                for(int i=0;i<table->rowCount();++i)deviations.append(table->item(i,2)->text());
                 workflowArtifacts_[key+"_status_"+stage]=QJsonObject{
-                    {"canvas",rect(panel->findChild<QWidget*>("CurveImportCanvas"))},{"table",rect(table)},
+                    {"canvas",rect(canvas)},{"table",rect(table)},
                     {"notice",rect(d->findChild<QWidget*>("ExchangeNotice"))},{"import",rect(import)},
                     {"visible",status->isVisible()},{"text",status->text()},{"import_message",importMessage},
-                    {"role",status->property("studio_message_role").toString()}};
+                    {"role",status->property("studio_message_role").toString()},
+                    {"ready",panel->ready()},{"import_enabled",import&&import->isEnabled()},
+                    {"deviations",deviations},{"drawing",canvas?canvas->navigationEvidence():QJsonObject{}}};
                 d->grab().save(workflowOutput_+"/views/"+key+"-status-"+stage+".png");
             };
             const auto error=[status]{
@@ -462,6 +493,27 @@ void MainWindow::exchangeStep(const QString& method){
             };
             if(!c["guide_path"].toString().isEmpty())panel->setGuide(c["guide_path"].toString());
             if(!waitForPreview()){finishWorkflow("Original curve preview did not complete");d->reject();return;}
+            if(c.contains("curve_unit_after_preview")){
+                auto* button=unitButton(c["curve_unit_after_preview"].toString());
+                auto* motion=curveUnits?curveUnits->findChild<QVariantAnimation*>(QString{},Qt::FindDirectChildrenOnly):nullptr;
+                const auto savedMotion=qApp->property("studio_motion_enabled");
+                qApp->setProperty("studio_motion_enabled",true);
+                if(button)button->click();
+                workflowCase(key+".unit-change-invalidates-preview",button&&button->isChecked()&&!panel->ready());
+                bool animated=false;
+                if(motion&&motion->state()==QAbstractAnimation::Running){
+                    const double start=motion->startValue().toDouble(),end=motion->endValue().toDouble();
+                    QEventLoop loop;
+                    QTimer::singleShot(68,&loop,&QEventLoop::quit);
+                    loop.exec(QEventLoop::ExcludeUserInputEvents);
+                    const double middle=motion->currentValue().toDouble();
+                    animated=(middle-start)*(end-middle)>0;
+                    if(animated)curveUnits->grab().save(workflowOutput_+"/views/"+key+"-unit-transition.png");
+                }
+                qApp->setProperty("studio_motion_enabled",savedMotion);
+                workflowCase(key+".unit-highlight-slides",animated);
+                if(!waitForPreview()){finishWorkflow("Curve preview after unit change did not complete");d->reject();return;}
+            }
             observeStatusLayout("before");
             QJsonArray before,after;
             for(int i=0;i<table->rowCount();++i)before.append(table->item(i,2)->text());
@@ -470,6 +522,11 @@ void MainWindow::exchangeStep(const QString& method){
                 auto* item=table->item(value.toInt(-1),0);
                 if(!item){selected=false;continue;}
                 item->setCheckState(Qt::Checked);
+                if(c["rapidly_toggle_curve"].toBool()){
+                    item->setCheckState(Qt::Unchecked);
+                    observeStatusLayout("unchecked");
+                    item->setCheckState(Qt::Checked);
+                }
                 selected &= item->checkState()==Qt::Checked;
             }
             observeStatusLayout("pending");
@@ -545,10 +602,10 @@ void MainWindow::exchangeStep(const QString& method){
                         const auto drag=[&](QPoint delta){
                             const auto start=canvas->rect().center();
                             const auto end=start+delta;
-                            mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
-                            mouse(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton,Qt::ControlModifier);
+                            mouse(QEvent::MouseButtonPress,start,Qt::MiddleButton,Qt::MiddleButton,Qt::NoModifier);
+                            mouse(QEvent::MouseMove,end,Qt::NoButton,Qt::MiddleButton,Qt::NoModifier);
                             const auto during=frame();
-                            mouse(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            mouse(QEvent::MouseButtonRelease,end,Qt::MiddleButton,Qt::NoButton,Qt::NoModifier);
                             return during;
                         };
                         const auto original=frame();
@@ -576,11 +633,10 @@ void MainWindow::exchangeStep(const QString& method){
                             mouse(QEvent::MouseButtonPress,*target,Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
                             mouse(QEvent::MouseButtonRelease,*target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
                             orbit["control_click_preserves_selection"]=fixedState()==fixed;
+                            table->setCurrentCell(-1,-1);
                             mouse(QEvent::MouseButtonPress,*target,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
                             mouse(QEvent::MouseButtonRelease,*target,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
-                            orbit["click_changes_selection"]=fixedState()!=fixed;
-                            for(int row=0;row<table->rowCount();++row)table->item(row,0)->setCheckState(fixed[row]);
-                            if(!waitForPreview()){finishWorkflow("Restored curve preview did not complete");d->reject();return;}
+                            orbit["click_selects_row_without_fixing"]=table->currentRow()>=0&&fixedState()==fixed&&panel->ready();
                         }
                     }
                 }
@@ -609,8 +665,7 @@ void MainWindow::exchangeStep(const QString& method){
             preview->requestNow();if(c["preview_cancel"].toBool())preview->cancel();*previewStage=1;return;
         }
         if (c["format"]=="fef" || c["format"]=="part" ||
-            (c["method"]=="import" && (c["format"]=="surface" || c["format"]=="chines" ||
-                                       c["format"]=="hull" || c["format"]=="waves")) ||
+            (c["method"]=="import" && (c["format"]=="hull" || c["format"]=="waves")) ||
             c["format"]=="michlet" || c["format"]=="addmass" || c["format"]=="arch_hll" ||
             c["format"]=="arch_app" || c["format"]=="pam") {
             bool label = false, choice = false;

@@ -795,6 +795,7 @@ bool ModelSession::request(const QString& method, QJsonObject fields) {
     if (busy_) return false;
     try {
         method_ = method;
+        if(method=="modeling")modelingOperation_=fields["operation"].toString();
         layerPreviewActive_=fields.take("_layer_preview").toBool();
         sectionPreviewActive_=fields.take("_section_preview").toBool();
         if(method=="performance")calculationMethod_=fields["calculator"].toString();

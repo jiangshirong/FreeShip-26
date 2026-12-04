@@ -39,6 +39,14 @@ public:
     explicit GroupedHeader(QWidget* parent):QHeaderView(Qt::Horizontal,parent){}
     QList<StudioHeaderGroup> groups;
     int upperHeight=0;
+    bool diagonalCorner=false;
+    int diagonalWidth(const QFont& font,double scale)const{
+        if(!diagonalCorner||!model())return 0;
+        const QFontMetricsF metrics(font);
+        const auto labels=diagonalLabels();
+        const double width=std::max(metrics.horizontalAdvance(labels.first),metrics.horizontalAdvance(labels.second));
+        return 2*qCeil(width+diagonalPadding(scale))+2;
+    }
     bool hasGroupedColumn(int column)const{
         for(const auto& group:groups)
             if(column>=group.first&&column<group.first+group.labels.size())return true;
@@ -57,11 +65,15 @@ public:
     }
 protected:
     void paintSection(QPainter* painter,const QRect& rect,int logical)const override{
-        if(!hasGroupedColumn(logical))QHeaderView::paintSection(painter,rect,logical);
+        if(!(diagonalCorner&&logical==0)&&!hasGroupedColumn(logical))QHeaderView::paintSection(painter,rect,logical);
     }
     void paintEvent(QPaintEvent* event)override{
         QHeaderView::paintEvent(event);
         QPainter painter(viewport());painter.setClipRegion(event->region());
+        if(diagonalCorner&&count()>0&&!isSectionHidden(0)){
+            const QRect corner(sectionViewportPosition(0),0,sectionSize(0),viewport()->height());
+            if(corner.intersects(event->rect()))drawDiagonal(&painter,corner);
+        }
         for(const auto& group:groups){
             const auto rect=groupRect(group);
             if(rect.intersects(event->rect()))draw(&painter,rect,group.title,group.first);
@@ -73,6 +85,29 @@ protected:
         }
     }
 private:
+    static int diagonalPadding(double scale){return qMax(2,qRound(7*scale));}
+    QPair<QString,QString> diagonalLabels()const{
+        const auto text=model()->headerData(0,Qt::Horizontal).toString();
+        return {text.section('\n',0,0),text.section('\n',1,1)};
+    }
+    void drawDiagonal(QPainter* painter,const QRect& rect)const{
+        draw(painter,rect,{},0);
+        painter->save();
+        painter->setClipRect(rect,Qt::IntersectClip);
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(palette().color(QPalette::Mid));
+        painter->drawLine(rect.topLeft(),rect.bottomRight());
+        const auto labels=diagonalLabels();
+        const int pad=diagonalPadding(property("studio_table_scale").toDouble());
+        const int halfWidth=rect.width()/2,halfHeight=rect.height()/2;
+        painter->setFont(font());
+        painter->setPen(palette().color(QPalette::ButtonText));
+        const QRect top(rect.x()+halfWidth,rect.y(),rect.width()-halfWidth-pad,halfHeight);
+        const QRect bottom(rect.x()+pad,rect.y()+halfHeight,halfWidth-pad,rect.height()-halfHeight);
+        painter->drawText(top,Qt::AlignRight|Qt::AlignVCenter,labels.first);
+        painter->drawText(bottom,Qt::AlignLeft|Qt::AlignVCenter,labels.second);
+        painter->restore();
+    }
     void draw(QPainter* painter,const QRect& rect,const QString& title,int section)const{
         QStyleOptionHeader option;initStyleOption(&option);
         option.rect=rect;option.section=section;option.orientation=Qt::Horizontal;
@@ -102,6 +137,11 @@ public:
         table_->installEventFilter(this);table_->viewport()->installEventFilter(this);
         connect(table_->horizontalHeader(),&QHeaderView::sectionResized,this,[this](int column,int,int width){
             if(!applying_&&column>=0&&column<widths_.size()){
+                const int diagonalMinimum=column==0?diagonalWidth(scale_):0;
+                if(width<diagonalMinimum){
+                    applying_=true;table_->setColumnWidth(column,diagonalMinimum);applying_=false;
+                    width=table_->columnWidth(column);
+                }
                 if(column==wrapColumn_){
                     const int minimum=wrapWidth(scale_,0);
                     if(width<minimum){
@@ -267,6 +307,8 @@ private:
     void fitHeadingGroup(){
         const auto* header=dynamic_cast<const GroupedHeader*>(table_->horizontalHeader());
         if(!header)return;
+        if(header->diagonalCorner&&!widths_.isEmpty()&&!table_->isColumnHidden(0))
+            widths_[0]=std::max(widths_[0],double(diagonalWidth(1)));
         for(const auto& group:header->groups){
             const int last=std::min(int(widths_.size()),int(group.first+group.labels.size()));
             double available=0;int visible=0;
@@ -312,11 +354,17 @@ private:
         if(pending)QTimer::singleShot(8,this,[this,generation]{measureChunk(generation);});
     }
     double contentWidth()const{double width=0;for(const auto value:widths_)width+=value;return width;}
+    int diagonalWidth(double scale)const{
+        const auto* header=dynamic_cast<const GroupedHeader*>(table_->horizontalHeader());
+        return header?header->diagonalWidth(scaled(headerFont(),scale),scale):0;
+    }
     int headerHeight(double scale)const{
         const double fontHeight=QFontMetricsF(scaled(headerFont(),scale)).height();
         const double padding=std::max(4.,12*scale);
         const int minimum=qCeil(fontHeight+padding);
-        const int single=std::max(minimum,qCeil(singleHeadingHeight_*scale));
+        const auto* header=dynamic_cast<const GroupedHeader*>(table_->horizontalHeader());
+        const int corner=header&&header->diagonalCorner?qCeil(2*fontHeight+padding):0;
+        const int single=std::max({minimum,qCeil(singleHeadingHeight_*scale),corner});
         if(upperHeadingHeight_<=0)return single;
         return std::max(single,upperHeaderHeight(scale)+std::max(minimum,qCeil(lowerHeadingHeight_*scale)));
     }
@@ -379,8 +427,10 @@ private:
         const int fullWidth=space.width()+(hasFittedHeader?table_->verticalHeader()->width():0);
         const auto fits=[&](double scale){
             double width=0;
-            for(int c=0;c<widths_.size();++c)if(widths_[c]>0)
-                width+=c==wrapColumn_?wrapWidth(scale,widths_[c]):std::ceil(widths_[c]*scale);
+            for(int c=0;c<widths_.size();++c)if(widths_[c]>0){
+                const int measured=c==wrapColumn_?wrapWidth(scale,widths_[c]):qCeil(widths_[c]*scale);
+                width+=c==0?std::max(measured,diagonalWidth(scale)):measured;
+            }
             const int heading=headerHeight(scale);
             if(hasFittedHeader)width+=rowHeaderWidth(scale);
             return width<=fullWidth-2&&heightAt(scale)<=fullHeight-heading-2;
@@ -415,8 +465,10 @@ private:
             rowHeader->setProperty("studio_table_scale",scale_);
             rowHeader->setFixedWidth(rowHeaderWidth(scale_));
         }
-        for(int column=0;column<widths_.size();++column)if(widths_[column]>0)
-            table_->setColumnWidth(column,column==wrapColumn_?wrapWidth(scale_,widths_[column]):qCeil(widths_[column]*scale_));
+        for(int column=0;column<widths_.size();++column)if(widths_[column]>0){
+            const int measured=column==wrapColumn_?wrapWidth(scale_,widths_[column]):qCeil(widths_[column]*scale_);
+            table_->setColumnWidth(column,column==0?std::max(measured,diagonalWidth(scale_)):measured);
+        }
         resizeWrappedRows();
         table_->doItemsLayout();
         horizontal->setValue(qRound(content.x()*scale_-anchor.x()));vertical->setValue(qRound(content.y()*scale_-anchor.y()));
@@ -441,8 +493,7 @@ private:
 TableNavigation* controller(QTableView* table){
     return table?dynamic_cast<TableNavigation*>(table->findChild<QObject*>("StudioTableNavigation",Qt::FindDirectChildrenOnly)):nullptr;
 }
-}
-void setStudioHeaderGroups(QTableView* table,QList<StudioHeaderGroup> groups){
+GroupedHeader* styledHeader(QTableView* table){
     auto* header=dynamic_cast<GroupedHeader*>(table->horizontalHeader());
     if(!header){
         const bool hidden=table->horizontalHeader()->isHidden();
@@ -450,6 +501,14 @@ void setStudioHeaderGroups(QTableView* table,QList<StudioHeaderGroup> groups){
         table->setHorizontalHeader(header);
         header->setVisible(!hidden);
     }
+    return header;
+}
+}
+void useStudioDiagonalCorner(QTableView* table){
+    styledHeader(table)->diagonalCorner=true;
+}
+void setStudioHeaderGroups(QTableView* table,QList<StudioHeaderGroup> groups){
+    auto* header=styledHeader(table);
     header->groups=std::move(groups);
     header->viewport()->update();
     refreshStudioDataTable(table);

@@ -499,14 +499,14 @@ QByteArray exchangeBytes(const QString& path){
 int surfaceFileColumns(const QString& path) {
     return defaultSurfaceColumns(exchangeBytes(path));
 }
-TextCurveSource readTextCurveSource(const QString& path) {
-    return textCurveSource(exchangeBytes(path));
+TextCurveSource readTextCurveSource(const QString& path,const QString& units) {
+    return textCurveSource(exchangeBytes(path),units);
 }
 TextCurvePreview previewTextCurves(const QString& path,const QString& format,const Options& options,
                                   const TextCurveSource& source,const TextCurveSource& guides,
                                   const QSet<int>& fixed,const std::atomic_bool* cancel) {
     const auto bytes=exchangeBytes(path);
-    const auto current=textCurveSource(bytes);
+    const auto current=textCurveSource(bytes,options.textCurveUnits);
     const auto samePoint=[](Vec3 a,Vec3 b){return a.x==b.x&&a.y==b.y&&a.z==b.z;};
     const auto sameCurve=[&](const auto& a,const auto& b){
         return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),samePoint);

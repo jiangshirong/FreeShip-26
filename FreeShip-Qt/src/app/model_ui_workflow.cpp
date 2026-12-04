@@ -460,10 +460,11 @@ void MainWindow::modelUiStep(){
         case 7:{
             captureWorkflow("reopened");layerDialog_->close();
             if(property("verify_layer_ui_only").toBool()){finishWorkflow();return;}
-            if(auto* a=action("select_edge"))a->trigger();else return;
+            auto* view=selectionModeView();
+            if(!view||!view->chooseSelectionMode(HullEntity::Edge))throw std::runtime_error("Viewport edge selection unavailable");
             if(auto* a=action("place_point"))a->trigger();else return;
             workflowCase("point-placement-switches-from-edge-selection",selectionKind_==HullEntity::Point&&placePoint_->isChecked());
-            if(auto* a=action("select_point"))workflowCase("selection-menu-matches-point-placement",a->isChecked());else return;
+            workflowCase("viewport-selection-matches-point-placement",view->preferredSelectionKind()==HullEntity::Point);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);workflowArtifacts_["point_workspace_before"]=workspace();
             HullView* body=nullptr;for(auto* v:views_)if(v->projection()==HullProjection::Body)body=v;if(!body)throw std::runtime_error("Missing body view");
             workflowOriginalPoint_={0,.75,1.25};workflowPoint_=m->points.size();auto screenPoint=workflowOriginalPoint_;if(!m->bothSides && screenPoint.x<=(m->useDefaultSplitSectionLocation?double(float(m->length*.5)):m->splitSectionLocation))screenPoint.y=-screenPoint.y;auto pixel=body->project(screenPoint);
@@ -562,19 +563,19 @@ void MainWindow::modelUiStep(){
             const auto orbit=[perspective](QPointF delta){
                 const QPointF start=perspective->rect().center();
                 const auto send=[perspective](QEvent::Type type,QPointF at,Qt::MouseButton button,Qt::MouseButtons down){
-                    QMouseEvent event(type,at,perspective->mapToGlobal(at),button,down,Qt::ControlModifier);
+                    QMouseEvent event(type,at,perspective->mapToGlobal(at),button,down,Qt::NoModifier);
                     QApplication::sendEvent(perspective,&event);
                 };
-                send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
-                send(QEvent::MouseMove,start+delta,Qt::NoButton,Qt::LeftButton);
-                send(QEvent::MouseButtonRelease,start+delta,Qt::LeftButton,Qt::NoButton);
+                send(QEvent::MouseButtonPress,start,Qt::MiddleButton,Qt::MiddleButton);
+                send(QEvent::MouseMove,start+delta,Qt::NoButton,Qt::MiddleButton);
+                send(QEvent::MouseButtonRelease,start+delta,Qt::MiddleButton,Qt::NoButton);
                 return perspective->interactionMotionEvidence();
             };
             const auto initial=perspective->interactionMotionEvidence();
             const auto right=orbit({24,0}),down=orbit({0,20});
-            workflowCase("perspective-ctrl-drag-reverses-horizontal-orbit",
+            workflowCase("perspective-middle-drag-reverses-horizontal-orbit",
                 right["camera_yaw"].toDouble()<initial["camera_yaw"].toDouble()&&right["camera_pitch"]==initial["camera_pitch"]);
-            workflowCase("perspective-ctrl-drag-down-increases-pitch",
+            workflowCase("perspective-middle-drag-down-increases-pitch",
                 down["camera_pitch"].toDouble()>right["camera_pitch"].toDouble()&&down["camera_yaw"]==right["camera_yaw"]);
             const bool restoreMotion=down["motion_enabled"].toBool();
             perspective->setAnimationsEnabled(false);

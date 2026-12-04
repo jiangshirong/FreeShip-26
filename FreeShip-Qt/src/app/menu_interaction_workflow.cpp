@@ -97,54 +97,44 @@ void MainWindow::auditMenuInteraction(){
         QApplication::sendEvent(menu,&press);QApplication::sendEvent(menu,&release);
     };
     try{
-        // The user's single selection-mode menu contains the existing actions.
-        // Exercise real menu mouse dispatch and observe exclusive checks/views.
         {
         const auto previousKind=selectionKind_;const auto previousEntities=entitySelection_;
-        const QList<QPair<QString,HullEntity>> kinds{{"select_point",HullEntity::Point},{"select_edge",HullEntity::Edge},
-            {"select_face",HullEntity::Face},{"select_curve",HullEntity::Curve},{"select_flow",HullEntity::Flowline}};
-        auto* selector=findAction("selection_modes");auto* menu=selector->menu();
-        if(!menu)throw std::runtime_error("Selection toolbar menu unavailable");
-        QSet<QMenu*> seen;QJsonArray owners;
-        std::function<void(QMenu*)> visit=[&](QMenu* current){
-            if(seen.contains(current))return;seen.insert(current);
-            for(auto* a:current->actions()){
-                for(const auto& kind:kinds)if(a->property("operation")==kind.first)owners.append(QJsonObject{{"operation",kind.first},{"selection_menu",current==menu}});
-                if(a->menu())visit(a->menu());
-            }
-        };
-        for(auto* button:menuWidget()->findChildren<QToolButton*>())if(button->defaultAction()&&button->defaultAction()->menu())visit(button->defaultAction()->menu());
-        QJsonArray states;
-        for(const auto& kind:kinds){
-            auto* action=findAction(kind.first);const auto path=pathFor(action);popup(path);QApplication::processEvents();
-            click(menu,action,false);
-            QJsonArray checked;for(const auto& other:kinds)if(findAction(other.first)->isChecked())checked.append(other.first);
-            bool views=true;for(auto* view:views_)views&=view->selectionKind()==kind.second;
-            states.append(QJsonObject{{"operation",kind.first},{"checked",checked},{"current_kind",selectionKind_==kind.second},
-                {"views",views},{"direct_toolbar_menu",path.size()==1&&path.front()==menu},{"checkable",action->isCheckable()}});
-        }
+        const auto previousPoints=selection_;
+        auto* targetView=selectionModeView();
+        if(!targetView)throw std::runtime_error("No active selection viewport");
+        const auto previousMode=targetView->preferredSelectionKind();
+        const auto previousDisplay=targetView->displayModeKey();
         auto* selectAll=findAction("select_all");auto* invert=findAction("invert_selection");
+        QMenu* menu=nullptr;
+        for(auto* button:menuWidget()->findChildren<QToolButton*>()){
+            auto* action=button->defaultAction();
+            if(action&&action->objectName()=="StudioPoint"){menu=action->menu();break;}
+        }
+        if(!menu)throw std::runtime_error("Point toolbar menu unavailable");
         const bool commandsDirect=pathFor(selectAll)==QList<QMenu*>{menu}&&pathFor(invert)==QList<QMenu*>{menu};
         bool allPointsSelected=false,complementSelected=false;
         if(commandsDirect){
-            setSelectionKind(HullEntity::Edge);
+            targetView->restoreDisplayMode("wireframe");
+            targetView->setSelectionKind(HullEntity::Edge);
             popup({menu});click(menu,selectAll,false);
             const auto all=selection_;
-            allPointsSelected=selectionKind_==HullEntity::Point&&findAction("select_point")->isChecked()&&all.size()==original->points.size();
+            allPointsSelected=selectionKind_==HullEntity::Point&&targetView->selectionKind()==HullEntity::Point&&all.size()==original->points.size();
             if(!all.isEmpty()){
                 const auto id=*all.begin();selectPoints({id});auto complement=all;complement.remove(id);
                 popup({menu});click(menu,invert,false);
                 complementSelected=selectionKind_==HullEntity::Point&&selection_==complement;
             }
         }
-        workflowCase("point-commands-in-selection-menu",commandsDirect&&!selectAll->isCheckable()&&!invert->isCheckable());
+        workflowCase("point-commands-in-point-menu",commandsDirect&&!selectAll->isCheckable()&&!invert->isCheckable());
         workflowCase("select-all-points-from-edge-mode",allPointsSelected);
         workflowCase("invert-one-selected-point",complementSelected);
-        popup({menu});QApplication::processEvents();menu->grab().save(workflowOutput_+"/views/selection-menu.png");menu->hide();
-        workflowArtifacts_["selection_modes"]=QJsonObject{{"owners",owners},{"states",states},{"entries",menu->actions().size()},
-            {"icon",selector->icon().name()},{"model_unchanged",session_.model()==original&&session_.modified()==modified}};
-        menuWidget()->grab().save(workflowOutput_+"/views/selection-toolbar.png");
-        setSelectionKind(previousKind);if(previousKind==HullEntity::Point)selectPoints(selection);else selectEntities(previousKind,previousEntities);
+        workflowCase("point-commands-do-not-edit-model",session_.model()==original&&session_.modified()==modified);
+        popup({menu});QApplication::processEvents();menu->grab().save(workflowOutput_+"/views/point-menu.png");menu->hide();
+        menuWidget()->grab().save(workflowOutput_+"/views/point-toolbar.png");
+        targetView->setSelectionKind(previousMode);
+        targetView->restoreDisplayMode(previousDisplay);
+        if(previousKind==HullEntity::Point){selectionKind_=previousKind;selectPoints(previousPoints);}
+        else selectEntities(previousKind,previousEntities);
         }
         // Feed ordinary no-button mouse events through the production toolbar.
         // While a popup owns mouse delivery, send to that popup with the next
@@ -330,6 +320,57 @@ void MainWindow::auditMenuInteraction(){
         }
         QJsonArray persistentClicks;
         const auto waitForClick=[](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
+        QJsonArray dialogClicks;
+        const QList<QPair<QString,QAction*>> dialogActions{
+            {"project",project_},{"sections",sectionsAction_},{"lines",linesAction_}};
+        for(const auto& [name,action]:dialogActions){
+            QToolButton* target=nullptr;
+            for(auto* button:findChildren<QToolButton*>())
+                if(button->isVisible()&&button->defaultAction()==action){target=button;break;}
+            if(!target){
+                dialogClicks.append(QJsonObject{{"dialog",name},{"found",false}});continue;
+            }
+            const auto global=target->mapToGlobal(target->rect().center());
+            for(const QString& gesture:{QStringLiteral("direct"),QStringLiteral("from_popup"),QStringLiteral("drag_out")}){
+                const bool withPopup=gesture!="direct";
+                QMenu* grabbed=nullptr;
+                if(withPopup){
+                    for(auto* menuButton:hoverButtons){
+                        auto* menu=menuFor(menuButton);
+                        moveTo(menuButton,menuButton);waitHover();
+                        if(menu->isVisible()&&!menu->frameGeometry().contains(global)){grabbed=menu;break;}
+                        menu->close();
+                    }
+                }
+                auto* host=window();
+                auto* receiver=grabbed?static_cast<QWidget*>(grabbed):host;
+                int triggered=0;bool opened=false;
+                auto connection=connect(action,&QAction::triggered,this,[&]{++triggered;});
+                const auto observe=[&]{
+                    QWidget* dialog=name=="project"?static_cast<QWidget*>(activeProject_.data()):
+                        name=="sections"?static_cast<QWidget*>(sections_):static_cast<QWidget*>(linesDialog_);
+                    if(dialog&&dialog->isVisible()){opened=true;dialog->close();}
+                };
+                // Project settings can wait in a nested loop until it closes.
+                QTimer observer;
+                connect(&observer,&QTimer::timeout,this,observe);
+                observer.start(10);
+                if(!withPopup||grabbed){
+                    QMouseEvent press(QEvent::MouseButtonPress,receiver->mapFromGlobal(global),global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                    const auto releasePosition=gesture=="drag_out"?host->mapToGlobal(host->rect().center()):global;
+                    QMouseEvent release(QEvent::MouseButtonRelease,host->mapFromGlobal(releasePosition),releasePosition,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                    QApplication::sendEvent(receiver->windowHandle(),&press);
+                    QApplication::sendEvent(host->windowHandle(),&release);
+                    waitForClick(45);
+                }
+                disconnect(connection);
+                dialogClicks.append(QJsonObject{{"dialog",name},{"gesture",gesture},{"found",true},{"enabled",target->isEnabled()},
+                    {"with_popup",withPopup},{"popup_open",grabbed!=nullptr},
+                    {"popup_closed",!grabbed||!grabbed->isVisible()},{"triggered",triggered},{"opened",opened}});
+                if(grabbed)grabbed->close();
+            }
+        }
+        workflowArtifacts_["toolbar_dialog_clicks"]=dialogClicks;
         for(auto* button:hoverButtons){
             auto* menu=menuFor(button);menu->setAttribute(Qt::WA_DontShowOnScreen,false);
             bool shown=false,forcedClose=false;QTimer safety;safety.setSingleShot(true);
@@ -430,9 +471,11 @@ void MainWindow::auditMenuInteraction(){
         QJsonArray guides;auto* tutorial=findAction("tutorial");
         for(const auto& language:QStringList{"zh","en"}){
             const auto error=setUiLanguage(language);if(!error.isEmpty())throw std::runtime_error(error.toStdString());
-            bool captured=false;QTimer timer;timer.setSingleShot(true);
-            connect(&timer,&QTimer::timeout,this,[&]{
-                auto* dialog=qobject_cast<QDialog*>(frontStudioDialog());if(!dialog)return;
+            tutorial->trigger();
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            auto* dialog=findChild<QDialog*>("TutorialGuide",Qt::FindDirectChildrenOnly);
+            if(!dialog||!dialog->isVisible())throw std::runtime_error("Tutorial production callback was not observed");
+            {
                 QJsonArray kinds;bool inside=true;
                 bool tabsOnlyText=true;
                 auto* demoTabs=dialog->findChild<QTabBar*>("TutorialDemoTabs");
@@ -577,8 +620,9 @@ void MainWindow::auditMenuInteraction(){
                     {"animation",animation},{"examples",examples},{"replay",replay?replay->text():QString{}},{"compact_fits",compactFits},
                     {"compact_tabs_fit",compactTabsFit},
                     {"old_hint",dialog->findChild<QLabel*>("TutorialCtrlClick")!=nullptr}});
-                captured=true;dialog->reject();
-            });timer.start(0);tutorial->trigger();if(!captured)throw std::runtime_error("Tutorial production callback was not observed");
+                dialog->close();
+                QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            }
         }
         workflowArtifacts_["tutorial_guides"]=guides;
         workflowCase("menu-input-preserves-document",session_.model()==original&&session_.modified()==modified);

@@ -9,7 +9,7 @@
 QStringList studioSupplementIconKeys(){return {"History","Tools","Wireframe","InspectControlFaces","InspectLineTypes","GaussianCurvature","Developability","Zebra",
     "BackgroundImage","CropFrame","PickColor","Blend","Tolerance","Coordinates","CoordinateX","CoordinateY","CoordinateZ","CoordinateOff","Resistance","Propeller","Person","Copy",
     "MessageQuestion","MessageInformation","MessageWarning","MessageCritical","MessageSuccess",
-    "LayerVisible","LayerHidden",
+    "LayerVisible","LayerHidden","PlatePiece","ResultsTable",
     "PrintPreviewFitWidth","PrintPreviewFitPage","PrintPreviewZoomIn","PrintPreviewZoomOut",
     "PrintPreviewPrevious","PrintPreviewNext","PrintPreviewOverview","PrintPreviewSetup","PrintPreviewPrint"};}
 namespace {
@@ -62,6 +62,21 @@ public:
                 page({6,2,12,7});page({3,8,18,10});p->fillRect(QRectF(6,14,12,8),mode==QIcon::Disabled?QColor("#f1f4f2"):QColor("#f6f9f7"));
                 page({6,14,12,8});line(9,18,15,18);p->drawPoint(QPointF(17.5,11.5));
             }
+        }else if(key_=="PlatePiece"){
+            QPainterPath plate;
+            plate.moveTo(2.5,14.5);
+            plate.cubicTo(7.0,9.2,13.0,6.6,21.5,5.8);
+            plate.lineTo(19.5,14.2);
+            plate.cubicTo(13.1,14.4,7.1,15.9,3.5,18.4);
+            plate.closeSubpath();
+            p->setBrush(QColor(mode==QIcon::Disabled?"#edf1ee":"#e4f0e9"));
+            p->drawPath(plate);
+        }else if(key_=="ResultsTable"){
+            p->fillRect(QRectF(3.5,5,17,4.5),QColor(mode==QIcon::Disabled?"#edf1ee":"#e4f0e9"));
+            p->drawRoundedRect(QRectF(3,4.5,18,15),1.2,1.2);
+            line(3,9.5,21,9.5);
+            line(3,14.5,21,14.5);
+            line(10,9.5,10,19.5);
         }else if(key_=="LayerVisible"||key_=="LayerHidden"){
             const bool hidden=key_=="LayerHidden";
             const QColor stroke(mode==QIcon::Disabled?"#888888":mode==QIcon::Selected?"#173b34":

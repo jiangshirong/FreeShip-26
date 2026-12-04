@@ -11,6 +11,7 @@
 #include <QKeyEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QTableWidget>
 #include <QTimer>
 #include <QToolButton>
 #include <QMenu>
@@ -503,37 +504,63 @@ void MainWindow::editingStep(const QString& method) {
             pointPopup_->findChild<QPushButton*>()->click();workflowStage_=96;break;}
         case 96:{
             workflowCase("placed-point-accepts-exact-inline-coordinate",model->points.last().position.y==2.25&&model->points.last().position.x==0&&model->points.size()==editingOriginal_->points.size()+2);
-            beginPointPlacement();auto* body=views_[1];
-            auto* station=body->findChild<QDoubleSpinBox*>("StationPlaneX");
-            auto* presets=body->findChild<QToolButton*>("StationPlanePresets");
-            if(!station||!station->isVisible()||!presets||!presets->menu())throw std::runtime_error("Missing body station controls");
-            const auto originalRevision=model->revision;auto* menu=presets->menu();menu->popup(presets->mapToGlobal(presets->rect().bottomLeft()));
+            beginPointPlacement();
+            workflowCase("ordinary-body-placement-has-no-station-field",
+                         views_[1]->pointPlacement()&&!views_[1]->findChild<QWidget*>("StationPlaneEditor"));
+            endPointPlacement();
+            stationEditorAction_->trigger();
+            if(!stationEditor_||!stationEditor_->isVisible()||!stationTable_->rowCount())
+                throw std::runtime_error("Missing station editor");
+            const auto originalRevision=model->revision;
             const auto found=std::find_if(model->sections.begin(),model->sections.end(),[](const auto& s){return s.kind==1&&s.distance!=0;});
-            QAction* pick=nullptr;if(found!=model->sections.end())for(auto* a:menu->actions())if(a->data().isValid()&&a->data().toDouble()==found->distance){pick=a;break;}
-            if(pick)pick->trigger();
-            menu->hide();
-            workflowCase("station-preset-matches-existing-section",pick&&std::abs(station->value()-found->distance)<1e-9&&station->suffix().trimmed()=="ft");
-            auto* text=station->findChild<QLineEdit*>();if(!text)throw std::runtime_error("Missing station coordinate field");
-            text->setText(station->locale().toString(9.25,'f',2)+station->suffix());station->interpretText();
-            workflowCase("setting-work-plane-does-not-edit-hull",station->value()==9.25&&!session_.busy()&&model->revision==originalRevision);
-            body->panBy(QPointF(body->rect().center())-body->project({9.25,1.13,1.625}));
-            body->grab().save(workflowOutput_+"/views/station-placement.png");
+            int row=-1;
+            if(found!=model->sections.end())for(int i=0;i<stationTable_->rowCount();++i)
+                if(stationTable_->item(i,0)->data(Qt::UserRole).toDouble()==found->distance){row=i;break;}
+            if(row<0)throw std::runtime_error("No nonzero station in the editor");
+            stationTable_->scrollToItem(stationTable_->item(row,1));
+            auto* viewport=stationTable_->viewport();
+            const auto target=stationTable_->visualItemRect(stationTable_->item(row,1)).center();
+            QMouseEvent press(QEvent::MouseButtonPress,target,viewport->mapToGlobal(target),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease,target,viewport->mapToGlobal(target),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(viewport,&press);
+            QApplication::sendEvent(viewport,&release);
+            const auto x=stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble();
+            auto* body=stationCanvas_;
+            workflowCase("station-editor-is-independent-and-modeless",
+                stationEditor_->isWindow()&&!stationEditor_->isModal()&&
+                stationEditor_->windowFlags().testFlag(Qt::WindowMaximizeButtonHint)&&!views_[1]->pointPlacement());
+            workflowCase("station-editor-lists-existing-stations-in-model-units",
+                x==found->distance&&stationTable_->columnCount()==2&&
+                stationTable_->horizontalHeaderItem(1)->text()=="X (ft)"&&
+                stationTable_->item(row,1)->text()==QString::number(x,'f',3)&&
+                stationTable_->rowCount()==std::count_if(model->sections.begin(),model->sections.end(),[](const auto& s){return s.kind==1;}));
+            workflowCase("station-table-click-selects-row-beside-canvas",
+                stationTable_->currentRow()==row&&stationTable_->isVisible()&&
+                stationTable_->mapTo(stationEditor_,stationTable_->rect().topRight()).x()<body->mapTo(stationEditor_,QPoint{}).x()&&
+                stationEditor_->findChildren<QComboBox*>().isEmpty());
+            const auto off=std::find_if(model->points.begin(),model->points.end(),[x](auto p){return std::abs(x-p.position.x)>1e-4;});
+            workflowCase("off-station-control-point-is-not-editable",
+                off!=model->points.end()&&!body->displayedControlPoint(off->id)&&
+                body->entityAt(body->project(off->position))!=off->id);
+            workflowCase("switching-stations-does-not-edit-hull",!session_.busy()&&model->revision==originalRevision);
+            stationEditor_->grab().save(workflowOutput_+"/views/station-editor.png");
+            stationPlacement_->trigger();
+            body->panBy(QPointF(body->rect().center())-body->project({x,1.13,1.625}));
             workflowStage_=100;
             int n=0;
-            for(auto pos:{fs::Vec3{9.25,.47,1.0625},fs::Vec3{9.25,1.13,1.625}}){const auto px=body->project(pos);
+            for(auto pos:{fs::Vec3{x,.47,1.0625},fs::Vec3{x,1.13,1.625}}){const auto px=body->project(pos);
                 workflowPointMouse(body,QEvent::MouseButtonPress,px);workflowPointMouse(body,QEvent::MouseButtonRelease,px);
                 ++n;if(!submittingPlacement_||(n==2&&waitingPlacements_.size()!=1))throw std::runtime_error(QString("Station input %1 not submitted: placement=%2 enabled=%3 busy=%4 local=%5,%6").arg(n).arg(body->pointPlacement()).arg(body->editingEnabled()).arg(session_.busy()).arg(px.x()).arg(px.y()).toStdString());}
             break;}
-        case 100:workflowCase("station-first-click-commits-specified-x",model->points.last().position.x==9.25);break;
-        case 101:{bool exact=model->points.size()==editingOriginal_->points.size()+4;
+        case 100:workflowCase("station-first-click-commits-specified-x",model->points.last().position.x==stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble());break;
+        case 101:{const double x=stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble();bool exact=model->points.size()==editingOriginal_->points.size()+4;
             if(exact){const auto a=model->points.at(model->points.size()-2).position,b=model->points.last().position;
-                const double sign=!model->bothSides&&9.25<=(model->useDefaultSplitSectionLocation?model->length*.5:model->splitSectionLocation)?-1.:1.;
-                exact=a.x==9.25&&b.x==9.25&&std::abs(a.y-sign*.47)<1e-5&&std::abs(b.y-sign*1.13)<1e-5&&std::abs(a.z-1.0625)<1e-5&&std::abs(b.z-1.625)<1e-5;}
+                exact=a.x==x&&b.x==x&&std::abs(a.y-.47)<1e-5&&std::abs(b.y-1.13)<1e-5&&std::abs(a.z-1.0625)<1e-5&&std::abs(b.z-1.625)<1e-5;}
             workflowCase("two-station-points-have-correct-x-and-screen-yz",exact);
-            auto* body=views_[1];const auto pt=model->points.last();const auto origin=body->projectControlPoint(pt.id);
+            auto* body=stationCanvas_;const auto pt=model->points.last();const auto origin=body->projectControlPoint(pt.id);
             workflowCase("placed-point-draws-Z-axis",workflowAxisInk(body,pt.id,2),QString("center %1,%2 view %3,%4").arg(origin.x()).arg(origin.y()).arg(body->width()).arg(body->height()));
             workflowCase("placed-point-popup-clears-handles",pointPopup_->isVisible()&&pointPopup_->property("avoids_handles").toBool(),QString("visible %1 clearance %2").arg(pointPopup_->isVisible()).arg(pointPopup_->property("avoids_handles").toBool()));
-            grab().save(workflowOutput_+"/views/placed-point-axes.png");
+            stationEditor_->grab().save(workflowOutput_+"/views/placed-point-axes.png");
             const auto arrow=origin-QPointF(0,35);workflowPointMouse(body,QEvent::MouseMove,arrow);
             workflowCase("placed-point-axis-hover",body->cursor().shape()==Qt::PointingHandCursor);
             workflowPointMouse(body,QEvent::MouseButtonPress,arrow);workflowPointMouse(body,QEvent::MouseMove,arrow-QPointF(0,18));
@@ -541,9 +568,11 @@ void MainWindow::editingStep(const QString& method) {
             if(!session_.busy())throw std::runtime_error("Placed-point axis drag did not submit");
             break;}
         case 102:{
-            const auto pt=model->points.last();workflowCase("placed-point-axis-drag-moves-only-Z-and-keeps-placement",model->points.size()==editingOriginal_->points.size()+4&&pt.position.x==9.25&&std::abs(std::abs(pt.position.y)-1.13)<1e-5&&pt.position.z>1.625&&views_[1]->pointPlacement()&&selection_.contains(pt.id));
-            workflowPointKey(views_[1],Qt::Key_Escape);auto* field=views_[1]->findChild<QDoubleSpinBox*>("StationPlaneX");
-            workflowCase("leaving-placement-hides-station-control",field&&!field->isVisible()&&!views_[1]->pointPlacement());
+            const double x=stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble();
+            const auto pt=model->points.last();workflowCase("placed-point-axis-drag-moves-only-Z-and-keeps-placement",model->points.size()==editingOriginal_->points.size()+4&&pt.position.x==x&&std::abs(pt.position.y-1.13)<1e-5&&pt.position.z>1.625&&stationCanvas_->pointPlacement()&&selection_.contains(pt.id));
+            workflowPointKey(stationCanvas_,Qt::Key_Escape);
+            workflowCase("escape-ends-placement-and-keeps-fixed-station",
+                !stationCanvas_->pointPlacement()&&stationEditor_->isVisible()&&stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble()==x);
             // A side-on midship edge on this kayak can be nearly flat. Also pick a
             // real point in plan and pull it across the beam to inspect the curved hull.
             auto* plan=views_[2];plan->setControlNetVisible(true);plan->finishPresentation();
@@ -559,9 +588,9 @@ void MainWindow::editingStep(const QString& method) {
                 planChanged=active.toImage()!=old.toImage();active.save(workflowOutput_+"/views/plan-shell-drag.png");old.save(workflowOutput_+"/views/plan-section-only.png");
                 workflowPointKey(plan,Qt::Key_Escape);workflowPointMouse(plan,QEvent::MouseButtonRelease,at+QPointF(14,38));break;}
             workflowCase("plan-drag-shows-visible-shell-arc-and-cancels",planChanged&&planBow>1&&planEdges>0&&!plan->dragSectionComparison()&&!session_.busy(),QString("%1 edges, bow %2 px").arg(planEdges).arg(planBow));
-            beginPointPlacement();auto* body=views_[1];body->onPointCreationRequested({9.25,.77,1.34});break;}
+            stationPlacement_->trigger();stationCanvas_->onPointCreationRequested({x,.77,1.34});break;}
         case 103:{
-            auto* body=views_[1];const auto pt=model->points.last();workflowOriginalPoint_=pt.position;workflowPoint_=pt.id;
+            auto* body=stationCanvas_;const auto pt=model->points.last();workflowOriginalPoint_=pt.position;workflowPoint_=pt.id;
             auto* spin=pointPopup_->findChild<QDoubleSpinBox*>();auto* text=spin?spin->findChild<QLineEdit*>():nullptr;
             if(!text||!pointPopup_->isVisible())throw std::runtime_error("No XYZ field after placement");
             const auto initial=text->text();spin->selectAll();
@@ -575,13 +604,57 @@ void MainWindow::editingStep(const QString& method) {
             if(!session_.busy())throw std::runtime_error("Undo from untouched XYZ field not submitted");break;}
         case 104:workflowTimings_["placement_undo_backend_ms"]=session_.lastOperationMs();workflowCase("placement-undo-committed-exact-id",method=="undo"&&!model->point(workflowPoint_));redo_->trigger();break;
         case 105:{const auto* restored=model->point(workflowPoint_);workflowCase("placement-redo-restores-original-point",restored&&same(restored->position,workflowOriginalPoint_));
-            auto* body=views_[1];body->onPointCreationRequested({9.25,.51,1.24});body->onPointCreationRequested({9.25,.59,1.43});
+            const double x=stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble();stationCanvas_->onPointCreationRequested({x,.51,1.24});stationCanvas_->onPointCreationRequested({x,.59,1.43});
             undo_->trigger();undo_->trigger();workflowCase("undo-accepts-both-outstanding-placement-clicks",placementUndos_==2&&waitingPlacements_.size()==1);break;}
         case 106:case 107:case 108:break;
         case 109:workflowCase("queued-undo-preserves-earlier-geometry-and-redo",method=="undo"&&model->points.size()==editingOriginal_->points.size()+5&&model->point(workflowPoint_)&&session_.canRedo()&&placementUndos_==0);redo_->trigger();break;
-        case 110:workflowCase("queued-redo-first-placement",same(model->points.last().position,{9.25,double(float(.51)),double(float(1.24))}));redo_->trigger();break;
+        case 110:workflowCase("queued-redo-first-placement",same(model->points.last().position,{stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble(),double(float(.51)),double(float(1.24))}));redo_->trigger();break;
         case 111:{
-            workflowCase("queued-redo-second-placement",same(model->points.last().position,{9.25,double(float(.59)),double(float(1.43))}));
+            workflowCase("queued-redo-second-placement",same(model->points.last().position,{stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble(),double(float(.59)),double(float(1.43))}));
+            const auto a=model->points.at(model->points.size()-2),b=model->points.last();
+            workflowPoint_=a.id;
+            editingMoves_={{a.id,a.position},{b.id,b.position}};
+            stationEditor_->findChild<QAction*>("StationEditorSelectPoint")->trigger();
+            stationCanvas_->setSelectedPoints({a.id,b.id});
+            updateStationEditorActions();
+            const auto connect=std::find_if(stationCommands_.begin(),stationCommands_.end(),[](const auto* command){
+                return command->property("station_operation").toString()=="connect_points";
+            });
+            if(connect==stationCommands_.end()||!(*connect)->isEnabled())throw std::runtime_error("Station connect action is disabled");
+            workflowStage_=130;
+            (*connect)->trigger();
+            if(!session_.busy())throw std::runtime_error("Station connect did not submit");
+            break;}
+        case 130:{
+            const auto a=editingMoves_.front(),b=editingMoves_.back();
+            const auto connected=std::find_if(model->edges.cbegin(),model->edges.cend(),[&](auto edge){
+                return (edge.a==a.id&&edge.b==b.id)||(edge.a==b.id&&edge.b==a.id);
+            });
+            if(connected==model->edges.cend())throw std::runtime_error("Station failed to connect two points");
+            stationEditor_->findChild<QAction*>("StationEditorSelectEdge")->trigger();
+            const auto middle=(stationCanvas_->projectControlPoint(a.id)+stationCanvas_->projectControlPoint(b.id))*.5;
+            workflowPointMouse(stationCanvas_,QEvent::MouseButtonPress,middle);
+            workflowPointMouse(stationCanvas_,QEvent::MouseButtonRelease,middle);
+            workflowCase("station-edge-is-pickable-as-real-model-edge",
+                stationCanvas_->selectedEntities()==QSet<fs::EntityId>{connected->id}&&entitySelection_.contains(connected->id));
+            const auto split=std::find_if(stationCommands_.begin(),stationCommands_.end(),[](const auto* command){
+                return command->property("station_operation").toString()=="split_edges";
+            });
+            if(split==stationCommands_.end()||!(*split)->isEnabled())throw std::runtime_error("Station edge split is disabled");
+            (*split)->trigger();
+            if(!session_.busy())throw std::runtime_error("Station edge split did not submit");
+            break;}
+        case 131:{
+            const auto midpoint=model->points.last();
+            workflowCase("station-edge-split-adds-a-point-on-the-same-station",
+                midpoint.id!=editingMoves_.back().id&&midpoint.position.x==stationTable_->item(stationTable_->currentRow(),0)->data(Qt::UserRole).toDouble()&&
+                stationCanvas_->displayedControlPoint(midpoint.id).has_value());
+            undo_->trigger();break;}
+        case 132:
+            undo_->trigger();break;
+        case 133:{
+            workflowStage_=112;
+            stationEditor_->close();
             editingOriginal_=model;
             auto* view=views_.front();
             view->setControlNetVisible(true);

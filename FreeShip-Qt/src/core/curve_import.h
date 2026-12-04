@@ -22,8 +22,9 @@ struct TextCurvePreview {
     Document document;
     QVector<TextCurveComparison> comparisons;
 };
-TextCurveSource readTextCurveSource(const QString& path);
-TextCurveSource textCurveSource(const QByteArray& bytes);
+QString textCurveFileUnitHint(const QString& path);
+TextCurveSource readTextCurveSource(const QString& path,const QString& units = {});
+TextCurveSource textCurveSource(const QByteArray& bytes,const QString& units = {});
 TextCurvePreview previewTextCurves(const QString& path,const QString& format,const Options& options,
                                   const TextCurveSource& source,const TextCurveSource& guides,
                                   const QSet<int>& fixed,const std::atomic_bool* cancel=nullptr);

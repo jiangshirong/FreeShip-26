@@ -375,7 +375,8 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
     if(!file.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read startup request");return;}
     const auto config=QJsonDocument::fromJson(file.readAll()).object();
     const bool observeEntrance=config["observe_open_entrance"].toBool();
-    if(observeEntrance||config["measure_first_frame"].toBool()||config["observe_restore_notice"].toBool()) {
+    const bool observeGuide=config["observe_rotation_guide"].toBool();
+    if(observeEntrance||observeGuide||config["measure_first_frame"].toBool()||config["observe_restore_notice"].toBool()) {
 #ifdef Q_OS_WIN
         wchar_t name[256]{};DWORD bytes=0;
         if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_NAME,name,sizeof(name),&bytes)||
@@ -384,7 +385,16 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
             finishWorkflow("First-frame measurement requires the isolated QA desktop");return;
         }
 #endif
-        if(config["observe_restore_notice"].toBool()){
+        if(observeGuide){
+            const auto settings=config["settings_file"].toString();
+            if(settings.isEmpty()){finishWorkflow("Rotation guide requires a private settings file");return;}
+            loadPreferences(settings);
+            setProperty("observe_rotation_guide",true);
+            if(!setUiLanguage(config["language"].toString("en")).isEmpty()){
+                finishWorkflow("Rotation guide language unavailable");return;
+            }
+            window()->showNormal();window()->resize(1080,760);
+        }else if(config["observe_restore_notice"].toBool()){
             const auto language=config["language"].toString("en");
             if(!setUiLanguage(language).isEmpty()){finishWorkflow("Notice language unavailable: "+language);return;}
             showNormal();resize(980,700);
@@ -523,7 +533,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             item["drag_preparation_at_start"]=property("drag_preparation_at_start").toJsonObject();setProperty("drag_preparation_at_start",QVariant());
             item["drag_grab_raster_key"]=property("drag_grab_raster_key").toJsonObject();setProperty("drag_grab_raster_key",QVariant());
         }
-        for(const char* key:{"drag_cancel_probe","drag_pan_probe","rapid_nudge_probe","perspective_nudge_probe","face_interaction_probe"})if(property(key).isValid()){
+        for(const char* key:{"drag_cancel_probe","drag_pan_probe","station_drag_probe","rapid_nudge_probe","perspective_nudge_probe","face_interaction_probe"})if(property(key).isValid()){
             item[key]=property(key).toJsonObject();setProperty(key,QVariant());
         }
         if(property("drag_samples").isValid()){item["drag_four_view_ms"]=property("drag_samples").toJsonArray();setProperty("drag_samples",QVariant());}
@@ -627,12 +637,15 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             const bool previous=QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
             QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,true);
             const auto restore=qScopeGuard([previous]{QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,previous);});
-            bool accepted=false;
+            const bool cancel=command["cancel"].toBool();
+            bool handled=false,accepted=false;
             QTimer choose;
             choose.setSingleShot(true);
             connect(&choose,&QTimer::timeout,this,[&]{
                 auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog());
                 if(!picker || picker->property("modeling_operation")!="add_markers")return;
+                handled=true;
+                if(cancel){picker->reject();return;}
                 picker->selectFile(command["reference_file"].toString());
                 QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
                 accepted=picker->result()==QDialog::Accepted;
@@ -640,7 +653,20 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             });
             choose.start(20);
             target->trigger();
-            if(!accepted){finishWorkflow("Reference text was not accepted by file picker");return;}
+            if(!handled||accepted==cancel){finishWorkflow("Reference file picker did not perform the requested action");return;}
+        }
+        else if(kind=="station_reference_visibility"){
+            const auto model=session_.model();
+            QJsonArray views;
+            for(auto* view:views_){
+                view->grab();
+                views.append(view->overlayEvidence().value("show_markers"));
+            }
+            for(auto* action:displayToggles_)if(action->property("operation")=="show_markers"){
+                workflowArtifacts_[command["label"].toString()]=QJsonObject{{"checked",action->isChecked()},
+                    {"enabled",action->isEnabled()},{"markers",model->markers.size()},
+                    {"revision",double(model->revision)},{"views",views}};
+            }
         }
         else if(kind=="station_templates"||kind=="station_deviation"||kind=="hull_parameters"){
             try {
@@ -844,7 +870,11 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
         else if(kind=="menu_interaction_check")auditMenuInteraction();
         else if(kind=="object_lifetime_check")auditObjectLifetime();
         else if(kind=="view_reactivation_check")auditViewReactivation();
-        else if(kind=="view_grid_resize_check")auditViewGridResize(command["frame_timing"].toBool(),command["shaded"].toBool());
+        else if(kind=="view_grid_resize_check"){
+            setProperty("probe_high_precision_navigation",command["high_precision"].toBool());
+            auditViewGridResize(command["frame_timing"].toBool(),command["shaded"].toBool());
+            setProperty("probe_high_precision_navigation",{});
+        }
         else if(kind=="dependency_fixture"){
             // Private startup verification only: real document operations,
             // without global input or changes to a user's model.
@@ -1271,10 +1301,10 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 onlyCurrentFits&=views_[i]->project(reference)==panned[i];
             workflowCase("shortcut.blank-double-click-fits-only-current-view",onlyCurrentFits);
 
-            const auto drag=[](HullView* view,QPointF from,QPointF to,Qt::KeyboardModifiers modifiers,bool sendMove=true){
-                QMouseEvent press(QEvent::MouseButtonPress,from,from,Qt::LeftButton,Qt::LeftButton,modifiers);
-                QMouseEvent move(QEvent::MouseMove,to,to,Qt::NoButton,Qt::LeftButton,modifiers);
-                QMouseEvent release(QEvent::MouseButtonRelease,to,to,Qt::LeftButton,Qt::NoButton,modifiers);
+            const auto drag=[](HullView* view,QPointF from,QPointF to,Qt::KeyboardModifiers modifiers,Qt::MouseButton button=Qt::LeftButton,bool sendMove=true){
+                QMouseEvent press(QEvent::MouseButtonPress,from,from,button,button,modifiers);
+                QMouseEvent move(QEvent::MouseMove,to,to,Qt::NoButton,button,modifiers);
+                QMouseEvent release(QEvent::MouseButtonRelease,to,to,button,Qt::NoButton,modifiers);
                 QApplication::sendEvent(view,&press);
                 if(sendMove)QApplication::sendEvent(view,&move);
                 QApplication::sendEvent(view,&release);
@@ -1315,8 +1345,8 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     !expected.isEmpty()&&view->selectedPoints()==expected);
                 drag(view,from,(from+to)*.5,Qt::NoModifier);
                 const auto firstBox=view->selectedPoints();
-                drag(view,from,to,Qt::ShiftModifier);
-                workflowCase(name+"-shift-box-adds-points",firstBox.size()<expected.size()&&
+                drag(view,from,to,Qt::ControlModifier);
+                workflowCase(name+"-ctrl-box-adds-points",firstBox.size()<expected.size()&&
                     view->selectedPoints()==expected&&view->project(reference)==before);
             }
             const QPointF from(1,1),to=from+QPointF(60,20);
@@ -1334,18 +1364,18 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             workflowCase("shortcut.perspective-click-fixture",hit!=0);
             if(hit){
                 const auto beforeClick=perspective->project(reference);
-                drag(perspective,picked,picked+QPointF(1,0),Qt::ControlModifier);
-                workflowCase("shortcut.ctrl-left-click-leaves-selection",perspective->selectedPoints()==selected&&perspective->project(reference)==beforeClick);
+                drag(perspective,picked,picked+QPointF(1,0),Qt::NoModifier,Qt::MiddleButton);
+                workflowCase("shortcut.middle-click-leaves-selection",perspective->selectedPoints()==selected&&perspective->project(reference)==beforeClick);
                 auto without=selected;without.remove(hit);
-                drag(perspective,picked,picked,Qt::ShiftModifier);
-                workflowCase("shortcut.shift-left-click-toggles-point-without-orbiting",perspective->selectedPoints()==without&&perspective->project(reference)==beforeClick);
-                drag(perspective,picked,picked+QPointF(32,14),Qt::ControlModifier,false);
-                workflowCase("shortcut.ctrl-left-drag-over-point-orbits-without-selecting",perspective->selectedPoints()==without&&perspective->project(reference)!=beforeClick);
+                drag(perspective,picked,picked,Qt::ControlModifier);
+                workflowCase("shortcut.ctrl-left-click-toggles-point-without-orbiting",perspective->selectedPoints()==without&&perspective->project(reference)==beforeClick);
+                drag(perspective,picked,picked+QPointF(32,14),Qt::NoModifier,Qt::MiddleButton,false);
+                workflowCase("shortcut.middle-drag-over-point-orbits-without-selecting",perspective->selectedPoints()==without&&perspective->project(reference)!=beforeClick);
             }
             const auto beforeBlankOrbit=perspective->project(reference);
             const auto beforeBlankSelection=perspective->selectedPoints();
-            drag(perspective,from,to,Qt::ControlModifier);
-            workflowCase("shortcut.ctrl-left-drag-in-blank-orbits-without-selecting",
+            drag(perspective,from,to,Qt::NoModifier,Qt::MiddleButton);
+            workflowCase("shortcut.middle-drag-in-blank-orbits-without-selecting",
                 perspective->project(reference)!=beforeBlankOrbit&&perspective->selectedPoints()==beforeBlankSelection);
             const auto axesMatch=[&](std::array<int,4> expected){
                 for(size_t index=0;index<views_.size();++index)
@@ -1377,8 +1407,8 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 auto* tabs=dialog?dialog->findChild<QTabWidget*>("ShortcutGuideTabs"):nullptr;
                 if(!tabs){if(dialog)dialog->reject();finishWorkflow("Shortcut guide tabs missing");return;}
                 QJsonArray rows,groups,ctrlGestures,shiftGestures,headers;
-                QJsonObject scopes,pageRows;
-                int previewCount=0,selectionPage=-1,windowPage=-1,titleBarRow=-1;
+                QJsonObject scopes,pageRows,scopesByPage;
+                int previewCount=0,selectionPage=-1,toolsPage=-1,windowPage=-1,titleBarRow=-1;
                 ShortcutGesturePreview* titleBarPreview=nullptr;
                 for(int page=0;page<tabs->count();++page){
                     auto* table=qobject_cast<QTableWidget*>(tabs->widget(page));
@@ -1386,8 +1416,10 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     const auto caption=tabs->tabText(page);
                     groups.append(caption);
                     if(caption==uiText("选取与变换"))selectionPage=page;
+                    if(caption==uiText("工具"))toolsPage=page;
                     if(caption==uiText("窗口"))windowPage=page;
                     QJsonArray pageHeaders,pageEntries;
+                    QJsonObject pageScopes;
                     for(int col=0;col<table->columnCount();++col)
                         pageHeaders.append(table->horizontalHeaderItem(col)->text());
                     headers.append(pageHeaders);
@@ -1411,13 +1443,15 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                             QJsonArray icons;
                             for(auto* icon:scope->findChildren<QLabel*>("ShortcutScopeIcon"))
                                 if(!icon->pixmap().isNull())icons.append(icon->property("shortcut_scope_icon").toString());
-                            scopes[shortcut]=icons;
+                            if(!scopes.contains(shortcut))scopes[shortcut]=icons;
+                            pageScopes[description]=icons;
                         }
                         const QJsonArray cells{description,shortcut,table->item(row,2)->text()};
                         rows.append(cells);
                         pageEntries.append(cells);
                     }
                     pageRows[caption]=pageEntries;
+                    scopesByPage[caption]=pageScopes;
                 }
                 workflowArtifacts_["shortcut_rows"+suffix]=rows;
                 workflowArtifacts_["shortcut_groups"+suffix]=groups;
@@ -1425,6 +1459,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 workflowArtifacts_["shortcut_rows_by_group"+suffix]=pageRows;
                 workflowArtifacts_["shortcut_gesture_previews"+suffix]=previewCount;
                 workflowArtifacts_["shortcut_scope_icons"+suffix]=scopes;
+                workflowArtifacts_["shortcut_scope_icons_by_page"+suffix]=scopesByPage;
                 workflowArtifacts_["shortcut_ctrl_gestures"+suffix]=ctrlGestures;
                 workflowArtifacts_["shortcut_shift_gestures"+suffix]=shiftGestures;
                 QDir().mkpath(workflowOutput_+"/views");
@@ -1437,6 +1472,13 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 auto* first=qobject_cast<QTableWidget*>(tabs->currentWidget());
                 workflowCase("shortcut-header-visible"+suffix,first&&first->horizontalHeader()->isVisible());
                 workflowCase("shortcut-guide-picture",dialog->grab().save(workflowOutput_+"/views/shortcuts"+suffix+".png"));
+                if(toolsPage>=0&&(suffix.isEmpty()||suffix=="-en")){
+                    tabs->setCurrentIndex(toolsPage);
+                    wait(220);
+                    workflowCase("shortcut-tools-picture",dialog->grab().save(workflowOutput_+"/views/shortcuts-tools"+suffix+".png"));
+                    tabs->setCurrentWidget(first);
+                    wait(220);
+                }
                 if(selectionPage>=0){
                     auto* bar=tabs->tabBar();
                     const auto center=bar->tabRect(selectionPage).center();
@@ -1743,6 +1785,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             showStatusMessage("Saved.",StudioMessageRole::Feedback);
             workflowCase("canvas-short-feedback-does-not-block-canvas",fits()&&dismiss->isHidden()&&notice->testAttribute(Qt::WA_TransparentForMouseEvents));
         }
+        else if(kind=="rotation_guide_check")auditRotationGuide(command);
         else if(kind=="restore_notice_check"){
             auto* notice=findChild<QWidget*>("StartupRestoreNotice");
             if(command["action"]=="verify_open"){
@@ -2086,6 +2129,99 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 workflowCases_.append(QJsonObject{{"name","save_action_unavailable"},{"status","not_run"}});finishWorkflow();return;
             }found[0]->trigger();
         }
+        else if(kind=="station_drag_probe"){
+            const auto model=session_.model();
+            if(!model||session_.busy()){finishWorkflow("Station drag needs an idle model");return;}
+            openStationEditor();
+            auto* view=stationCanvas_;
+            if(!view){finishWorkflow("Station editor did not open");return;}
+            for(auto* canvas:views_)canvas->finishPresentation();
+            const fs::ControlPoint* point=nullptr;
+            const fs::Section* station=nullptr;
+            int bestCount=0,row=-1;
+            for(int i=0;i<stationTable_->rowCount();++i){
+                const double x=stationTable_->item(i,0)->data(Qt::UserRole).toDouble();
+                const auto cut=std::find_if(model->sections.cbegin(),model->sections.cend(),
+                    [x](const auto& s){return s.kind==1&&s.distance==x&&!s.paths.isEmpty();});
+                if(cut==model->sections.cend())continue;
+                const fs::ControlPoint* outer=nullptr;
+                int count=0;
+                for(const auto& p:model->points){
+                    if(p.locked||!p.batchMovable||std::abs(p.position.x-x)>8*std::numeric_limits<float>::epsilon()*std::max(1.,std::abs(x)))continue;
+                    ++count;
+                    if((!outer||p.position.y>outer->position.y)&&p.position.y>0.)outer=&p;
+                }
+                if(outer&&count>bestCount){bestCount=count;point=outer;station=&*cut;row=i;}
+            }
+            if(!point){finishWorkflow("No editable point lies on a station with a cut");return;}
+            stationTable_->selectRow(row);
+            view->finishPresentation();
+            QApplication::setActiveWindow(stationEditor_);
+            view->setFocus();
+            view->panBy(QPointF(view->rect().center())-view->projectControlPoint(point->id));
+            selectPoints({point->id},view);
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            const auto handle=view->projectControlPoint(point->id)-QPointF(0,36);
+            const auto mouse=[&](QEvent::Type type,QPointF pos){
+                QMouseEvent e(type,pos,view->mapToGlobal(pos),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                              type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                QApplication::sendEvent(view,&e);
+            };
+            setProperty("measure_drag_preview",true);
+            mouse(QEvent::MouseButtonPress,handle);
+            QJsonArray frames;
+            for(int i=0;i<10;++i){
+                const auto old=view->moveSectionPreview();
+                const auto current=view->displayedControlPoint(point->id);
+                QEventLoop wait;
+                QElapsedTimer elapsed;
+                QTimer timeout;timeout.setSingleShot(true);
+                connect(&timeout,&QTimer::timeout,&wait,&QEventLoop::quit);
+                std::array<quint64,4> paints{};
+                for(size_t index=0;index<views_.size();++index)paints[index]=views_[index]->paintCount;
+                double control=-1,contour=-1,paint=-1;
+                view->onHullFrame=[&]{
+                    const auto moved=view->displayedControlPoint(point->id);
+                    if(control<0&&moved&&current&&moved->z!=current->z)control=elapsed.nsecsElapsed()/1e6;
+                    if(control>=0&&view->moveSectionPreview()&&view->moveSectionPreview()!=old){
+                        contour=elapsed.nsecsElapsed()/1e6;
+                        paint=view->lastPaintMs;
+                        wait.quit();
+                    }
+                };
+                elapsed.start();
+                mouse(QEvent::MouseMove,handle-QPointF(0,10+2*i));
+                timeout.start(3500);
+                wait.exec();
+                view->onHullFrame={};
+                int mainPaints=0;
+                for(size_t index=0;index<views_.size();++index)mainPaints+=int(views_[index]->paintCount-paints[index]);
+                frames.append(QJsonObject{{"control_ms",control},{"cut_ms",contour},{"paint_ms",paint},
+                    {"main_paints",mainPaints},{"geometry",property("drag_geometry_timings").toJsonObject()}});
+                if(contour<0)break;
+            }
+            const auto changed=view->displayedControlPoint(point->id);
+            const auto finalCut=view->moveSectionPreview();
+            const bool contourChanged=finalCut&&finalCut->size()==1&&(*finalCut)[0].index==station->index&&
+                !(*finalCut)[0].paths.isEmpty()&&
+                !std::equal((*finalCut)[0].paths.cbegin(),(*finalCut)[0].paths.cend(),station->paths.cbegin(),station->paths.cend(),
+                    [](const auto& a,const auto& b){
+                        return std::equal(a.cbegin(),a.cend(),b.cbegin(),b.cend(),[](auto p,auto q){
+                            return p.x==q.x&&p.y==q.y&&p.z==q.z;
+                        });
+                    });
+            QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+            QApplication::sendEvent(view,&escape);
+            mouse(QEvent::MouseButtonRelease,handle);
+            const auto restored=view->displayedControlPoint(point->id);
+            setProperty("measure_drag_preview",QVariant());
+            setProperty("drag_geometry_timings",QVariant());
+            setProperty("station_drag_probe",QJsonObject{{"frames",frames},{"station",row+1},
+                {"controls_at_station",bestCount},{"model_points",model->points.size()},{"contour_changed",contourChanged},
+                {"stayed_on_plane",changed&&changed->x==point->position.x&&changed->z!=point->position.z},
+                {"cancelled",restored&&restored->z==point->position.z&&session_.model()==model&&!view->moveSectionPreview()}});
+            stationEditor_->close();
+        }
         else if(kind=="drag_pan_probe"){
             auto* view=views_[3];view->finishPresentation();
             const auto model=session_.model();if(!model){finishWorkflow("No model to pan");return;}
@@ -2218,9 +2354,9 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             const QPointF from=view->rect().center();
             const auto to=from+QPointF(command["orbit_x"].toDouble(),command["orbit_y"].toDouble());
             if(from!=to){
-                QMouseEvent press(QEvent::MouseButtonPress,from,view->mapToGlobal(from.toPoint()),Qt::LeftButton,Qt::LeftButton,Qt::ControlModifier);
-                QMouseEvent move(QEvent::MouseMove,to,view->mapToGlobal(to.toPoint()),Qt::NoButton,Qt::LeftButton,Qt::ControlModifier);
-                QMouseEvent release(QEvent::MouseButtonRelease,to,view->mapToGlobal(to.toPoint()),Qt::LeftButton,Qt::NoButton,Qt::ControlModifier);
+                QMouseEvent press(QEvent::MouseButtonPress,from,view->mapToGlobal(from.toPoint()),Qt::MiddleButton,Qt::MiddleButton,Qt::NoModifier);
+                QMouseEvent move(QEvent::MouseMove,to,view->mapToGlobal(to.toPoint()),Qt::NoButton,Qt::MiddleButton,Qt::NoModifier);
+                QMouseEvent release(QEvent::MouseButtonRelease,to,view->mapToGlobal(to.toPoint()),Qt::MiddleButton,Qt::NoButton,Qt::NoModifier);
                 QApplication::sendEvent(view,&press);QApplication::sendEvent(view,&move);QApplication::sendEvent(view,&release);
             }
             const bool rotated=from==to||view->project(cameraReference)!=originalProjection;
@@ -2394,6 +2530,17 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             const auto m=session_.model();if(!m){finishWorkflow("No model to move");return;}
             QSet<fs::EntityId> ids;int index=0;for(const auto& p:m->points)if(!p.locked&&p.batchMovable&&(index++%std::max(1,command["stride"].toInt(1)))==0)ids.insert(p.id);
             const int profileCount=std::clamp(command["profile_drag"].toInt(),0,128);
+            const bool single=command["single_point"].toBool();
+            if(single){
+                const auto x=(m->minimum.x+m->maximum.x)*.5;
+                const auto span=m->maximum.x-m->minimum.x;
+                const fs::ControlPoint* chosen=nullptr;
+                for(const auto& p:m->points)
+                    if(!p.locked&&p.batchMovable&&std::abs(p.position.x-x)<span*.3&&
+                       (!chosen||p.position.y>chosen->position.y))chosen=&p;
+                if(!chosen){finishWorkflow("No movable point within the main-view probe");return;}
+                ids={chosen->id};
+            }
             if(profileCount&&command["wait_drag_preparation"].toBool()){
                 QEventLoop wait;QTimer poll;poll.setInterval(10);connect(&poll,&QTimer::timeout,&wait,[this,&wait]{
                     const auto phase=dragPreparationState()["phase"].toString();
@@ -2425,7 +2572,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
             if(crop)view->grab(view->rect().adjusted(crop,0,0,0));else view->grab();
             if(profileCount)setProperty("drag_grab_raster_key",view->dragPaintTimings.value("paint_raster_key").toObject());
-            if(selection_.size()<2){finishWorkflow("No batch selection");return;}
+            if(selection_.size()<(single?1:2)){finishWorkflow("No movable selection");return;}
             if(profileCount&&command["pan_before_drag_original"].toBool())views_.back()->panBy(QPointF(37,0));
             fs::Vec3 center{};for(const auto& p:m->points)if(selection_.contains(p.id)){
                 center.x+=p.position.x;center.y+=p.position.y;center.z+=p.position.z;}
@@ -2444,8 +2591,15 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     setProperty("measure_drag_preview",true);
                     setProperty("use_synchronous_drag_raster",command["synchronous_drag_raster"].toBool());
                 }
+                const auto tracked=*std::min_element(ids.cbegin(),ids.cend());
                 for(int j=0;j<comparisonSamples;++j){const auto old=view->dragShellComparison();QEventLoop loop;QElapsedTimer t;QSet<HullView*> painted;
-                    double completed=-1;
+                    const auto previousPoint=view->displayedControlPoint(tracked);
+                    double firstControl=-1,completed=-1;
+                    view->onHullFrame=[&]{
+                        const auto point=view->displayedControlPoint(tracked);
+                        if(firstControl<0&&point&&previousPoint&&point->x!=previousPoint->x)
+                            firstControl=t.nsecsElapsed()/1e6;
+                    };
                     std::array<QJsonObject,4> viewPhases;
                     std::array<double,4> viewMs{};
                     for(size_t i=0;i<views_.size();++i){
@@ -2463,10 +2617,12 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     t.start();mouse(QEvent::MouseMove,location);QTimer deadline;deadline.setSingleShot(true);connect(&deadline,&QTimer::timeout,&loop,&QEventLoop::quit);deadline.start(12000);if(painted.size()!=4)loop.exec();ms.append(completed);
                     QJsonArray phases;double renderMs=0;
                     for(size_t i=0;i<views_.size();++i){views_[i]->onHullVisibleFrame={};renderMs+=viewMs[i];if(profileCount)phases.append(viewPhases[i]);}
+                    view->onHullFrame={};
                     paintTimes.append(renderMs);auto layer=view->dragShellComparison();
                     if(!layer||painted.size()!=4){finishWorkflow("Missing full shell frame");return;}
                     if(profileCount)end=location;
-                    if(profileCount)profile.append(QJsonObject{{"complete_ms",ms.at(ms.size()-1)},{"geometry",property("drag_geometry_timings").toJsonObject()},{"views",phases}});
+                    if(profileCount)profile.append(QJsonObject{{"complete_ms",ms.at(ms.size()-1)},{"input_view_ms",firstControl},
+                        {"geometry",property("drag_geometry_timings").toJsonObject()},{"views",phases}});
                     QSet<Key> found,lit;for(const auto& e:layer->edges){Key k{std::min(e.a,e.b),std::max(e.a,e.b)};found.insert(k);if(!e.context)lit.insert(k);exact&=e.after.points.size()>=2;knots=e.after.points.size();}
                     exact&=layer->fullContext&&found==expected&&lit==focus&&found.size()==layer->edges.size();
                 }

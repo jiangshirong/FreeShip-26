@@ -11,6 +11,7 @@ class ModelSession;class QTreeWidget;class QTreeWidgetItem;class StudioMessage;c
 class QCheckBox;class QGraphicsScene;class QGraphicsView;class QGraphicsItem;class QPagedPaintDevice;
 class QSpinBox;
 class QLabel;
+class QPainter;
 class StudioAutomaticNumber;
 class PlatesDialog final:public QDialog {
 public:
@@ -34,6 +35,7 @@ private:
     void previewAssembly();
     void buildScene();void updateItems();void positionChanged(int row);void select(int row);void placePlate(int row);
     void updateGrid();
+    void drawPlateNames(QPainter& painter);
     void translatePlateNames();
     void rebuildLayerTree();
     void syncPlateVisibility();
@@ -70,4 +72,9 @@ private:
     QCheckBox *fill_,*interior_,*errors_,*dimensions_,*names_,*submerged_,*boxes_;
     std::array<QCheckBox*,4> sections_{};
     QGraphicsScene* scene_=nullptr;QGraphicsView* view_;QVector<QGraphicsItem*> items_;
+    struct NamePlacement { QRectF rect; QPointF anchor, leader; bool backed=false; };
+    QHash<int,NamePlacement> namePlacements_;
+    QTransform nameViewTransform_;
+    QSize nameViewportSize_;
+    bool nameLayoutDirty_=true;
 };

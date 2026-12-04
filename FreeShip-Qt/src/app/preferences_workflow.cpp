@@ -96,7 +96,9 @@ bool MainWindow::captureStudioMenus(bool includeViewports){
             if(!action)continue;
             auto entry=actionEvidence(*action);
             entry["button_visible"]=button->isVisible();
+            entry["button_text"]=button->text();
             if(auto* menu=action->menu()){
+                entry["menu_title"]=menu->title();
                 entry["children"]=menuEvidence(*menu);
                 if(action->objectName()=="StudioMenu"){
                     observation["entries"]=entry["children"];

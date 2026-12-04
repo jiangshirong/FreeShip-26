@@ -102,6 +102,7 @@ public:
     bool ready() const { return healthy_ && bool(model_); }
     bool drawingUnchanged() const {return drawingUnchanged_;}
     bool publishingPointEdit() const {return method_=="move_point"||method_=="move_points"||method_=="undo"||method_=="redo";}
+    bool publishingReferenceCurveImport() const {return method_=="modeling"&&modelingOperation_=="add_markers";}
     bool modified() const { return modified_; }
     bool canUndo() const { return ready() && canUndo_; }
     int layerIdHighWater() const { return layerIdHighWater_; }
@@ -203,6 +204,7 @@ private:
     QElapsedTimer operationTimer_;
     QByteArray buffer_, pendingLine_, diagnostics_;
     QString method_, outputDir_, pendingDocument_, pendingSource_, pendingSave_;
+    QString modelingOperation_;
     QStringList pendingSavedCalculators_;
     QString sourcePath_, modelPath_, scenePath_, dxfPath_;
     fs::ModelFileVersion sourceVersion_,pendingSourceVersion_,pendingSaveVersion_;

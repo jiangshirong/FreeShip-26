@@ -19,6 +19,7 @@ class QMessageBox;
 class QDoubleSpinBox;
 class QPushButton;
 class QCloseEvent;
+class QShowEvent;
 class LayerPanel;
 class CalculationLayers;
 class QGridLayout;
@@ -39,6 +40,9 @@ enum class StudioMessageRole;
 class QTimer;
 class QShortcut;
 class QDialog;
+class QComboBox;
+class QTableWidget;
+class MoveSectionPreview;
 class LightDialog;
 
 class DocumentWorkspace;
@@ -79,6 +83,7 @@ protected:
     void changeEvent(QEvent*) override;
     void closeEvent(QCloseEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+    void showEvent(QShowEvent*) override;
 private:
     friend class DocumentWorkspace;
     DocumentWorkspace* workspace_=nullptr;
@@ -94,6 +99,13 @@ private:
     void showStatusMessage(const QString& message);
     void showStatusMessage(const QString& message,StudioMessageRole role);
     void showStartupRestoreWarning(const QString& message);
+    void requestRotationGuide(bool replay);
+    void tryShowRotationGuide();
+    void finishRotationGuide(bool completed);
+    QString rotationGuideResult() const;
+    void auditRotationGuide(const QJsonObject& command);
+    QPointer<QWidget> rotationGuide_;
+    bool rotationGuidePending_=false, rotationGuideReplay_=false, rotationGuideWaiting_=false;
     QWidget* workspaceOverlayHost()const;
     CanvasNotice* statusNotice_=nullptr;
     CanvasNotice* startupRestoreNotice_=nullptr;
@@ -142,6 +154,18 @@ private:
     void auditObjectLifetime();
     void auditViewReactivation();
     void auditViewGridResize(bool frameTiming, bool shaded = false);
+    void configureEditableView(HullView*,MoveSectionPreview*);
+    void openStationEditor();
+    void refreshStationEditor();
+    void updateStationEditorActions();
+    void stationModelingAction(const QString& operation);
+    QDialog* stationEditor_=nullptr;
+    HullView* stationCanvas_=nullptr;
+    QTableWidget* stationTable_=nullptr;
+    QLabel* stationEmpty_=nullptr;
+    QAction* stationEditorAction_=nullptr;
+    QAction* stationPlacement_=nullptr;
+    QList<QAction*> stationCommands_;
     void updateModel();
     QJsonObject dragPreparationState() const;
     void updateState();
@@ -261,6 +285,7 @@ private:
     void buildStudioShell();
     bool captureStudioMenus(bool includeViewports);
     void setSelectionKind(HullEntity kind);
+    HullView* selectionModeView() const;
     void selectEntities(HullEntity kind,QSet<fs::EntityId> ids);
     void createFace();
     void assignFaceLayer();
@@ -292,7 +317,7 @@ private:
     bool pointPropertiesPage_=false,repeatOpensProperties_=false;
     QString pointPopupDocument_;
     quint64 pointPopupRevision_=0;
-    void ensurePointPopup();
+    void ensurePointPopup(HullView* view);
     void showEntityPopup(HullView*,HullEntity,fs::EntityId,QPoint);
     void showPointPopup(HullView* view,fs::EntityId id);
     void followPointPopup();
@@ -314,6 +339,7 @@ private:
     QDialog* linesDialog_=nullptr;
     QAction* linesAction_=nullptr;
     std::array<HullView*, 4> views_{};
+    HullView* lastSelectionView_=nullptr;
     std::shared_ptr<const fs::ModelSnapshot> historyPreview_;
     std::shared_ptr<fs::curveEdit::Motion> curveEditMotion_;
     QHash<fs::EntityId,fs::Vec3> releasedCurvePositions_;
