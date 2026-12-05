@@ -39,6 +39,7 @@ private:
     void rebuildSourceChips();
     void loadModelSources();
     void showStatus(const QString& text,bool error=false);
+    QComboBox* lengthUnit_=nullptr;
     QComboBox* station_=nullptr;
     QComboBox* sources_=nullptr;
     QTableWidget* hullStations_=nullptr;

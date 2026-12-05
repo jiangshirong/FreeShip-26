@@ -1304,10 +1304,7 @@ int rightaxis{};
             else
                 {
                     if (units == 1)
-                        {
-                            resultsmemo.append(space (10) + tr(QStringLiteral("rs_this_is_version_of_program_work_with_metric_system_units_only")));
-                            return;
-                        }
+                        throw DelftMetricFallback{};
                     resultsmemo.append(QStringLiteral(""));
                     if (fgetdraft() / fgetdrafttotal() < 0.99)
                         {

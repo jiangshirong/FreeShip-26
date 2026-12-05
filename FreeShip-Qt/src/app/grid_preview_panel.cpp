@@ -5,6 +5,7 @@
 #include "model_session.h"
 #include "studio_ui.h"
 #include "render/grid_preview.h"
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -22,7 +23,7 @@
 #include <stdexcept>
 GridPreviewPanel::GridPreviewPanel(ModelSession& session,QString format,std::function<QJsonObject()> options,QWidget* parent):QWidget(parent),session_(session),format_(std::move(format)),options_(std::move(options)){
     setProperty("offset_preview_panel",true);auto* layout=new QVBoxLayout(this);layout->setContentsMargins(6,6,6,6);auto* bar=new QHBoxLayout;
-    auto* projection=new QComboBox;projection->setProperty("offset_preview_projection",true);addUiItems(projection,{"侧视","横剖视图","俯视","三维"});projection->setCurrentIndex(3);bar->addWidget(projection);
+    auto* projection=new StudioOptionButtons;projection->setProperty("offset_preview_projection",true);addUiItems(projection,{"侧视","横剖视图","俯视","三维"});projection->setCurrentIndex(3);bar->addWidget(projection);
     auto* fit=new QPushButton(studioIcon("ZoomExtents"),uiText("全图"));fit->setProperty("offset_preview_action","fit");bar->addWidget(fit);bar->addStretch();
     refresh_=new QPushButton(uiText("更新预览"));refresh_->setProperty("offset_preview_action","refresh");bar->addWidget(refresh_);stop_=new QPushButton(uiText("取消"));stop_->setProperty("offset_preview_action","cancel");stop_->setEnabled(false);bar->addWidget(stop_);layout->addLayout(bar);
     view_=new GridPreviewView;layout->addWidget(view_,1);status_=new StudioMessage(StudioMessageRole::Feedback);status_->setObjectName("GridPreviewStatus");layout->addWidget(status_);
@@ -43,7 +44,7 @@ QByteArray GridPreviewPanel::key()const{if(!session_.ready())throw std::runtime_
 void GridPreviewPanel::requestNow(){
     delay_.stop();if(!isVisible())return;
     if(running_||session_.busy()){if(dirty_)delay_.start(100);return;}
-    try{auto requested=key();if(requested==completedKey_&&!data_.isEmpty()){dirty_=false;current_=true;status_->setMessage(uiText("预览已是最新。"),StudioMessageRole::Feedback);if(onReady)onReady(data_);return;}
+    try{auto requested=key();if(requested==completedKey_&&!data_.isEmpty()){dirty_=false;current_=true;status_->setMessage(uiText("预览已是最新。"),StudioMessageRole::Feedback);return;}
         work_=std::make_unique<QTemporaryDir>(QDir::tempPath()+"/FreeShip26-grid-preview-XXXXXX");if(!work_->isValid())throw std::runtime_error(QStringLiteral("无法建立预览临时目录。").toStdString());
         const auto id=session_.model()->documentId;const auto revision=session_.model()->revision;
         QJsonObject request{{"format",format_},{"references",options_()},{"model",session_.modelPath()},{"input",QFileInfo(session_.modelPath()).dir().filePath("native-input.json")},{"document_id",id},{"revision",qint64(revision)},{"units","m"},{"close_deck",false},{"preview",true},{"output",work_->filePath("input.txt")}};
@@ -66,7 +67,6 @@ void GridPreviewPanel::finish(int code){
         QFile input(work_->filePath("input.txt"));if(!input.open(QIODevice::ReadOnly)||input.size()>16*1024*1024)throw std::runtime_error(QStringLiteral("无法校验预览型值。").toStdString());auto hash=QString::fromLatin1(QCryptographicHash::hash(input.readAll(),QCryptographicHash::Sha256).toHex());if(hash!=report["sha256"].toString())throw std::runtime_error(QStringLiteral("预览型值与计算文件不一致。").toStdString());
         view_->setGrid(preview);data_=preview;inputHash_=hash;completedKey_=launchedKey_;current_=true;errorSource_.clear();
         status_->setMessage(QString(uiText("%1 个船体 · 每体 %2 个横剖站 × %3 条水线 · L=%4 m · T=%5 m")).arg(preview["hulls"].toInt()).arg(preview["stations"].toInt()).arg(preview["waterlines"].toInt()).arg(preview["length_m"].toDouble(),0,'g',9).arg(preview["draft_m"].toDouble(),0,'g',9),StudioMessageRole::Feedback);
-        if (onReady) onReady(preview);
     }catch(const std::exception& e){fail(QString::fromUtf8(e.what()));}
 }
 void GridPreviewPanel::fail(QString source){current_=false;errorSource_=std::move(source);refreshError();}

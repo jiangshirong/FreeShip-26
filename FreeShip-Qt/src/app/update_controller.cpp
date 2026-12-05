@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "update_controller.h"
+#include "app/studio_theme.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include "core/platform_process.h"
@@ -63,7 +64,7 @@ void styleUpdateButton(QPushButton* button){
     button->setAutoDefault(false);
     button->setDefault(false);
     button->setMinimumHeight(34);
-    button->setStyleSheet(
+    setStudioStyle(button,
         "QPushButton{background:#1e6255;color:white;border:1px solid #1e6255;border-radius:5px;padding:6px 14px}"
         "QPushButton:hover{background:#174f45} QPushButton:pressed{background:#123f37}"
         "QPushButton:focus{border:2px solid #448b78}"
@@ -142,7 +143,7 @@ public:
         setAttribute(Qt::WA_DontShowOnScreen,owner->testAttribute(Qt::WA_DontShowOnScreen));
         setMinimumSize(690,355);
         resize(846,436);
-        setStyleSheet(
+        setStudioStyle(this,
             "QDialog#FreeShipUpdate{background:#f7f8f4;color:#213b36}"
             "QDialog#FreeShipUpdate QLabel{color:#213b36}"
             "QDialog#FreeShipUpdate QLabel#UpdateReleaseNotesTitle{background:#dceee4;color:#164c40;border:1px solid #c0dccd;border-radius:7px;padding:4px 12px}"

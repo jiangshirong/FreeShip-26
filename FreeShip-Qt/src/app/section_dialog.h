@@ -1,6 +1,7 @@
 // FreeShip_26 section management. GPL-2.0-or-later.
 #pragma once
 #include "core/model_snapshot.h"
+#include "modeling_length_unit.h"
 #include <QDialog>
 #include <QJsonObject>
 #include <QSet>
@@ -14,6 +15,7 @@ public:
     void setEditingEnabled(bool enabled);
     void showError(const QString& message);
     void discardPending();
+    void refreshLengthUnit();
     void previewHistory(bool redo);
     std::function<bool(bool)> onPreviewHistory;
     std::function<void()> onPredictionMismatch;
@@ -39,4 +41,5 @@ private:
     QPushButton *templates_, *comparison_;
     bool filling_=false,enabled_=false;
     std::shared_ptr<const fs::ModelSnapshot> model_;
+    ModelingLengthUnit unit_{QStringLiteral("m"),1.};
 };

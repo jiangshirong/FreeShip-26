@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "studio_view_grid.h"
+#include "app/studio_theme.h"
 #include "render/hull_view.h"
 #include <QEvent>
 #include <QDynamicPropertyChangeEvent>
@@ -52,8 +53,8 @@ protected:
         // interacting with it, so the hit areas don't add a second cross.
         if(!hover_&&!dragging_)return;
         QPainter p(this);
-        p.fillRect(rect(),QColor("#dcece5"));
-        p.setPen(QPen(QColor("#548675"),1));
+        p.fillRect(rect(),studioColor(0xdcece5));
+        p.setPen(QPen(studioColor(0x548675),1));
         if(axes_&1)p.drawLine(width()/2,0,width()/2,height());
         if(axes_&2)p.drawLine(0,height()/2,width(),height()/2);
     }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "spreadsheet_transfer.h"
 
 #include "core/curve_import.h"
+#include "app/studio_theme.h"
 #include "feedback_text.h"
 #include "render/hull_view.h"
 #include "render/viewport_camera.h"
@@ -419,7 +421,7 @@ public:
         table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         table_->setMinimumSize(255,180);
         table_->setShowGrid(false);
-        table_->setStyleSheet("QTableWidget#CurveFitTable{background:#f9fbfa;"
+        setStudioStyle(table_,"QTableWidget#CurveFitTable{background:#f9fbfa;"
                               "border:1px solid #c8dcd5;border-radius:6px;}");
         table_->horizontalHeaderItem(2)->setToolTip(uiText("TXT 采样点到拟合结果的最远距离"));
         table_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::ResizeToContents);
@@ -556,6 +558,7 @@ private:
         for(int i=0;i<table_->rowCount();++i){
             auto* item=table_->item(i,2);
             item->setText(preview_?QLocale().toString(preview_->comparisons[i].maximumMm,'f',3):QStringLiteral("—"));
+            item->setData(spreadsheet::ValueRole,preview_?QVariant(preview_->comparisons[i].maximumMm):QVariant{});
         }
     }
     void schedule(bool preservePreview = false) {

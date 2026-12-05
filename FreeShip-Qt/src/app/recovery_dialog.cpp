@@ -28,12 +28,10 @@ RecoveryDialog::RecoveryDialog(const QString& root,QWidget* parent):QDialog(pare
     auto* buttons=new QHBoxLayout;layout->addLayout(buttons);
     auto* restore=new QPushButton(studioIcon("LoadFile"),uiText("恢复所选船模"),this);restore->setProperty("recovery_action","restore");
     auto* remove=new QPushButton(uiText("删除所选副本…"),this);remove->setProperty("recovery_action","delete");
-    auto* later=new QPushButton(uiText("稍后处理"),this);later->setProperty("recovery_action","later");
-    buttons->addWidget(restore);buttons->addWidget(remove);buttons->addStretch();buttons->addWidget(later);
+    buttons->addWidget(restore);buttons->addWidget(remove);buttons->addStretch();
     auto update=[this,restore,remove,empty]{empty->setVisible(list_->count()==0);const auto* row=list_->currentItem();restore->setEnabled(row&&row->data(Qt::UserRole+1).toString().isEmpty());remove->setEnabled(row);};
     connect(list_,&QListWidget::currentRowChanged,this,[update](int){update();});list_->setCurrentRow(0);update();
     connect(restore,&QPushButton::clicked,this,&QDialog::accept);
-    connect(later,&QPushButton::clicked,this,&QDialog::reject);
     connect(remove,&QPushButton::clicked,this,[this,root,error,update]{
         const auto id=selectedId();if(id.isEmpty())return;
         if(!confirmStudioAction(this,uiText("删除恢复副本"),uiText("确定删除这份未保存的恢复副本吗？原船模文件不受影响。")))return;

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "core/loading_cases.h"
+#include "app/studio_theme.h"
 #include "developer_loading_template.h"
 #include "developer_mode.h"
 #include "draft_history.h"
 #include "numeric_table_item.h"
+#include "spreadsheet_transfer.h"
 #include "studio_row_actions.h"
 #include "studio_ui.h"
 #include "ui_language.h"
@@ -12,6 +14,7 @@
 #include <optional>
 #include <QApplication>
 #include <QComboBox>
+#include <QDialog>
 #include <QFrame>
 #include <QFontDatabase>
 #include <QHeaderView>
@@ -20,6 +23,8 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
+#include <QPointer>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -47,7 +52,7 @@ public:
         setMouseTracking(true);
         setEditTriggers(QAbstractItemView::DoubleClicked|QAbstractItemView::EditKeyPressed);
         setItemDelegate(new NameDelegate(this));
-        setStyleSheet("QListWidget#load_cases{background:transparent;}"
+        setStudioStyle(this,"QListWidget#load_cases{background:transparent;}"
                       "QListWidget#load_cases::item{border-radius:5px;padding-left:9px;}"
                       "QListWidget#load_cases::item:hover{background:#eaf1ed;}"
                       "QListWidget#load_cases::item:selected{background:#deebe4;color:#176057;}");
@@ -110,7 +115,7 @@ public:
     LoadSummary(){
         setObjectName("load_summary");
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
-        setStyleSheet(
+        setStudioStyle(this,
             "QFrame#load_summary_coordinates{border:1px solid #a9c0b6;border-radius:2px;}"
             "QLabel[loadSummaryRole='label']{color:#365952;}"
             "QLabel[loadSummaryRole='number']{color:#204840;}"
@@ -304,10 +309,7 @@ public:
             if(example.book.isEmpty()){showMessage(example.description);return;}
             for(const auto* key:{"cases","shared_items","criteria"}){
                 if(rows(key).isEmpty())continue;
-                QMessageBox question(QMessageBox::Question,uiText("测试模板"),uiText("替换当前装载工况草稿？"),
-                                     QMessageBox::Yes|QMessageBox::No,parent);
-                question.setDefaultButton(QMessageBox::No);
-                if(runStudioDialog(question)!=QMessageBox::Yes)return;
+                if(!confirmStudioAction(parent,uiText("测试模板"),uiText("替换当前装载工况草稿？")))return;
                 break;
             }
             const auto before=state_;auto sampleBook=example.book;
@@ -349,6 +351,7 @@ private:
     QScrollArea* caseCanvas_=nullptr;
     QScrollArea* weightCanvas_=nullptr;
     QString message_,liveError_,weightError_,criteriaError_;
+    QPointer<QDialog> pastePreview_;
 
     static QScrollArea* canvas(const char* name){
         auto* scroll=new QScrollArea;
@@ -435,13 +438,14 @@ private:
         translateHeaders();bindUiRefresh(g,translateHeaders);
         g->setMinimumWidth(0);
         g->setSelectionBehavior(QAbstractItemView::SelectItems);
-        g->setSelectionMode(QAbstractItemView::SingleSelection);
+        g->setSelectionMode(QAbstractItemView::ExtendedSelection);
         g->setEditTriggers(QAbstractItemView::EditKeyPressed|QAbstractItemView::AnyKeyPressed);
         g->verticalHeader()->setHighlightSections(false);
         g->horizontalHeader()->setHighlightSections(false);
         connect(g,&QTableWidget::cellClicked,g,[g](int row,int column){
+            if(QApplication::keyboardModifiers()&(Qt::ControlModifier|Qt::ShiftModifier))return;
             auto* item=g->item(row,column);
-            if(item&&item->flags().testFlag(Qt::ItemIsEditable))g->editItem(item);
+            if(item&&g->selectionModel()->selectedIndexes().size()==1&&item->flags().testFlag(Qt::ItemIsEditable))g->editItem(item);
         });
         auto* header=g->horizontalHeader();
         if(t!=Criteria){
@@ -464,6 +468,7 @@ private:
         }
         applyStudioScrollbars(g);
         configureStudioDataTable(g);
+        if(t==Items||t==Fixed)spreadsheet::acceptTablePaste(g,[this,t](const QString& text){previewWeights(t,text);});
         parent->addWidget(g,t==Criteria?1:0);
         connect(g,&QTableWidget::cellChanged,this,[this,t](int r,int c){if(!painting_)edit(t,r,c);});
     }
@@ -604,6 +609,132 @@ private:
             auto cases=rows("cases");auto row=caseRow();row[1]=data;
             cases[state_.selected]=row;state_.book["cases"]=cases;
         }else state_.book[key(t)]=data;
+    }
+    void previewWeights(Table t,const QString& text){
+        using namespace fs::loading;
+        if(t==Items&&state_.selected<0){showMessage("请先选择装载工况。");return;}
+        if(text.size()>1024*1024){showMessage("剪贴板中的重量项目过多。");return;}
+        auto rows=spreadsheet::parseTsv(text);
+        while(!rows.isEmpty()&&std::all_of(rows.last().cbegin(),rows.last().cend(),[](const auto& s){return s.trimmed().isEmpty();}))
+            rows.removeLast();
+        const auto headings=rows.isEmpty()?QStringList{}:rows.first();
+        const auto isName=[](const QString& text){
+            const auto label=text.trimmed().toLower();
+            return label=="名称"||label=="name"||label==QString::fromUtf8(uiText("名称")).toLower();
+        };
+        const bool header=std::any_of(headings.cbegin(),headings.cend(),isName);
+        std::array<int,5> columns{0,1,2,3,4};
+        std::array<double,5> factors{1,1,1,1,1};
+        int kindColumn=-1;
+        if(header){
+            columns.fill(-1);
+            static const QRegularExpression unitPattern(QStringLiteral("[（(]([^()（）]+)[）)]"));
+            for(int col=0;col<headings.size();++col){
+                const auto title=headings[col].simplified().toLower();
+                const auto match=unitPattern.match(title);
+                const auto unit=match.captured(1).trimmed();
+                auto label=title;
+                label.remove(unitPattern);
+                label=label.simplified();
+                int field=-1;
+                if(isName(label))field=0;
+                else if(label=="种类"||label=="type"||label=="kind"||label==QString::fromUtf8(uiText("种类")).toLower()){
+                    if(kindColumn>=0){showMessage("粘贴表头有重复列。");return;}
+                    kindColumn=col;
+                    continue;
+                }else if(label=="重量"||label=="质量"||label=="weight"||label=="mass"||
+                         title==QString::fromUtf8(uiText("重量 (t)")).toLower())field=1;
+                else for(int axis=0;axis<3;++axis){
+                    const QString name=QString(QChar('x'+axis));
+                    if(label==name||label=="重心 "+name||label=="center of gravity "+name||label=="centre of gravity "+name)
+                        field=axis+2;
+                }
+                if(field<0)continue;
+                if(columns[field]>=0){showMessage("粘贴表头有重复列。");return;}
+                columns[field]=col;
+                if(field==1&&unit=="kg")factors[field]=.001;
+                else if(field>=2&&unit=="mm")factors[field]=.001;
+                else if(field>=2&&unit=="ft")factors[field]=.3048;
+                else if(!unit.isEmpty()&&!((field==1&&unit=="t")||(field>=2&&unit=="m"))){
+                    showMessage(QString(uiText("无法识别「%1」的单位。")).arg(headings[col]));return;
+                }
+            }
+            if(std::any_of(columns.cbegin(),columns.cend(),[](int column){return column<0;})){
+                showMessage("表头需要名称、重量和三个重心坐标。");return;
+            }
+            rows.removeFirst();
+        }
+        auto data=t==Items?items():this->rows("shared_items");
+        if(rows.isEmpty()||data.size()+rows.size()>(t==Items?133:132)){
+            showMessage(rows.isEmpty()?"请复制重量项目表。":"剪贴板中的重量项目过多。");return;
+        }
+        const QStringList labels={uiText("名称"),uiText("重量 (t)"),"X (m)","Y (m)","Z (m)"};
+        auto inputNumber=[](const QString& field,bool& ok){
+            const auto token=field.trimmed();
+            double value=token.toDouble(&ok);
+            if(!ok){
+                // Do not guess thousands separators in spreadsheet coordinates.
+                if(token.count(',')==1&&!token.contains('.')){
+                    auto decimal=token;value=decimal.replace(',','.').toDouble(&ok);
+                }
+            }
+            return value;
+        };
+        spreadsheet::Rows preview;
+        for(int row=0;row<rows.size();++row){
+            const auto& fields=rows[row];
+            const auto error=[&](int col){
+                showMessage(QString(uiText("第 %1 行的「%2」无效。")).arg(row+1+(header?1:0)).arg(labels[col]));
+            };
+            if(fields.size()!=(header?headings.size():5)){
+                showMessage(QString(uiText("第 %1 行需要名称、重量和三个重心坐标。")).arg(row+1+(header?1:0)));return;
+            }
+            const auto kind=fields.value(kindColumn).trimmed();
+            if(kindColumn>=0&&kind!=uiText("固定物体")&&kind!="固定物体"&&kind.compare("Fixed object",Qt::CaseInsensitive)!=0){
+                showMessage(QString(uiText("第 %1 行需要固定物体。")).arg(row+2));return;
+            }
+            const auto name=fields[columns[0]].trimmed();
+            if(name.isEmpty()){error(0);return;}
+            QList<QVariant> values{name};
+            QJsonArray input{name};
+            for(int col=1;col<5;++col){
+                bool ok=false;
+                const double value=inputNumber(fields[columns[col]],ok)*factors[col];
+                if(!ok||!std::isfinite(value)||(col==1&&value<0)){error(col);return;}
+                values.append(value);input.append(value);
+            }
+            preview.append(values);
+            data.append(solidItem(input));
+        }
+
+        if(pastePreview_)pastePreview_->close();
+        auto* dialog=new QDialog(grid_[t]->window());
+        dialog->setObjectName("LoadBookPastePreview");
+        pastePreview_=dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(uiText("粘贴重量项目"));
+        dialog->setWindowIcon(studioFormatWindowIcon("XLSX",true));
+        auto* layout=new QVBoxLayout(dialog);
+        auto* table=new QTableWidget(preview.size(),labels.size(),dialog);
+        table->setHorizontalHeaderLabels(labels);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        for(int row=0;row<preview.size();++row)for(int col=0;col<labels.size();++col)
+            table->setItem(row,col,col==0?new QTableWidgetItem(preview[row][col].toString()):new NumericTableItem(preview[row][col].toDouble()));
+        configureStudioDataTable(table);
+        layout->addWidget(table,1);
+        auto* apply=new QPushButton(QString(uiText("添加 %1 项")).arg(preview.size()),dialog);
+        apply->setObjectName("LoadBookPasteApply");
+        layout->addWidget(apply,0,Qt::AlignRight);
+        const auto before=state_;
+        connect(apply,&QPushButton::clicked,this,[this,dialog,t,before,data]{
+            if(!grid_[t]->isEnabled()||state_.book!=before.book||
+               (t==Items&&state_.selected!=before.selected)){
+                showMessage("装载表已更改，请重新粘贴。");dialog->close();return;
+            }
+            putRows(t,data);checkpoint(before);render();dialog->accept();
+        });
+        dialog->resize(710,420);
+        showStudioDialog(*dialog);
     }
     void edit(Table t,int row,int col){
         using namespace fs::loading;

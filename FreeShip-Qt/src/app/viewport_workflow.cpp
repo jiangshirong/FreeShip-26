@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Hidden production menus, modeless light controls and current-view export.
+#include "developer_mode.h"
+#include "render/hull_line_palette.h"
 #include "studio_ui.h"
 #include "studio_numeric.h"
 #include "main_window.h"
@@ -16,7 +18,6 @@
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QFileDialog>
-#include <QFormLayout>
 #include <QGridLayout>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -65,9 +66,106 @@ void MainWindow::viewportStep(){
             entry->trigger();
             return canvas->displayModeKey()==mode;
         };
+        const bool reviewSample=!model->controlCurves.isEmpty()&&!model->flowlines.isEmpty()&&
+            std::any_of(model->sections.cbegin(),model->sections.cend(),[](const fs::Section& s){return s.kind==4;});
+        if(reviewSample){
+            for(auto* canvas:views_){
+                canvas->selectDisplayMode("wireframe");
+                canvas->setControlNetVisible(true);
+                for(int kind=1;kind<=4;++kind)canvas->setSectionVisible(kind,true);
+                canvas->setGridVisible(false);
+                canvas->setHydroVisible(false);
+                canvas->finishPresentation();
+            }
+            viewGrid_->parentWidget()->grab().save(workflowOutput_+"/wireframe-color-review.png");
+        }
         const auto restartPhase=property("viewport_test_phase").toString();
+        if(restartPhase.isEmpty()){
+            QMenu* paletteMenu=nullptr;
+            for(auto* candidate:findChildren<QMenu*>())
+                if(candidate->menuAction()->property("operation")=="viewport_palette_review")paletteMenu=candidate;
+            if(!paletteMenu){
+                workflowCases_.append(QJsonObject{{"name","developer-gates-palette-review"},{"status","not_run"}});
+            }else{
+                const auto toggleDeveloper=[this]{
+                    QKeyEvent key(QEvent::KeyPress,Qt::Key_F12,Qt::ControlModifier|Qt::AltModifier|Qt::ShiftModifier);
+                    QApplication::sendEvent(this,&key);
+                };
+                const auto canvasColors=[&]{
+                    std::array<QColor,4> colors;
+                    for(size_t i=0;i<views_.size();++i)
+                        colors[i]=views_[i]->presentationImageAt(0).pixelColor(4,4);
+                    return colors;
+                };
+                const auto printView=[&]{
+                    QImage page(view->size(),QImage::Format_RGB32);
+                    page.fill(Qt::white);
+                    QPainter painter(&page);
+                    painter.drawPicture(QPoint(),view->printPicture());
+                    painter.end();
+                    return page;
+                };
+                const auto paletteEntries=paletteMenu->actions();
+                const auto findPalette=[&](const QString& key)->QAction*{
+                    for(auto* item:paletteEntries)if(item->property("palette_preview")==key)return item;
+                    return nullptr;
+                };
+                auto* current=findPalette("current");
+                const auto baseline=canvasColors();
+                const auto pngBefore=view->image(),pdfBefore=printView();
+                const bool hidden=!paletteMenu->menuAction()->isVisible()&&!DeveloperMode::toggle().isChecked();
+                const bool currentByDefault=current&&current->isChecked();
+                toggleDeveloper();
+                const bool visible=paletteMenu->menuAction()->isVisible()&&DeveloperMode::toggle().isChecked();
+                bool matches=true,exportsUnchanged=true;
+                const auto hasOrdinaryPoint=std::any_of(model->points.cbegin(),model->points.cend(),
+                    [](const auto& p){return p.vertexType==0&&!p.locked&&!p.leak;});
+                std::array<QImage,4> previous;
+                for(const auto& palette:fs::presentation::hullReviewPalettes){
+                    auto* entry=findPalette(QString::fromLatin1(palette.key));
+                    if(!entry){matches=false;continue;}
+                    entry->trigger();
+                    const auto selected=std::count_if(paletteEntries.cbegin(),paletteEntries.cend(),
+                                                       [](const auto* item){return item->isChecked();});
+                    matches&=entry->isChecked()&&selected==1;
+                    for(size_t i=0;i<views_.size();++i){
+                        auto* canvas=views_[i];
+                        auto frame=canvas->presentationImageAt(0);
+                        matches&=frame.pixelColor(4,4)==QColor::fromRgb(palette.canvas);
+                        if(reviewSample){
+                            matches&=previous[i].isNull()||frame!=previous[i];
+                            if(hasOrdinaryPoint){
+                                const auto pointInk=QColor::fromRgb(palette.points.regular);
+                                matches&=std::any_of(model->points.cbegin(),model->points.cend(),
+                                    [&](const auto& point){
+                                        if(point.locked||point.leak||point.vertexType!=0)return false;
+                                        const auto pixel=canvas->projectControlPoint(point.id).toPoint();
+                                        return frame.rect().contains(pixel)&&frame.pixelColor(pixel)==pointInk;
+                                    });
+                            }
+                            previous[i]=std::move(frame);
+                        }
+                    }
+                    exportsUnchanged&=view->image()==pngBefore&&printView()==pdfBefore;
+                    const auto file=workflowOutput_+"/viewport-palette-"+QLatin1String(palette.key)+".png";
+                    if(viewGrid_->parentWidget()->grab().save(file))
+                        workflowArtifacts_["palette_"+QLatin1String(palette.key)]=file;
+                }
+                if(current)current->trigger();
+                const bool restored=canvasColors()==baseline&&current&&current->isChecked();
+                if(auto* last=findPalette(QString::fromLatin1(fs::presentation::hullReviewPalettes.back().key)))
+                    last->trigger();
+                toggleDeveloper();
+                workflowCase("developer-gates-palette-review",hidden&&visible&&!paletteMenu->menuAction()->isVisible()&&
+                    !DeveloperMode::toggle().isChecked());
+                workflowCase("developer-palettes-recolor-all-four-views",currentByDefault&&matches);
+                workflowCase("developer-palette-restores-current",restored&&canvasColors()==baseline&&current&&current->isChecked());
+                workflowCase("developer-palette-keeps-export-and-document",exportsUnchanged&&session_.model()==model&&
+                    session_.modified()==modified&&session_.canUndo()==undo&&session_.canRedo()==redo);
+            }
+        }
         if(!restartPhase.isEmpty()){
-            const QStringList modes{"inspect_lines","inspect_faces","shade_3","fill"};
+            const QStringList modes{"wireframe","inspect_faces","shade_3","fill"};
             const std::array<HullEntity,4> picks{HullEntity::Layer,HullEntity::Curve,HullEntity::Edge,HullEntity::Face};
             const QMenu* visibility=nullptr;
             for(const auto* button:studioBar_->buttons())
@@ -224,7 +322,7 @@ void MainWindow::viewportStep(){
             workflowCase("selection-popup-number-keys-switch-repeatedly-in-own-viewport",popupKeys);
             workflowCase("selection-popup-escape-closes-and-keeps-mode",popupEscape);
             for(auto* canvas:views_)canvas->setSelectionKind(HullEntity::Point);
-            const QStringList targets{"inspect_lines","fill","shade_3","inspect_faces"};
+            const QStringList targets{"wireframe","fill","shade_3","inspect_faces"};
             const std::array<bool,4> right{false,true,true,false},bottom{true,true,false,false};
             bool corners=true,localModes=true,opens=true;
             for(size_t i=0;i<views_.size();++i){
@@ -265,14 +363,24 @@ void MainWindow::viewportStep(){
             workflowCase("click-opens-each-view-mode-popup",opens);
             workflowCase("mode-picker-updates-only-its-view-and-icon",localModes);
             viewGrid_->parentWidget()->grab().save(workflowOutput_+"/view-mode-corners.png");
+            auto* mesh=views_[3];
+            const bool startsOnFaces=mesh->selectionKind()==HullEntity::Face;
+            bool staysOnMesh=true;
+            for(size_t i=0;i<numberedModes.size();++i){
+                staysOnMesh&=mesh->chooseSelectionModeByKey(Qt::Key_1+int(i))&&
+                    mesh->selectionKind()==numberedModes[i]&&mesh->displayModeKey()=="inspect_faces";
+            }
+            mesh->chooseSelectionMode(HullEntity::Face);
+            workflowCase("mesh-selects-faces-on-entry-and-keeps-display-for-all-pickers",startsOnFaces&&staysOnMesh);
             for(size_t i=0;i<views_.size();++i)
-                if(!switchMode(views_[i],right[i]?"inspect_faces":"inspect_lines"))return;
+                if(!switchMode(views_[i],right[i]?"inspect_faces":"wireframe"))return;
             QApplication::processEvents();
             const auto legendImage=workflowOutput_+"/view-corner-legends.png";
             if(viewGrid_->parentWidget()->grab().save(legendImage))workflowArtifacts_["corner_legends_image"]=legendImage;
             for(size_t i=0;i<views_.size();++i){
                 auto* canvas=views_[i];
-                const auto box=canvas->findChild<QToolButton*>("HullDisplayMode")->geometry();
+                const auto* button=canvas->findChild<QToolButton*>("HullDisplayMode");
+                const auto box=button->geometry();
                 const auto pixels=canvas->grab().toImage().scaled(canvas->size());
                 const auto inkNear=[&](QRect search,QColor target,int tolerance){
                     search=search.intersected(pixels.rect());int count=0;
@@ -285,15 +393,23 @@ void MainWindow::viewportStep(){
                 const QRect beside=right[i]?QRect(0,cy-4,box.left()-4,9):
                     QRect(box.right()+5,cy-4,canvas->width()-box.right()-5,9);
                 const bool legend=right[i]?inkNear(beside,QColor("#b5d7dd"),0)>30:
-                    inkNear(beside,QColor("#14699e"),20)>15;
+                    inkNear(beside,QColor("#ac4a00"),35)>15;
                 const int oppositeY=bottom[i]?15:canvas->height()-16;
                 const QRect oldRow(4,oppositeY-4,canvas->width()-8,9);
                 const bool oldAbsent=bottom[i]||(right[i]?inkNear(oldRow,QColor("#b5d7dd"),0)<=30:
-                    inkNear(oldRow,QColor("#14699e"),20)<=15);
+                    inkNear(oldRow,QColor("#ac4a00"),35)<=15);
                 workflowCase("legend-along-inner-edge-"+QString::number(i),legend&&oldAbsent);
+                workflowCase("legend-text-matches-display-menu-"+QString::number(i),
+                    canvas->viewSettingsEvidence()["legend_text_height"].toInt()==button->menu()->fontMetrics().height());
             }
             for(auto* canvas:views_)if(!switchMode(canvas,"wireframe"))return;
         }
+        view->selectDisplayMode("inspect_faces");
+        view->setSelectionKind(HullEntity::Curve);
+        view->restoreDisplayMode("inspect_lines");
+        workflowCase("legacy-line-mode-restores-as-wireframe",view->displayModeKey()=="wireframe"&&
+                     view->selectionKind()==HullEntity::Curve);
+        view->setSelectionKind(HullEntity::Point);
         auto* root=menu();auto* axis=action(root,"coordinate_axis",2);if(!axis)return;axis->trigger();root->hide();
         const auto axisIsLocal=[&](int selected){
             for(auto* candidate:views_)if(candidate->coordinateAxis()!=(candidate==view?selected:0))return false;
@@ -368,7 +484,7 @@ void MainWindow::viewportStep(){
                     {"paint_median",median(painting)},{"input_median",median(input)},
                     {"settled_luma_difference",difference}};
             };
-            for(const auto& op:{"inspect_faces","inspect_lines"}){if(!switchMode(view,op))return;
+            for(const auto& op:{"inspect_faces","wireframe"}){if(!switchMode(view,op))return;
                 view->image().save(workflowOutput_+"/"+op+".png");
                 QPixmap frame(view->size());
                 double cameraMs=0,repeatMs=0;
@@ -391,9 +507,74 @@ void MainWindow::viewportStep(){
             sample->faces={{101,1,{1,2,6,5}},{102,1,{2,3,7,6}}};
             sample->edges={{11,1,5},{12,2,6,true},{13,3,7},{14,4,8},{15,1,2},{16,2,3},{17,3,4},{18,5,6},{19,6,7},{20,7,8}};
             {
+                auto grouped=std::make_shared<fs::ModelSnapshot>(*sample);
+                grouped->layers.append(fs::Layer{2,"hidden"});
+                grouped->points.append({{21,{4,0,0}},{22,{5,0,0}},{23,{5,0,1}}});
+                grouped->faces.append({103,2,{21,22,23}});
+                grouped->edges.append({{41,21,22},{42,22,23,true},{43,23,21}});
+                HullView legends;
+                legends.setAttribute(Qt::WA_DontShowOnScreen);
+                legends.resize(640,360);
+                legends.setStudioAppearance(true);
+                legends.setAnimationsEnabled(false);
+                legends.setProjection(HullProjection::Profile);
+                const auto icon=[](const QString&){return QIcon{};};
+                legends.installDisplayModeButton(icon);
+                legends.installSelectionModeButton(icon);
+                legends.setSnapshot(grouped);
+                legends.setHiddenControlLayers({2});
+                legends.selectDisplayMode("wireframe");
+                legends.setControlNetVisible(true);
+                legends.show();
+                legends.fit();
+                legends.finishPresentation();
+                legends.grab();
+                auto* ordinary=legends.findChild<QToolButton*>("HullOrdinaryEdgeLegend");
+                auto* crease=legends.findChild<QToolButton*>("HullCreaseEdgeLegend");
+                QSet<fs::EntityId> published;
+                int updates=0;
+                legends.onEntitySelectionChanged=[&](HullEntity kind,const QSet<fs::EntityId>& ids){
+                    if(kind==HullEntity::Edge){published=ids;++updates;}
+                };
+                const auto click=[&](QToolButton* button,bool releaseInside=true){
+                    if(!button||!button->isVisible()||button->geometry().isEmpty())return false;
+                    const auto center=button->rect().center();
+                    if(legends.childAt(button->mapTo(&legends,center))!=button)return false;
+                    const auto up=releaseInside?center:QPoint(-10,-10);
+                    QMouseEvent press(QEvent::MouseButtonPress,center,button->mapToGlobal(center),
+                        Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                    QMouseEvent release(QEvent::MouseButtonRelease,up,button->mapToGlobal(up),
+                        Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                    QApplication::sendEvent(button,&press);
+                    QApplication::sendEvent(button,&release);
+                    return true;
+                };
+                const QSet<fs::EntityId> nonCreases{11,13,14,15,16,17,18,19,20};
+                workflowCase("wireframe-edge-legend-selects-visible-layer-edges-by-type",
+                    legends.selectionKind()==HullEntity::Point&&click(ordinary)&&
+                    legends.selectionKind()==HullEntity::Edge&&legends.selectedEntities()==nonCreases&&
+                    published==nonCreases&&updates==1&&legends.snapshot()==grouped);
+                // Keep the legend fixed while moving all hull geometry outside the view.
+                legends.panBy({2.*legends.width(),0});
+                legends.grab();
+                const bool releasedOutside=click(crease,false)&&updates==1&&published==nonCreases;
+                workflowCase("wireframe-edge-legend-replaces-selection-including-offscreen-edges",
+                    releasedOutside&&!legends.rect().contains(legends.project({1,0,.5}).toPoint())&&
+                    click(crease)&&legends.selectedEntities()==QSet<fs::EntityId>{12}&&
+                    published==QSet<fs::EntityId>{12}&&updates==2);
+                legends.setControlNetVisible(false);
+                legends.grab();
+                const bool hiddenWithNet=ordinary&&crease&&!ordinary->isVisible()&&!crease->isVisible();
+                legends.setControlNetVisible(true);
+                legends.selectDisplayMode("fill");
+                legends.grab();
+                workflowCase("wireframe-edge-legend-only-interactive-while-displayed",
+                    hiddenWithNet&&!ordinary->isVisible()&&!crease->isVisible()&&updates==2);
+            }
+            {
                 auto* active=QApplication::activeWindow();
                 QJsonArray widths;
-                bool stable=true,animated=false;
+                bool stable=true,animated=false,netGate=true;
                 for(auto tool:{HullTransform::Move,HullTransform::Scale,HullTransform::Rotate})
                     for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){
                         HullView canvas;
@@ -435,6 +616,12 @@ void MainWindow::viewportStep(){
                             return values;
                         };
                         const auto first=fieldWidths();
+                        const auto* transformEditor=canvas.findChild<QWidget*>("TransformValueEditor");
+                        netGate&=transformEditor&&transformEditor->isVisible();
+                        canvas.setControlNetVisible(false);
+                        netGate&=transformEditor&&transformEditor->isHidden();
+                        canvas.setControlNetVisible(true);
+                        netGate&=transformEditor&&transformEditor->isVisible();
                         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                         const auto shown=fieldWidths();
                         // A Studio window's Show handler scans all descendant forms.
@@ -511,6 +698,7 @@ void MainWindow::viewportStep(){
                 workflowArtifacts_["transform_editor_widths"]=widths;
                 workflowCase("transform-input-width-is-stable-from-first-selection",stable);
                 workflowCase("transform-input-width-animates-with-edited-text",animated);
+                workflowCase("transform-editor-requires-visible-control-net",netGate);
             }
             { // Isolate the pending frame: suppress all other ink and compare the old and new crease positions.
                 HullView release;release.resize(500,320);release.setProjection(HullProjection::Profile);release.setAnimationsEnabled(false);
@@ -524,6 +712,7 @@ void MainWindow::viewportStep(){
                 const bool pending=hasInk(1.5)&&!hasInk(1);release.setPendingPointMoves({});
                 workflowCase("crease-release-paints-new-location-without-old-ink",old&&pending&&hasInk(1)&&!hasInk(1.5));
             }
+            fixture.setStudioAppearance(true);
             fixture.setProjection(HullProjection::Profile);fixture.setSnapshot(sample);fixture.finishPresentation();fixture.fit();view=&fixture;
             if(!view->selectDisplayMode("inspect_faces"))return;
             const auto at=[&](double x,double z){return view->project({x,0,z});};const auto img=view->image();
@@ -620,19 +809,78 @@ void MainWindow::viewportStep(){
                     type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,modifiers);
                 QApplication::sendEvent(view,&event);
             };
-            if(!view->selectDisplayMode("inspect_lines"))return;
-            const auto linesImage=view->image();workflowCase("edge-types-visible-on-geometry",nearColor(linesImage,0,.5,QColor("#14699e"))&&nearColor(linesImage,3,.5,QColor("#a12677"))&&nearColor(linesImage,1,.5,QColor("#ac4a00")));
+            if(!view->selectDisplayMode("wireframe"))return;
+            view->setControlNetVisible(true);
+            const auto linesImage=view->image(2.);
+            const QColor ordinary("#66857d"),creased("#ac4a00");
+            const bool boundary=nearColor(linesImage,0,.5,ordinary);
+            const bool loose=nearColor(linesImage,3,.5,ordinary);
+            const bool crease=nearColor(linesImage,1,.5,creased);
+            workflowCase("wireframe-edge-colors-follow-crease-flag",boundary&&loose&&crease,
+                         QString("boundary=%1, loose=%2, crease=%3").arg(boundary).arg(loose).arg(crease));
+            {
+                auto symmetric=std::make_shared<fs::ModelSnapshot>(*sample);
+                symmetric->bothSides=true;
+                for(auto& point:symmetric->points)
+                    point.position.y=1+point.position.z;
+                HullView plan;
+                plan.setAttribute(Qt::WA_DontShowOnScreen);
+                plan.resize(640,360);
+                plan.setStudioAppearance(true);
+                plan.setAnimationsEnabled(false);
+                plan.setProjection(HullProjection::Plan);
+                plan.setSnapshot(symmetric);
+                plan.selectDisplayMode("wireframe");
+                plan.setControlNetVisible(true);
+                plan.setSelectionKind(HullEntity::Edge);
+                plan.fit();
+                plan.finishPresentation();
+                const auto coverage=[&](const QImage& image,double x){
+                    const auto pixel=[&](double y){return (plan.project({x,y,0})*image.devicePixelRatio()).toPoint();};
+                    const auto a=pixel(-1.15),b=pixel(-1.85);
+                    const auto background=image.pixelColor(4,4);
+                    const int low=std::min(a.y(),b.y()),high=std::max(a.y(),b.y());
+                    int painted=0;
+                    for(int y=low;y<=high;++y){
+                        for(int dx=-2;dx<=2;++dx){
+                            const auto ink=image.pixelColor(a.x()+dx,y);
+                            if(std::abs(ink.red()-background.red())+std::abs(ink.green()-background.green())+
+                               std::abs(ink.blue()-background.blue())<20)continue;
+                            ++painted;
+                            break;
+                        }
+                    }
+                    return double(painted)/(high-low+1);
+                };
+                bool patterns=true;
+                QJsonObject samples;
+                const auto checkPatterns=[&](const QString& key){
+                    constexpr qreal dpr=2.;
+                    QImage screen(plan.size()*dpr,QImage::Format_RGB32);
+                    screen.setDevicePixelRatio(dpr);
+                    plan.render(&screen);
+                    const auto solid=coverage(screen,0),dash=coverage(screen,1);
+                    samples[key]=QJsonArray{solid,dash};
+                    patterns&=solid>.98&&dash>.35&&dash<.9;
+                };
+                checkPatterns("current");
+                for(const auto& palette:fs::presentation::hullReviewPalettes){
+                    plan.setPalettePreview(palette.id);
+                    checkPatterns(QString::fromLatin1(palette.key));
+                }
+                workflowArtifacts_["mirrored_edge_ink_coverage"]=samples;
+                workflowCase("wireframe-mirrored-edges-follow-crease-pattern",patterns&&
+                    plan.entityAt(plan.project({0,-1.5,0}))==11&&plan.entityAt(plan.project({1,-1.5,0}))==12);
+            }
             {
                 for(int kind=1;kind<=4;++kind)view->setSectionVisible(kind,true);
-                const auto edgeScreen=view->grab().toImage();
-                const auto edgeExport=view->image();
-                view->selectDisplayMode("wireframe");
                 const auto wireframe=view->image();
                 auto guides=std::make_shared<fs::ModelSnapshot>(*sample);
                 ++guides->revision;
                 for(int kind=1;kind<=4;++kind){
                     fs::Section section;
                     section.kind=kind;
+                    section.color=0x3520d0*kind;
                     section.paths={{{.3,0,.12*kind},{2.7,0,.12*kind}}};
                     guides->sections.append(section);
                 }
@@ -643,11 +891,84 @@ void MainWindow::viewportStep(){
                 guides->markers.append(fs::ReferenceMarker{0,true,0x223973,path(.84)});
                 view->setSnapshot(guides);view->finishPresentation();
                 workflowCase("wireframe-still-displays-auxiliary-lines",view->image()!=wireframe);
-                view->selectDisplayMode("inspect_lines");
-                workflowCase("line-types-excludes-auxiliary-lines-from-canvas-and-legend",
-                    view->grab().toImage()==edgeScreen&&view->image()==edgeExport);
-                workflowCase("line-types-keeps-boundary-crease-and-loose-edge-pickable",
+                view->setSelectionKind(HullEntity::Edge);
+                workflowCase("wireframe-keeps-boundary-crease-and-loose-edge-pickable",
                     view->entityAt(at(0,.5))==11&&view->entityAt(at(1,.5))==12&&view->entityAt(at(3,.5))==14);
+                const auto colored=view->image();
+                const auto sectionColor=QColor::fromRgb(fs::presentation::hullSectionRgb);
+                const auto sectionRaster=view->image(3.);
+                workflowCase("wireframe-shares-section-color",
+                    nearColor(sectionRaster,1.65,.24,sectionColor)&&nearColor(sectionRaster,1.65,.48,sectionColor));
+                const auto hasSwatch=[](const QImage& image,QColor ink){
+                    const auto ratio=image.devicePixelRatio();
+                    const int bottomBand=qMin(image.height(),qRound(28*ratio));
+                    for(int y=image.height()-bottomBand;y<image.height();++y){
+                        int run=0;
+                        for(int x=0;x<image.width();++x){
+                            run=image.pixelColor(x,y)==ink?run+1:0;
+                            if(run>=qRound(30*ratio))return true;
+                        }
+                    }
+                    return false;
+                };
+                view->setControlNetVisible(false);
+                const bool swatchWithNetOff=hasSwatch(view->image(3.),sectionColor);
+                for(int kind=1;kind<=4;++kind)view->setSectionVisible(kind,false);
+                const bool noSwatchWithSectionsOff=!hasSwatch(view->image(3.),sectionColor);
+                view->setSectionVisible(4,true);
+                workflowCase("wireframe-section-legend-follows-visible-sections",
+                    hasSwatch(sectionRaster,sectionColor)&&swatchWithNetOff&&noSwatchWithSectionsOff&&
+                    hasSwatch(view->image(3.),sectionColor));
+                for(int kind=1;kind<=4;++kind)view->setSectionVisible(kind,true);
+                view->setControlNetVisible(true);
+                workflowCase("wireframe-auxiliary-colors-and-sections-are-not-edges",
+                    nearColor(colored,1.65,.6,QColor::fromRgb(fs::presentation::hullControlCurve.rgb))&&
+                    nearColor(colored,1.65,.72,QColor::fromRgb(fs::presentation::hullFlowline.rgb))&&
+                    view->entityAt(at(1.65,.24))==0&&view->entityAt(at(1.65,.6))==0&&
+                    view->entityAt(at(1.65,.72))==0);
+                {
+                    auto classified=std::make_shared<fs::ModelSnapshot>(*guides);
+                    ++classified->revision;
+                    classified->overlay.present=true;
+                    classified->overlay.pointSize=3;
+                    classified->points[1].vertexType=1;
+                    classified->points[2].vertexType=2;
+                    classified->points[3].vertexType=3;
+                    classified->points[4].leak=true;
+                    const bool grid=view->gridVisible();
+                    view->setGridVisible(false);
+                    view->setSnapshot(classified);
+                    view->setSelectedPoint(classified->points[5].id);
+                    view->finishPresentation();view->fit();
+                    for(const auto& palette:fs::presentation::hullReviewPalettes){
+                        view->setPalettePreview(palette.id);
+                        constexpr qreal dpr=3.;
+                        QImage screen(view->size()*dpr,QImage::Format_RGB32);
+                        screen.setDevicePixelRatio(dpr);
+                        view->render(&screen);
+                        const std::array pointInks{palette.points.regular,palette.points.crease,palette.points.dart,
+                                                   palette.points.corner,palette.points.leak,palette.points.selected};
+                        bool pointsMatch=true;
+                        for(size_t i=0;i<pointInks.size();++i){
+                            const auto p=classified->points[i].position;
+                            pointsMatch&=nearColor(screen,p.x,p.z,QColor::fromRgb(pointInks[i]));
+                        }
+                        const auto sectionInk=QColor::fromRgb(palette.lines.section);
+                        const bool edgesMatch=nearColor(screen,0,.5,QColor::fromRgb(palette.lines.edge))&&
+                            nearColor(screen,1,.5,QColor::fromRgb(palette.lines.crease));
+                        const bool curvesMatch=nearColor(screen,1.65,.24,sectionInk)&&
+                            nearColor(screen,1.65,.60,QColor::fromRgb(palette.lines.controlCurve))&&
+                            nearColor(screen,1.65,.72,QColor::fromRgb(palette.lines.flowline));
+                        const bool legendMatches=hasSwatch(screen,sectionInk);
+                        workflowCase("palette-inks-match-"+QString::fromLatin1(palette.key),
+                            pointsMatch&&edgesMatch&&curvesMatch&&legendMatches,
+                            QString("points=%1, edges=%2, curves=%3, legend=%4")
+                                .arg(pointsMatch).arg(edgesMatch).arg(curvesMatch).arg(legendMatches));
+                    }
+                    view->setPalettePreview(fs::presentation::HullPalettePreview::Current);
+                    view->setSelectedPoint(0);
+                    view->setGridVisible(grid);
+                }
                 auto curves=std::make_shared<fs::ModelSnapshot>(*guides);
                 ++curves->revision;
                 curves->controlCurves.append(fs::AuxiliaryCurve{33,{},0x991174,path(.40)});
@@ -696,7 +1017,7 @@ void MainWindow::viewportStep(){
                 workflowCase("curve-stroke-ignores-hidden-curves",hiddenIgnored);
                 view->setSnapshot(sample);view->finishPresentation();
             }
-            for(const auto& mode:{QStringLiteral("inspect_faces"),QStringLiteral("inspect_lines")}){
+            for(const auto& mode:{QStringLiteral("inspect_faces"),QStringLiteral("wireframe")}){
                 view->selectDisplayMode("wireframe");
                 view->setSelectionKind(HullEntity::Point);
                 view->setSelectedPoints({1});
@@ -720,7 +1041,8 @@ void MainWindow::viewportStep(){
             workflowCase("layer-mode-click-selects-all-visible-faces-in-layer",
                 view->entityAt(at(.5,.5))==1&&view->selectedEntities()==QSet<fs::EntityId>{101,102});
             view->setSelectedEntities(HullEntity::Face,{});
-            const auto sweep=[&](HullEntity kind,QSet<fs::EntityId> expected){view->selectDisplayMode(kind==HullEntity::Face?"inspect_faces":"inspect_lines");
+            const auto sweep=[&](HullEntity kind,QSet<fs::EntityId> expected){view->selectDisplayMode(kind==HullEntity::Face?"inspect_faces":"wireframe");
+                if(kind==HullEntity::Edge)view->setSelectionKind(kind);
                 if(view->selectionKind()!=kind)return false;
                 mouse(QEvent::MouseButtonPress,at(-.1,.5));mouse(QEvent::MouseMove,at(1.5,.5));mouse(QEvent::MouseButtonRelease,at(2.7,.65));
                 return view->selectedEntities()==expected;};
@@ -739,20 +1061,49 @@ void MainWindow::viewportStep(){
                     if(m.position.x<=p.x||m.position.y!=p.y||m.position.z!=p.z)return false;}
                 return moved.size()==expected.size()&&ids==expected;
             };
+            view->setControlNetVisible(false);
+            const auto noHandles=view->grab().toImage();
+            const bool hiddenDragIgnored=dragAxis(1,.5,{});
+            view->setSelectedEntities(HullEntity::Face,{101,102});
+            view->setControlNetVisible(true);
+            const auto withHandles=view->grab().toImage();
+            const auto hasAxisInk=[&](const QImage& image){
+                const auto atHandle=((at(1,.5)+QPointF(45,0))*image.devicePixelRatio()).toPoint();
+                const QRect area=QRect(atHandle-QPoint(5,4),QSize(11,9)).intersected(image.rect());
+                for(int y=area.top();y<=area.bottom();++y)
+                    for(int x=area.left();x<=area.right();++x)
+                        if(const auto ink=image.pixelColor(x,y);ink==QColor("#ac3244")||ink==QColor("#ed384e"))return true;
+                return false;
+            };
+            workflowCase("mesh-transform-handle-requires-visible-control-net",hiddenDragIgnored&&
+                !hasAxisInk(noHandles)&&hasAxisInk(withHandles));
             workflowCase("selected-faces-axis-moves-unique-vertices",dragAxis(1,.5,{1,2,3,5,6,7}));
             view->setSelectedEntities({101});
             mouse(QEvent::MouseButtonPress,at(1.25,.3),Qt::ControlModifier);
             mouse(QEvent::MouseMove,at(1.55,.3),Qt::ControlModifier);
             mouse(QEvent::MouseButtonRelease,at(1.8,.3),Qt::ControlModifier);
             workflowCase("ctrl-stroke-adds-face",view->selectedEntities()==QSet<fs::EntityId>{101,102});
-            view->selectDisplayMode("inspect_lines");view->setSelectedEntities({11});
+            view->selectDisplayMode("wireframe");view->setSelectionKind(HullEntity::Edge);view->setSelectedEntities({11});
             workflowCase("selected-edge-axis-moves-both-ends",dragAxis(0,.5,{1,5}));
             mouse(QEvent::MouseButtonPress,at(1.25,.2),Qt::ControlModifier);
             mouse(QEvent::MouseMove,at(1.85,.2),Qt::ControlModifier);
             mouse(QEvent::MouseButtonRelease,at(2.2,.2),Qt::ControlModifier);
             workflowCase("ctrl-stroke-adds-edge",view->selectedEntities()==QSet<fs::EntityId>{11,13});
-            view->setSelectionKind(HullEntity::Curve);bool overrideHeld=view->selectionKind()==HullEntity::Edge;
-            view->selectDisplayMode("wireframe");workflowCase("inspection-restores-latest-global-picker",overrideHeld&&view->selectionKind()==HullEntity::Curve);
+            view->selectDisplayMode("inspect_faces");
+            view->selectDisplayMode("wireframe");
+            workflowCase("mesh-exit-restores-picker-if-unchanged",view->selectionKind()==HullEntity::Edge);
+            view->selectDisplayMode("inspect_faces");
+            view->setControlNetVisible(false);
+            view->setSelectionKind(HullEntity::Edge);
+            mouse(QEvent::MouseButtonPress,at(0,.5));mouse(QEvent::MouseButtonRelease,at(0,.5));
+            const bool pickedEdge=view->selectedEntities()==QSet<fs::EntityId>{11};
+            view->setSelectedEntities(HullEntity::Edge,{});
+            view->setSelectionKind(HullEntity::Point);
+            mouse(QEvent::MouseButtonPress,at(0,0));mouse(QEvent::MouseButtonRelease,at(0,0));
+            workflowCase("mesh-picks-edges-and-points-without-leaving-display-mode",
+                pickedEdge&&view->selectedPoints()==QSet<fs::EntityId>{1}&&view->displayModeKey()=="inspect_faces");
+            view->selectDisplayMode("wireframe");
+            view->setControlNetVisible(true);
             view->setSelectionKind(HullEntity::Point);
             view->setSelectedPoints({1});
             mouse(QEvent::MouseButtonPress,at(.8,.2),Qt::ControlModifier);
@@ -846,8 +1197,11 @@ void MainWindow::viewportStep(){
                     if(verified&&kind==HullEntity::Point){
                         auto* type=pointPopup_->findChild<QComboBox*>();
                         auto* name=pointPopup_->findChild<QLineEdit*>("PointName");
-                        auto* form=qobject_cast<QFormLayout*>(layers->parentWidget()->layout());
-                        if(!type||!name||!form)throw std::runtime_error("Missing point attributes");
+                        const auto titles=layers->parentWidget()->findChildren<QLabel*>("EntityPropertyTitle");
+                        const auto title=std::find_if(titles.cbegin(),titles.cend(),[layers](const auto* label){
+                            return label->buddy()==layers;
+                        });
+                        if(!type||!name||title==titles.cend())throw std::runtime_error("Missing point attributes");
                         const auto previousLanguage=uiLanguage();
                         const auto previousPreferences=preferences_;
                         const auto previousShortcut=languageShortcut_->isEnabled();
@@ -873,14 +1227,13 @@ void MainWindow::viewportStep(){
                             const QStringList keys{"普通点","折痕点","尖点","角点"};
                             bool items=type->count()==keys.size();
                             for(int i=0;i<keys.size()&&items;++i)items=type->itemText(i)==uiText(keys[i]);
-                            const auto* title=qobject_cast<QLabel*>(form->labelForField(layers));
                             QStringList localizedNames;
                             for(const auto& l:model->layers)if(ids.contains(l.id))localizedNames<<layerDisplayName(l);
                             const auto layerText=localizedNames.isEmpty()?QString::fromUtf8(uiText("无")):localizedNames.join('\n');
                             workflowCase("point-properties-language-"+next,uiLanguage()==next&&popupOpened&&
                                 type->view()->isVisible()&&items&&type->currentIndex()==draftType&&
                                 type->currentText()==uiText(keys[draftType])&&name->text()==draftName&&
-                                title&&title->text()==uiText("所属图层")&&layers->text()==layerText&&
+                                (*title)->text()==uiText("所属图层")&&layers->text()==layerText&&
                                 session_.model()==model,
                                 QString("language=%1 popup=%2 selection=%3").arg(uiLanguage()).arg(type->view()->isVisible()).arg(type->currentIndex()));
                         }
@@ -890,9 +1243,52 @@ void MainWindow::viewportStep(){
                         languageShortcut_->setEnabled(previousShortcut);
                         activatePreferences(preferences_);
                         setUiLanguage(previousLanguage);
+                        const auto* point=model->point(id);
+                        pointPopup_->refreshProperties(point->name,point->vertexType);
                     }
                 }
-                workflowCase(QString("repeat-click-properties-")+(kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face"),verified);
+                const QString entity=kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face";
+                workflowCase("repeat-click-properties-"+entity,verified);
+                if(verified){
+                    QList<QImage> icons;
+                    for(const auto* icon:pointPopup_->findChildren<QLabel*>("EntityPropertyIcon")){
+                        if(icon->isVisible()&&!icon->pixmap().isNull())
+                            icons.append(icon->pixmap().toImage());
+                    }
+                    const int expected=kind==HullEntity::Face?2:3;
+                    bool distinct=icons.size()==expected;
+                    for(qsizetype i=0;i<icons.size();++i)
+                        for(qsizetype j=0;j<i;++j)
+                            distinct&=icons[i]!=icons[j];
+                    QStringList titles;
+                    bool titlesFit=true;
+                    QList<QRect> rows;
+                    for(const auto* title:pointPopup_->findChildren<QLabel*>("EntityPropertyTitle")){
+                        if(!title->isVisible())continue;
+                        titles.append(title->text());
+                        titlesFit&=title->fontMetrics().horizontalAdvance(title->text())<=title->contentsRect().width();
+                        if(const auto* value=title->buddy())
+                            rows.append(QRect(title->mapTo(pointPopup_,QPoint{}),title->size()).united(
+                                QRect(value->mapTo(pointPopup_,QPoint{}),value->size())));
+                    }
+                    const QStringList expectedTitles=kind==HullEntity::Point
+                        ?QStringList{uiText("名称"),uiText("点类型"),uiText("所属图层")}
+                        :kind==HullEntity::Edge
+                            ?QStringList{uiText("所属图层"),uiText("相邻面数"),uiText("折痕")}
+                            :QStringList{uiText("所属图层"),uiText("顶点数")};
+                    const auto image=workflowOutput_+"/"+entity+"-property-icons.png";
+                    const bool captured=pointPopup_->grab().save(image);
+                    workflowCase(entity+"-property-icons",distinct&&titlesFit&&titles==expectedTitles&&captured,image);
+                    bool compact=rows.size()==expected;
+                    int bottomPadding=pointPopup_->height();
+                    if(!rows.isEmpty())bottomPadding-=rows.constLast().bottom()+1;
+                    for(qsizetype row=0;row<rows.size();++row){
+                        compact&=pointPopup_->rect().contains(rows[row]);
+                        if(row>0)compact&=rows[row].top()-rows[row-1].bottom()-1>=8;
+                    }
+                    workflowCase(entity+"-property-content-fit",compact&&bottomPadding>=8&&bottomPadding<=14,
+                        QStringLiteral("Height %1, bottom padding %2").arg(pointPopup_->height()).arg(bottomPadding));
+                }
                 if(pointPopup_)pointPopup_->hide();
             }
             for(auto kind:{HullEntity::Point,HullEntity::Edge,HullEntity::Face}){

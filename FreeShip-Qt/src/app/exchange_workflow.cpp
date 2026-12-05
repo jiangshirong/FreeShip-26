@@ -1,4 +1,5 @@
 // GPL-2.0-or-later. Actual application callbacks in hidden Windows widgets.
+#include "studio_question.h"
 #include "main_window.h"
 #include "document_workspace.h"
 #include "ui_language.h"
@@ -7,6 +8,7 @@
 #include "obj_import_layer_tree.h"
 #include "studio_ui.h"
 #include "studio_automatic_number.h"
+#include <cmath>
 #include "exchange_save_probe.h"
 #include <QApplication>
 #include "grid_preview_panel.h"
@@ -661,6 +663,29 @@ void MainWindow::exchangeStep(const QString& method){
         }
         }
         if(c["preview"].toBool()&&*previewStage==0){auto* preview=d->gridPreview();if(!preview){workflowCases_.append(QJsonObject{{"name",key+".preview-entry"},{"status","not_run"}});timer->stop();timer->deleteLater();d->reject();return;}
+            if (c["check_wave_switch"].isDouble()) {
+                const double near=c["check_wave_switch"].toDouble(), far=near/1.5*5, side=far/std::sqrt(3.);
+                const QMap<QString,double> expected{{"r0",near},{"r1",far},{"wave_x0",near},{"wave_x1",far},
+                                                    {"wave_y0",-side},{"wave_y1",side}};
+                QMap<QString,QLineEdit*> fields;
+                for (auto* edit : d->findChildren<QLineEdit*>()) {
+                    const auto field=edit->property("exchange_number").toString();
+                    if (expected.contains(field)) fields.insert(field,edit);
+                }
+                for (auto* tabs : d->findChildren<QTabWidget*>())
+                    for (int page=0;page<tabs->count();++page)
+                        if (fields.contains("r0")&&tabs->widget(page)->isAncestorOf(fields.value("r0")))
+                            tabs->setCurrentIndex(page);
+                bool shown=fields.size()==expected.size();
+                for (auto it=fields.cbegin();it!=fields.cend();++it) {
+                    bool numeric=false;
+                    const auto value=it.value()->text().toDouble(&numeric);
+                    shown&=it.value()->isVisible()&&it.value()->isReadOnly()&&numeric&&
+                        std::abs(value-expected.value(it.key()))<1e-8;
+                }
+                workflowCase(key+".automatic-wave-bounds-before-preview",shown&&preview->evidence()["launches"].toInt()==0);
+                d->grab().save(workflowOutput_+"/views/"+key+"-automatic-wave-bounds.png");
+            }
             for(auto* tabs:d->findChildren<QTabWidget*>())if(tabs->indexOf(preview)>=0)tabs->setCurrentWidget(preview);
             preview->requestNow();if(c["preview_cancel"].toBool())preview->cancel();*previewStage=1;return;
         }
@@ -686,13 +711,15 @@ void MainWindow::exchangeStep(const QString& method){
             // the production confirmation dialog runs its nested event loop.
             auto* confirmation=new QTimer(d);confirmation->setInterval(10);
             connect(confirmation,&QTimer::timeout,d,[this,d,c,key,confirmation]{
-                for(auto* message:d->findChildren<QMessageBox*>())if(message->isVisible()){
+                auto* message=dynamic_cast<StudioQuestion*>(frontStudioDialog());
+                if(message&&message->parentWidget()==d&&message->isVisible()){
                     confirmation->stop();confirmation->deleteLater();
                     const bool fit=c.contains("confirm_obj_fit");
-                    workflowCase(key+(fit?".fit-review-default-cancel":".zero-face-warning-default-cancel"),
-                                 message->defaultButton()==message->button(QMessageBox::No));
+                    auto* button=message->choice(QDialog::Accepted);
+                    workflowCase(key+(fit?".fit-review-no-default-commit":".zero-face-warning-no-default-commit"),
+                                 button&&!button->isDefault()&&!button->autoDefault());
                     workflowArtifacts_[key+(fit?"_fit_confirmation":"_zero_face_warning")]=message->text();
-                    message->button(c[fit?"confirm_obj_fit":"confirm_zero_faces"].toBool()?QMessageBox::Yes:QMessageBox::No)->click();return;
+                    if(button&&c[fit?"confirm_obj_fit":"confirm_zero_faces"].toBool())button->click();else message->close();
                 }
             });confirmation->start();
         }

@@ -333,8 +333,11 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
     const auto joinPresentation=qScopeGuard([this]{if(presentation_.valid())presentation_.wait();});
     QElapsedTimer clock;clock.start();
     auto input=input_,model=model_;input["document_id"]=model["document_id"]=documentId;input["revision"]=model["revision"]=qint64(revision);
+    const bool reuse=canReuseMetadata()&&(displayOnly||hasDrawing());
+    // When the exact drawing is already available, retain it with the display
+    // instead of invalidating it on a point placement or metadata-only edit.
+    if(reuse)displayOnly=!hasDrawing();
     const QDir dir(directory);if(displayReady)input["first_frame"]=true;if(displayOnly)input["display_only"]=true;save(dir.filePath("native-input.json"),input);
-    const bool reuse=!displayOnly&&!artifacts_.empty();
     bool modelWritten=false;const bool parallelPresentation=presentation_.valid();
     double modelWriteMs=0;
     const auto completeDisplay=[&]{
@@ -450,9 +453,10 @@ struct ReplayWork {
     double inflate=0,encode=0,write=0;
     void add(const ReplayWork &other) {inflate+=other.inflate;encode+=other.encode;write+=other.write;}
 };
-QJsonObject frameResult(const QDir &dir,const QString &documentId,quint64 revision,double elapsed) {
+QJsonObject frameResult(const QDir &dir,const QString &documentId,quint64 revision,double elapsed,bool drawingAvailable) {
     return {{"document_id",documentId},{"revision",qint64(revision)},{"model",dir.filePath("model.json")},
-        {"scene",dir.filePath("scene.fslp")},{"dxf",dir.filePath("reference.dxf")},{"native_report",dir.filePath("native-report.json")},
+        {"drawing_deferred",!drawingAvailable},{"scene",drawingAvailable?dir.filePath("scene.fslp"):QString{}},
+        {"dxf",drawingAvailable?dir.filePath("reference.dxf"):QString{}},{"native_report",dir.filePath("native-report.json")},
         {"sections",dir.filePath("sections.json")},{"surface",dir.filePath("surface.json")},{"snapshot_engine","cpp-publication"},
         {"worker_ms",0},{"snapshot_write_ms",elapsed},{"artifacts_reused",true}};
 }
@@ -462,11 +466,14 @@ void PublicationFrame::writeArtifacts(const QString &directory,const QString &do
     for(const auto &[name,bytes]:artifacts_)
         save(dir.filePath(name),name=="native-report.json"?replayReport(bytes,documentId,revision):bytes);
 }
-void Publication::retainValidatedArtifacts(const QString &directory) {
+void Publication::retainValidatedArtifacts(const QString &directory,bool drawingDeferred) {
     if(generatedMetadata_.empty()){artifacts_.clear();return;}
     std::map<QString,QByteArray> retained;qsizetype total=0;
-    for(const char *name:{"scene.fslp","reference.dxf","sections.json","surface.json","native-report.json"}) {
-        QFile f(QDir(directory).filePath(name));
+    QStringList names{"sections.json","surface.json","native-report.json"};
+    if(!drawingDeferred)names.append({"scene.fslp","reference.dxf"});
+    const QDir dir(directory);
+    for(const auto& name:names) {
+        QFile f(dir.filePath(name));
         // This optimization must not create an unbounded second geometry cache.
         if(!f.open(QIODevice::ReadOnly)||f.size()>64*1024*1024-total){artifacts_.clear();return;}
         auto bytes=f.readAll();if(f.error()!=QFile::NoError){artifacts_.clear();return;}
@@ -562,7 +569,7 @@ QJsonObject PublicationFrame::replay(const QString &directory,const QString &id,
         work.add(writeArtifact(name,bytes));
     }
     for(auto &job:display)if(job.valid())work.add(job.get());
-    auto result=frameResult(dir,id,revision,total.nsecsElapsed()/1e6);
+    auto result=frameResult(dir,id,revision,total.nsecsElapsed()/1e6,hasDrawing());
     // Summed per-lane time; these stages can overlap on dense hulls.
     result["history_layer_number"]=layer;
     result["history_inflate_work_ms"]=work.inflate;result["history_encode_work_ms"]=work.encode;
@@ -574,6 +581,6 @@ QJsonObject PublicationFrame::writeFrame(const QString &directory,const QString 
     auto input=input_;input["document_id"]=documentId;input["revision"]=qint64(revision);
     writeArtifacts(directory,documentId,revision);
     save(dir.filePath("native-input.json"),input);save(dir.filePath("model.json"),model.bytes());
-    return frameResult(dir,documentId,revision,clock.nsecsElapsed()/1e6);
+    return frameResult(dir,documentId,revision,clock.nsecsElapsed()/1e6,hasDrawing());
 }
 }

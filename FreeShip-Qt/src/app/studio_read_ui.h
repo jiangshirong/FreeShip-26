@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "studio_ui.h"
+#include "app/studio_theme.h"
 #include "math_notation.h"
 #include <QDialog>
 #include <QFrame>
@@ -15,7 +16,7 @@
 #include <cmath>
 
 inline void styleStudioReadDialog(QDialog* dialog){
-    dialog->setStyleSheet(
+    setStudioStyle(dialog,
         "QDialog{background:#f5f8f5;color:#213f37} QLabel{color:#213f37}"
         "QFrame#ReadPanel{background:white;border:1px solid #dce7e0;border-radius:8px}"
         "QTableWidget{background:white;alternate-background-color:white;color:#213f37;border:0;gridline-color:transparent}"
@@ -29,7 +30,7 @@ inline void styleStudioReadDialog(QDialog* dialog){
 inline QWidget* studioReadHeading(const QString& text,const QString& icon,QWidget* parent,QLabel** titleLabel=nullptr){
     auto* header=new QWidget(parent);auto* row=new QHBoxLayout(header);row->setContentsMargins(0,0,0,0);row->setSpacing(14);
     auto* mark=new QLabel;mark->setFixedSize(40,40);mark->setAlignment(Qt::AlignCenter);
-    mark->setStyleSheet("background:#e1eee6;border-radius:8px");mark->setPixmap(studioIcon(icon).pixmap(QSize(24,24),parent->devicePixelRatioF()));
+    setStudioStyle(mark,"background:#e1eee6;border-radius:8px");setStudioIconPixmap(mark,icon,{24,24});
     auto* title=new QLabel(text);auto font=parent->font();font.setPointSizeF(17);font.setWeight(QFont::DemiBold);title->setFont(font);
     if(titleLabel)*titleLabel=title;
     row->addWidget(mark);row->addWidget(title);row->addStretch();return header;

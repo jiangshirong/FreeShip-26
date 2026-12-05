@@ -43,6 +43,7 @@ int main(int argc,char** argv){
         {"度","°"},{"deg","°"},{"米","m"},{"吨","t"},{"秒","s"},{"t/m^3","t/m³"},{"m/s","m/s"},{"N","N"},
         {"kg m2","kg·m²"},{"m rad","m·rad"},{"m2/sec","m²/s"},{"n mile","n mile"}};
     for(const auto& item:units)check("unit-canonical-"+item.first,notation::unit(item.first)==item.second);
+    check("unit-choice-word-preserved",!notation::contains("米")&&notation::plain("米")=="米"&&notation::plain("距基线 [米]")=="距基线 [m]");
     check("unit-no-scale-conversion",notation::unit("kN")=="kN"&&notation::unit("mm")=="mm");
     check("unit-imperial-preserved",notation::unit("ft")=="ft"&&notation::unit("inch")=="in"&&notation::unit("long tons")=="long ton"&&notation::unit("knots")=="kn");
     check("unit-scaled-viscosity",notation::unitLatex("10⁻⁶ m²/s")=="10^{-6}\\,\\frac{\\mathrm{m}^{2}}{\\mathrm{s}}");

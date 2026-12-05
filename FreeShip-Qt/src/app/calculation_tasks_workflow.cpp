@@ -1,5 +1,6 @@
 // User-authorized parallel task and draggable-ball regression observer.
 // Invoked only by the existing --verify-hydro isolated desktop entry.
+#include "studio_question.h"
 #include "studio_ui.h"
 #include "main_window.h"
 #include "hydro_dialog.h"
@@ -102,7 +103,7 @@ void MainWindow::startCalculationTaskProbe(){
         if(state->phase==3){
             if(state->timer.elapsed()<80)return;
             if(hydroRequest_.contains("close_tasks")){
-                QTimer::singleShot(0,this,[]{if(auto* box=qobject_cast<QMessageBox*>(frontStudioDialog()))box->button(QMessageBox::Cancel)->click();});
+                QTimer::singleShot(0,this,[]{if(auto* box=dynamic_cast<StudioQuestion*>(frontStudioDialog()))box->close();});
                 close();
                 workflowCase("exit.decline-keeps-window",isVisible());
                 workflowCase("exit.decline-keeps-running-and-queue",state->workers[keys[0]]->calculationActive()&&state->workers[keys[1]]->calculationActive()&&state->workers[keys[2]]->calculationQueued()&&state->workers[keys[3]]->calculationQueued());
@@ -118,15 +119,19 @@ void MainWindow::startCalculationTaskProbe(){
                 });
                 auto* choices=new QTimer(this);choices->setInterval(10);
                 connect(choices,&QTimer::timeout,this,[this,state,choices]{
-                    auto* box=qobject_cast<QMessageBox*>(frontStudioDialog());if(!box||box->property("exit_probe_answered").toBool())return;
+                    auto* box=dynamic_cast<StudioQuestion*>(frontStudioDialog());if(!box||box->property("exit_probe_answered").toBool())return;
                     box->setProperty("exit_probe_answered",true);
                     if(box->objectName()=="CalculationExitConfirmation"){
                         box->grab().save(workflowOutput_+"/views/exit-confirmation.png");
-                        workflowCase("exit.cancel-default",box->defaultButton()==box->button(QMessageBox::Cancel));
-                        box->button(QMessageBox::Yes)->click();
-                    }else if(box->standardButtons().testFlag(QMessageBox::Save)){
+                        auto* exit=box->choice(QDialog::Accepted);
+                        workflowCase("exit.no-implicit-confirmation",exit&&!exit->isDefault()&&!exit->autoDefault());
+                        if(exit)exit->click();else box->close();
+                    }else if(box->choice(QMessageBox::Save)){
                         ++state->prompts;const auto choice=hydroRequest_["close_tasks"].toString();
-                        box->button(choice=="save"?QMessageBox::Save:choice=="discard"?QMessageBox::Discard:QMessageBox::Cancel)->click();choices->stop();
+                        choices->stop();
+                        if(choice=="save")box->choice(QMessageBox::Save)->click();
+                        else if(choice=="discard")box->choice(QMessageBox::Discard)->click();
+                        else box->close();
                     }
                 });choices->start();close();return;
             }

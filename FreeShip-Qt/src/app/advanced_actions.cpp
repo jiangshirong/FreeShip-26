@@ -1,8 +1,10 @@
 #include "app/ui_language.h"
 #include "main_window.h"
+#include "modeling_length_unit.h"
 #include "layer_panel.h"
 #include "studio_ui.h"
 #include <QCheckBox>
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -48,17 +50,17 @@ void MainWindow::advancedDialog(const QString& operation){
     setStudioWindowIcon(&dialog,extrusion?"ExtrudeEdge":mirror?"Mirror":scale?"Scale":rotation?"RotateCW":"Move");
     dialog.setWindowTitle(extrusion?uiText("边挤出"):mirror?uiText("面镜像"):scale?uiText("缩放"):rotation?uiText("旋转"):uiText("移动"));
     auto* layout=new QVBoxLayout(&dialog);auto* form=new QFormLayout;
-    const QString units=m->units=="metric"?"m":"ft";
+    const auto unit=modelingLengthUnit(m->units);
     std::array<QDoubleSpinBox*,3> vector{};QComboBox *axis=nullptr,*layer=nullptr;QDoubleSpinBox* distance=nullptr;QCheckBox *weld=nullptr,*markers=nullptr;
     auto number=[&](const QString& role,double initial,double minimum,double maximum){auto* value=new TransformNumber;value->setProperty("field",role);value->setDecimals(12);value->setRange(minimum,maximum);value->setValue(initial);value->setMinimumWidth(170);value->setKeyboardTracking(false);return value;};
     if(mirror){
-        axis=new QComboBox;axis->setProperty("field","axis");addUiItems(axis,{"X 方向（横剖平面）","Y 方向（纵剖平面）","Z 方向（水平面）"});axis->setCurrentIndex(1);form->addRow(uiText("镜像平面"),axis);
-        distance=number("distance",0,-1e9,1e9);form->addRow(uiText("平面坐标 (")+units+")",distance);
+        axis=new StudioOptionButtons;axis->setProperty("field","axis");addUiItems(axis,{"X 方向（横剖平面）","Y 方向（纵剖平面）","Z 方向（水平面）"});axis->setCurrentIndex(1);form->addRow(uiText("镜像平面"),axis);
+        distance=number("distance",0,unit.display(-1e9),unit.display(1e9));form->addRow(uiText("平面坐标 (")+unit.symbol+")",distance);
         weld=new QCheckBox(uiText("合并重合的控制点"));weld->setProperty("field","weld");weld->setChecked(true);form->addRow(weld);
     }else{
         if(scale||rotation)layout->addWidget(new StudioMessage(StudioMessageRole::Explanation,uiText("以模型原点为基准。")));
-        for(int i=0;i<3;++i){vector[i]=number(QString(QChar('x'+i)),scale?1:0,scale?1e-6:rotation?-360000:-1e9,scale?1e6:rotation?360000:1e9);
-            form->addRow(QString(QChar('X'+i))+(scale?uiText(" 倍率"):rotation?" (°)":" ("+units+")"),vector[i]);}
+        for(int i=0;i<3;++i){vector[i]=number(QString(QChar('x'+i)),scale?1:0,scale?1e-6:rotation?-360000:unit.display(-1e9),scale?1e6:rotation?360000:unit.display(1e9));
+            form->addRow(QString(QChar('X'+i))+(scale?uiText(" 倍率"):rotation?" (°)":" ("+unit.symbol+")"),vector[i]);}
         if(extrusion){layer=new QComboBox;layer->setProperty("field","layer");for(const auto& l:m->layers)layer->addItem(layerDisplayName(l),QVariant::fromValue(l.id));
             auto chosen=layers_->selectedLayerId();int index=layer->findData(QVariant::fromValue(chosen));if(index>=0)layer->setCurrentIndex(index);form->addRow(uiText("新面的图层"),layer);
         }else if(transformPoints().size()==m->points.size()&&
@@ -67,13 +69,15 @@ void MainWindow::advancedDialog(const QString& operation){
             if(scale)layout->addWidget(new StudioMessage(StudioMessageRole::Explanation,uiText("整船缩放将同时更新主尺度等数据。")));
         }
     }
-    layout->addLayout(form);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    buttons->button(QDialogButtonBox::Ok)->setText(uiText("确定"));buttons->button(QDialogButtonBox::Cancel)->setText(uiText("取消"));
-    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    layout->addLayout(form);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok);
+    buttons->button(QDialogButtonBox::Ok)->setText(uiText("确定"));
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);layout->addWidget(buttons);
     if(runStudioDialog(dialog)!=QDialog::Accepted)return;
     if(!session_.ready()||session_.busy()||session_.model()!=m){showError(uiText("船模已更改，请重新打开此窗口。"));return;}
-    if(mirror){fields["axis"]=axis->currentIndex();fields["distance"]=distance->value();fields["weld"]=weld->isChecked();}
-    else{fields["vector"]=QJsonArray{vector[0]->value(),vector[1]->value(),vector[2]->value()};
+    if(mirror){fields["axis"]=axis->currentIndex();fields["distance"]=unit.model(distance->value());fields["weld"]=weld->isChecked();}
+    else{
+        const auto lengthOrValue=[&](int axis){const double value=vector[axis]->value();return scale||rotation?value:unit.model(value);};
+        fields["vector"]=QJsonArray{lengthOrValue(0),lengthOrValue(1),lengthOrValue(2)};
         if(extrusion)fields["layer_id"]=double(layer->currentData().toULongLong());
         else {fields["adjust_markers"]=markers&&markers->isChecked();fields["skip_protected"]=true;}}
     session_.editAdvanced(operation,fields);

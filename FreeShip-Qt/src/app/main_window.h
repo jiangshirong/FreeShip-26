@@ -130,13 +130,13 @@ private:
     QShortcut* languageShortcut_=nullptr;
     bool preferencesPending_=false,preferencesWorkflow_=false;
     QJsonObject preferencesRequest_;
-    void refreshRecentFiles();
+    void openRecentFiles();
     bool showRecoveries();
     bool closingAfterRecoveryDiscard_=false;
     bool closeApproved_=false;
     enum class DocumentExit { None, Choosing, Save, Discard, Saving };
     DocumentExit documentExit_=DocumentExit::None;
-    QPointer<QMessageBox> exitQuestion_;
+    QPointer<QDialog> exitQuestion_;
     int askSaveChanges(bool exitingBusy=false);
     QList<QPointer<QWidget>> exitWindows_;
     bool suspendedExitUi_=false, previousQuitOnLast_=true, deferredExitRefresh_=false;
@@ -183,6 +183,8 @@ private:
     void selectPoints(QSet<fs::EntityId> ids,HullView* source=nullptr);
     void editProject();
     void updateCoordinates();
+    void refreshModelingLengthUnit();
+    QString saveMetricModelingLengthUnit(const QString& symbol);
     void applyCoordinates();
     void saveModel(bool saveAs = false);
     void withSavedChanges(std::function<void()> next);
@@ -327,7 +329,7 @@ private:
     ModelSession session_;
     std::unique_ptr<FileHistory> fileHistory_;
     QMenu *primaryMenu_=nullptr,*toolsMenu_=nullptr;
-    QMenu* recentMenu_=nullptr;
+    QPointer<QDialog> recentWindow_;
     QString restoringFile_,documentPathHint_;
     bool startupProbe_=false;
     bool startupClosing_=false;

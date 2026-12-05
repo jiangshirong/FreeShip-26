@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "studio_ui.h"
+#include "app/studio_theme.h"
 #include "ui_language.h"
 #include "studio_read_ui.h"
 #include "studio_motion.h"
@@ -149,7 +150,7 @@ private:
 inline QWidget* demoPanel(QWidget* animation,QLabel* explanation){
     auto* panel=new QFrame;
     panel->setObjectName("TutorialDemoPanel");
-    panel->setStyleSheet("QFrame#TutorialDemoPanel{background:#eef3f0;border:1px solid #d4e1da;border-radius:9px}"
+    setStudioStyle(panel,"QFrame#TutorialDemoPanel{background:#eef3f0;border:1px solid #d4e1da;border-radius:9px}"
                          "QLabel#TutorialDemoExplanation{color:#34554b;border-top:1px solid #d4e1da;padding:9px 0}");
     auto* layout=new QVBoxLayout(panel);
     layout->setContentsMargins(18,0,18,4);
@@ -496,7 +497,7 @@ protected:
     }
 };
 
-inline QDialog* showTutorialGuide(QWidget* owner, const std::function<void()>& replayRotation = {}, bool modelOpen = false){
+inline QDialog* showTutorialGuide(QWidget* owner){
     if(auto* existing=owner?owner->findChild<QDialog*>("TutorialGuide",Qt::FindDirectChildrenOnly):nullptr){
         if(existing->isVisible()){
             existing->raise();existing->activateWindow();return existing;
@@ -509,17 +510,6 @@ inline QDialog* showTutorialGuide(QWidget* owner, const std::function<void()>& r
     dialog.resize(1120,740);dialog.setMinimumSize(660,500);styleStudioReadDialog(&dialog);
     auto face=dialog.font();face.setPointSizeF(qMax(10.5,face.pointSizeF()));dialog.setFont(face);
     auto* layout=new QVBoxLayout(&dialog);layout->setContentsMargins(28,24,28,24);layout->setSpacing(24);
-    if(replayRotation){
-        auto* rotation=new QPushButton(&dialog);
-        rotation->setObjectName("TutorialRotationGuide");
-        bindUiText(rotation,"text","重播旋转视角引导");
-        rotation->setEnabled(modelOpen);
-        layout->addWidget(rotation,0,Qt::AlignLeft);
-        QObject::connect(rotation,&QPushButton::clicked,&dialog,[&dialog,replayRotation]{
-            dialog.close();
-            replayRotation();
-        });
-    }
     auto* sections=new QTabWidget(&dialog);
     sections->setObjectName("TutorialSections");
     layout->addWidget(sections,1);
@@ -529,7 +519,7 @@ inline QDialog* showTutorialGuide(QWidget* owner, const std::function<void()>& r
     sections->addTab(createFeatureTutorial(sections),uiText("新功能"));
     auto* gallery=new QVBoxLayout;gallery->setSpacing(8);body->addLayout(gallery);
     auto* tabs=new QTabBar;tabs->setObjectName("TutorialDemoTabs");tabs->setExpanding(false);
-    tabs->setStyleSheet("QTabBar#TutorialDemoTabs::tab{padding:9px 9px;margin-right:2px}");
+    setStudioStyle(tabs,"QTabBar#TutorialDemoTabs::tab{padding:9px 9px;margin-right:2px}");
     const std::array<const char*,6> captions{"命令项","对话框项","切换项","子菜单项","连续操作","窗口操作"};
     const auto kinds=QStringList{"command","dialog","toggle","submenu","ctrl","window"};
     for(int i=0;i<int(captions.size());++i)tabs->setTabData(tabs->addTab(uiText(captions[i])),kinds[i]);

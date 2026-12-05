@@ -389,7 +389,7 @@ QJsonObject importLegacyPreferences(const QString &filename, const QString &reso
                         if(defaults.contains(key))graphicValue(key,it.value());
                         else if(key!="theme" && key!="tooliconsize")notes.append("主题字段 "+key+" 尚无对应设置，未导入。");
                     }
-                    notes.append("已读取主题 "+theme+" 的绘图配色；主窗口仍使用 StudioLight。");
+                    notes.append("已读取主题 "+theme+" 的绘图颜色。");
                 }
             }
         }

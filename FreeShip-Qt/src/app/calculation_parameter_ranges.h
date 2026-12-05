@@ -20,7 +20,8 @@ class Ranges {
 
     static bool hasEntry(const InputRange& range,const EditorRange& editor){
         using hollenbachFeedback::entryBound;
-        return entryBound(range.lower,1.,editor.decimals,true)<=entryBound(range.upper,1.,editor.decimals,false);
+        const double unit=1./editor.displayScale;
+        return entryBound(range.lower,unit,editor.decimals,true)<=entryBound(range.upper,unit,editor.decimals,false);
     }
     static QString message(const InputRange& range,const EditorRange& editor,const char* unit){
         if(!hasEntry(range,editor)&&QString(range.lower.rule)==range.upper.rule)
@@ -80,11 +81,13 @@ public:
                 });
                 for(const auto& choice:choices){
                     using namespace hollenbachFeedback;
-                    ranges.append(entryText(entryBound(choice.lower,1.,editor.decimals,true),editor.decimals)
-                        +"–"+entryText(entryBound(choice.upper,1.,editor.decimals,false),editor.decimals));
+                    const double unit=1./editor.displayScale;
+                    ranges.append(entryText(entryBound(choice.lower,unit,editor.decimals,true),editor.decimals)
+                        +"–"+entryText(entryBound(choice.upper,unit,editor.decimals,false),editor.decimals));
                 }
+                const auto unit=editor.displayUnit.isEmpty()?QString::fromUtf8(field.unit):editor.displayUnit;
                 description=QString(uiText("允许填写 %1。")).arg(
-                    (ranges.join(uiText(" 或 "))+QStringLiteral(" ")+field.unit).trimmed());
+                    (ranges.join(uiText(" 或 "))+QStringLiteral(" ")+unit).trimmed());
             }
             if(!errors.contains(key))errors[key]=description;
             else if(!description.isEmpty()&&!errors.value(key).contains(description))errors[key]+=QLatin1Char('\n')+description;

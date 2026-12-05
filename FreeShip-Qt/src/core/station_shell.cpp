@@ -94,14 +94,51 @@ clip::Path64 sectionOfShell(const ShellTriangle& tri,double x,double t) {
 
 // Limit the extra work across concurrent previews, including requests that
 // are still winding down after cancellation. Leave cores for the editor.
-std::atomic_uint unionWorkers{0};
-bool reserveUnionWorker() {
+std::atomic_uint shellWorkers{0};
+bool reserveShellWorker() {
     static const unsigned limit=std::clamp(std::thread::hardware_concurrency(),2u,5u)-2;
-    auto active=unionWorkers.load(std::memory_order_relaxed);
+    auto active=shellWorkers.load(std::memory_order_relaxed);
     while(active<limit) {
-        if(unionWorkers.compare_exchange_weak(active,active+1,std::memory_order_relaxed))return true;
+        if(shellWorkers.compare_exchange_weak(active,active+1,std::memory_order_relaxed))return true;
     }
     return false;
+}
+
+// A section of a ball centered on a shell vertex lies inside that
+// triangle's thickness band. A positive clearance covers both coordinate
+// quantization and rounded band corners. If these disks cover each subject
+// rectangle, subtraction has an empty result regardless of the union order.
+bool coversSectionBounds(const QList<QPolygonF>& outlines,const std::vector<ShellTriangle>& nearby,
+                         double x,double thickness,const std::atomic_bool& cancelled){
+    if(nearby.size()<512||nearby.size()>20000||outlines.isEmpty())return false;
+    constexpr double clearance=.002;  // mm, twenty units of the integer grid
+    struct Disk {QPointF center;double radiusSquared;};
+    std::vector<Disk> disks;
+    const double inside=thickness-clearance;
+    if(inside<=0)return false;
+    for(const auto& triangle:nearby)for(const auto& p:triangle){
+        const double gap=std::abs(p.x-x);
+        if(gap<inside)disks.push_back({p.yz,(inside-gap)*(inside+gap)});
+    }
+    constexpr int divisions=8;
+    for(const auto& outline:outlines){
+        const auto box=outline.boundingRect().adjusted(-1/grid,-1/grid,1/grid,1/grid);
+        const double dx=box.width()/divisions,dy=box.height()/divisions;
+        for(int row=0;row<divisions;++row){
+            if(cancelled.load())return false;
+            const double top=box.top()+row*dy,bottom=row==divisions-1?box.bottom():top+dy;
+            for(int column=0;column<divisions;++column){
+                const double left=box.left()+column*dx,right=column==divisions-1?box.right():left+dx;
+                const bool covered=std::any_of(disks.cbegin(),disks.cend(),[&](const Disk& disk){
+                    const auto width=std::max(std::abs(left-disk.center.x()),std::abs(right-disk.center.x()));
+                    const auto height=std::max(std::abs(top-disk.center.y()),std::abs(bottom-disk.center.y()));
+                    return width*width+height*height<disk.radiusSquared;
+                });
+                if(!covered)return false;
+            }
+        }
+    }
+    return true;
 }
 
 clip::Paths64 unionBands(clip::Paths64 bands,const std::atomic_bool& cancelled) {
@@ -115,16 +152,16 @@ clip::Paths64 unionBands(clip::Paths64 bands,const std::atomic_bool& cancelled) 
         // Changing the partition can change rounded intersections.
         const auto mergeRight=[&]{return unionBands(std::move(second),cancelled);};
         std::future<clip::Paths64> worker;
-        if(second.size()>=2*batchSize && !cancelled.load() && reserveUnionWorker()) {
+        if(second.size()>=2*batchSize && !cancelled.load() && reserveShellWorker()) {
             try {
                 worker=std::async(std::launch::async,[&]{
-                    const auto release=qScopeGuard([]{unionWorkers.fetch_sub(1,std::memory_order_relaxed);});
+                    const auto release=qScopeGuard([]{shellWorkers.fetch_sub(1,std::memory_order_relaxed);});
                     return mergeRight();
                 });
             } catch(const std::system_error&) {
-                unionWorkers.fetch_sub(1,std::memory_order_relaxed);
+                shellWorkers.fetch_sub(1,std::memory_order_relaxed);
             } catch(...) {
-                unionWorkers.fetch_sub(1,std::memory_order_relaxed);
+                shellWorkers.fetch_sub(1,std::memory_order_relaxed);
                 throw;
             }
         }
@@ -150,16 +187,48 @@ QList<QPolygonF> innerContours(const QList<QPolygonF>& exterior,const std::vecto
     if(profile)profile->triangles=nearby.size();
     {
         ShellPhase elapsed(profile?&profile->envelopeMs:nullptr);
-        for(const auto& triangle:nearby) {
-            if(cancelled.load()) return {};
-            auto band=sectionOfShell(triangle,x,t);
-            const double area=clip::Area(band);
-            if(area==0) continue;
-            if(area<0) std::reverse(band.begin(),band.end());
-            vertices+=band.size();
-            if(vertices>5000000) throw std::runtime_error("该站板厚包络过于复杂，请单独选择船壳图层。");
-            bands.push_back(std::move(band));
+        if(coversSectionBounds(exterior,nearby,x,t,cancelled)){
+            if(profile)profile->fullyCovered=true;
+            throw std::runtime_error("扣厚后轮廓消失、分裂或出现内孔，请检查板厚和船壳图层。");
         }
+        if(cancelled.load())return {};
+        std::atomic_size_t totalVertices{0};
+        const auto build=[&](size_t first,size_t last){
+            clip::Paths64 paths;
+            paths.reserve(last-first);
+            for(size_t i=first;i<last&&!cancelled.load();++i){
+                auto band=sectionOfShell(nearby[i],x,t);
+                const double area=clip::Area(band);
+                if(area==0)continue;
+                if(area<0)std::reverse(band.begin(),band.end());
+                if(totalVertices.fetch_add(band.size(),std::memory_order_relaxed)+band.size()>5000000)
+                    throw std::runtime_error("该站板厚包络过于复杂，请单独选择船壳图层。");
+                paths.push_back(std::move(band));
+            }
+            return paths;
+        };
+        const size_t middle=nearby.size()/2;
+        std::future<clip::Paths64> other;
+        if(middle>=128&&!cancelled.load()&&reserveShellWorker()){
+            try{
+                other=std::async(std::launch::async,[&]{
+                    const auto release=qScopeGuard([]{shellWorkers.fetch_sub(1,std::memory_order_relaxed);});
+                    return build(middle,nearby.size());
+                });
+            }catch(const std::system_error&){
+                shellWorkers.fetch_sub(1,std::memory_order_relaxed);
+            }catch(...){
+                shellWorkers.fetch_sub(1,std::memory_order_relaxed);
+                throw;
+            }
+        }
+        bands=build(0,other.valid()?middle:nearby.size());
+        if(other.valid()){
+            auto right=other.get();
+            // The original input order determines the rounding of union intersections.
+            bands.insert(bands.end(),std::make_move_iterator(right.begin()),std::make_move_iterator(right.end()));
+        }
+        vertices=totalVertices.load(std::memory_order_relaxed);
     }
     if(profile){profile->bands=bands.size();profile->vertices=vertices;}
     // Merge groups of overlapping bands before the final difference. With a

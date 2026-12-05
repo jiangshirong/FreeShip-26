@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "preferences_language_page.h"
+#include "app/studio_theme.h"
 #include "studio_flow_layout.h"
 #include "studio_ui.h"
 #include "ui_language.h"
@@ -58,7 +59,7 @@ public:
 PreferencesLanguagePage::PreferencesLanguagePage(QJsonObject& draft,std::function<void()> commit,QWidget* parent)
     :QWidget(parent),draft_(draft),commit_(std::move(commit)){
     setObjectName("PreferencesLanguagePage");
-    setStyleSheet(QStringLiteral(
+    setStudioStyle(this,QStringLiteral(
         "#PreferencesLanguagePage QPushButton {background:palette(base);border:1px solid #c6d3cb;border-radius:5px;padding:4px 8px;}"
         "#PreferencesLanguagePage QPushButton:hover:enabled {border-color:#5f9783;}"
         "#PreferencesLanguagePage QPushButton:checked {background:#e9f3ee;border-color:#39806c;color:#194e41;}"

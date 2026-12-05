@@ -13,6 +13,7 @@ class Hydrostatics;
 class PublicationFrame {
 public:
     bool canReuseMetadata() const {return !artifacts_.empty();}
+    bool hasDrawing() const {return artifacts_.count(QStringLiteral("scene.fslp"))!=0;}
     qsizetype retainedBytes() const;
     PublicationFrame packedForHistory() const;
     int restoredLayerNumber() const;
@@ -36,7 +37,7 @@ public:
                          QJsonObject* timings=nullptr,std::unique_ptr<fs::SnapshotSurface>* parsedSurface=nullptr) const;
     // Retain only artifacts that the service has fully validated. Private bytes
     // avoid trusting old, externally writable transaction directories on reuse.
-    void retainValidatedArtifacts(const QString &directory);
+    void retainValidatedArtifacts(const QString &directory,bool drawingDeferred);
     QJsonObject generateMetadata(const QString &directory,const QJsonObject &texts,
                                 const QString &documentId,quint64 revision);
     std::optional<QJsonObject> metadataChanges(const Publication &previous) const;

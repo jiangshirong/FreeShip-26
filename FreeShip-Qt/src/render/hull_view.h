@@ -22,6 +22,7 @@ class QToolButton;
 
 enum class HullProjection { Profile, Plan, Body, Perspective };
 namespace fs::curveEdit {class Motion;}
+namespace fs::presentation {enum class HullPalettePreview;}
 enum class HullEntity { Point, Edge, Face, Curve, Flowline, Layer };
 enum class BackgroundMode { None, Origin, Scale, Frame, TransparentColor };
 enum class HullTransform { Move, Rotate, Scale, RotateMidship };
@@ -82,6 +83,7 @@ public:
     fs::EntityId entityAt(QPointF pixel) const;
     void setStudioAppearance(bool enabled);
     void setGraphicPreferences(const QJsonObject& colors);
+    void setPalettePreview(fs::presentation::HullPalettePreview preview);
     void setFillVisible(bool enabled);
     bool setShadeMode(HullShade mode);
     HullShade shadeMode()const;
@@ -182,7 +184,6 @@ public:
     std::function<void(const QString&)> onViewSettingsChanged;
     std::function<void()> onOrbitGestureCompleted;
     std::function<void(QMenu&)> onPopulateContextMenu;
-    std::function<void()> onShowControlNet;
 
 protected:
     bool event(QEvent*) override;

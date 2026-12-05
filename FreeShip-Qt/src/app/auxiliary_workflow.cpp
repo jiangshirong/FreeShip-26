@@ -64,19 +64,32 @@ void MainWindow::auxiliaryStep(const QString&){
                 if(score<best){best=score;source=p;found=true;}
             }
             if(!found)throw std::runtime_error("Fixture has no submerged side triangle");
-            auto* a=action("create_flowline");if(!a)return;a->trigger();HullView* target=nullptr;for(auto* v:views_)if(v->projection()==HullProjection::Profile)target=v;
-            if(!target||!target->flowPlacement())throw std::runtime_error("Flow placement was not activated");
+            auto* a=action("create_flowline");if(!a)return;
+            auto* target=views_[0];
+            target->restoreDisplayMode("fill");
+            a->trigger();
+            if(!target->flowPlacement())throw std::runtime_error("Flow placement was not activated");
             target->fit();auto p=target->project(source);workflowArtifacts_["flow_source"]=QJsonArray{source.x,source.z};
             QMouseEvent press(QEvent::MouseButtonPress,p,p,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(target,&press);
             QMouseEvent release(QEvent::MouseButtonRelease,p,p,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(target,&release);return;
         }
-        case 5:
+        case 5:{
             workflowCase("flow-created-from-view-click",m->flowlines.size()==editingChanged_->flowlines.size()+1);
             workflowCase("flow-tool-remains-active-after-document-update",addFlow_&&addFlow_->isChecked()&&std::all_of(views_.begin(),views_.end(),[](auto* v){return v->projection()==HullProjection::Perspective||v->flowPlacement();}));
+            auto* profile=views_[0];
+            profile->finishPresentation();
+            const auto shown=displayModel();
+            auto hidden=std::make_shared<fs::ModelSnapshot>(*shown);
+            hidden->showFlowlines=false;
+            const auto withFlow=profile->image();
+            profile->setDisplayPreview(hidden);
+            const auto withoutFlow=profile->image();
+            profile->setDisplayPreview(shown);
+            workflowCase("flow-created-and-drawn-in-fill-mode",profile->displayModeKey()=="fill"&&withFlow!=withoutFlow);
             for(const auto& c:m->flowlines)if(std::none_of(editingChanged_->flowlines.begin(),editingChanged_->flowlines.end(),[&](auto& old){return old.id==c.id;}))auxiliaryFlow_=c.id;
             captureWorkflow("flow");
             for(int i=0;i<int(views_.size());++i){views_[i]->setFillVisible(false);views_[i]->setControlNetVisible(false);views_[i]->finishPresentation();views_[i]->image().save(workflowOutput_+"/views/curves-"+QString::number(i)+".png");}
-            endFlowline();selectEntities(HullEntity::Curve,{auxiliaryCurve_});remove();return;
+            endFlowline();selectEntities(HullEntity::Curve,{auxiliaryCurve_});remove();return;}
         case 6:captureWorkflow("deleted_curve");session_.undo();return;
         case 7:
             captureWorkflow("restored_curve");selectEntities(HullEntity::Flowline,{auxiliaryFlow_});remove();return;

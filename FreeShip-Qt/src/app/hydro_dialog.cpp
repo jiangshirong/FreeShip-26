@@ -1,7 +1,11 @@
 #include "calculation_layers.h"
+#include "app/studio_theme.h"
 #include "app/ui_language.h"
 #include "preferences_store.h"
 #include "hydro_dialog.h"
+#include "length_presentation.h"
+#include "modeling_length_unit.h"
+#include "spreadsheet_transfer.h"
 #include "table_number.h"
 #include "loading_book_editor.h"
 #include "hydro_number_list.h"
@@ -14,7 +18,7 @@
 #include "data_motion.h"
 #include "studio_table.h"
 #include "solve_status_table.h"
-#include "report_browser.h"
+#include "report_layout.h"
 #include "feedback_text.h"
 #include "studio_read_ui.h"
 #include <limits>
@@ -54,6 +58,7 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QLocale>
@@ -61,12 +66,107 @@
 #include <cmath>
 #include <stdexcept>
 
+struct HydroReportTable:report::Table {
+    HydroReportTable(report::Table table):report::Table(std::move(table)){}
+
+    void append(QStringList display,const QList<QJsonValue>& raw={}){
+        for(qsizetype col=0;col<raw.size();++col)
+            if(raw[col].isDouble())numbers.insert({rows.size(),col},raw[col].toDouble());
+        rows.append(std::move(display));
+    }
+
+    QHash<QPair<qsizetype,qsizetype>,double> numbers;
+};
+
+namespace {
+class HydroReportModel final:public QAbstractTableModel {
+public:
+    HydroReportModel(HydroReportTable&& table,QObject* parent):
+        QAbstractTableModel(parent),table_(std::move(table)){}
+    int rowCount(const QModelIndex& parent={})const override{return parent.isValid()?0:int(table_.rows.size());}
+    int columnCount(const QModelIndex& parent={})const override{return parent.isValid()?0:int(table_.headers.size());}
+    QVariant headerData(int section,Qt::Orientation orientation,int role)const override{
+        if(orientation==Qt::Horizontal&&role==Qt::DisplayRole)return table_.headers.value(section);
+        return QAbstractTableModel::headerData(section,orientation,role);
+    }
+    QVariant data(const QModelIndex& index,int role)const override{
+        if(!index.isValid())return {};
+        const auto number=table_.numbers.constFind({index.row(),index.column()});
+        if(role==spreadsheet::ValueRole&&number!=table_.numbers.cend())return *number;
+        if(role==Qt::TextAlignmentRole)
+            return int(Qt::AlignVCenter|(table_.leftColumns.contains(index.column())&&number==table_.numbers.cend()
+                                        ?Qt::AlignLeft:Qt::AlignRight));
+        const auto text=table_.rows.at(index.row()).value(index.column());
+        if(role==Qt::DisplayRole)return text;
+        if(role==Qt::ToolTipRole)return number!=table_.numbers.cend()?QString::number(*number,'g',17):text;
+        return {};
+    }
+private:
+    HydroReportTable table_;
+};
+}
+
+class HydroReportPage final:public QScrollArea {
+public:
+    HydroReportPage(){
+        setWidgetResizable(true);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setFrameShape(QFrame::NoFrame);
+        applyStudioScrollbars(this);
+    }
+    void setTables(QList<HydroReportTable> sections){
+        const int scroll=verticalScrollBar()->value();
+        auto* contents=new QWidget;
+        auto* layout=new QVBoxLayout(contents);
+        layout->setSpacing(8);
+        for(auto& section:sections){
+            if(section.rows.isEmpty()||section.headers.isEmpty())continue;
+            if(!section.title.isEmpty()){
+                auto* heading=new QLabel(section.title,contents);
+                heading->setTextFormat(Qt::PlainText);
+                auto style=heading->font();
+                style.setBold(true);
+                heading->setFont(style);
+                layout->addWidget(heading);
+            }
+            auto* table=new QTableView(contents);
+            table->setObjectName("HydroReportTable");
+            table->setAccessibleName(section.title);
+            if(section.htmlWidth>0)table->setMaximumWidth(section.htmlWidth);
+            const auto groups=section.groups;
+            table->setModel(new HydroReportModel(std::move(section),table));
+            table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+            table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            table->verticalHeader()->hide();
+            table->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            if(!groups.isEmpty())setStudioHeaderGroups(table,groups);
+            applyStudioScrollbars(table);
+            configureStudioDataTable(table);
+            const auto fitHeight=[table]{
+                const int bar=table->horizontalScrollBar()->maximum()>0
+                    ?table->horizontalScrollBar()->sizeHint().height():0;
+                const int height=table->horizontalHeader()->height()+table->verticalHeader()->length()+
+                    bar+2*table->frameWidth();
+                if(table->minimumHeight()!=height)table->setFixedHeight(height);
+            };
+            connect(table->verticalHeader(),&QHeaderView::geometriesChanged,table,fitHeight);
+            connect(table->horizontalHeader(),&QHeaderView::geometriesChanged,table,fitHeight);
+            connect(table->horizontalScrollBar(),&QScrollBar::rangeChanged,table,fitHeight);
+            layout->addWidget(table);
+            fitHeight();
+        }
+        layout->addStretch();
+        setWidget(contents);
+        verticalScrollBar()->setValue(scroll);
+    }
+};
+
 namespace {
 class StabilityTabBar final:public QTabBar {
 public:
     StabilityTabBar(){
         setExpanding(false);
-        setStyleSheet("QTabBar::tab:selected {border-bottom-color:transparent;}");
+        setStudioStyle(this,"QTabBar::tab:selected {border-bottom-color:transparent;}");
         motion_.setObjectName("HydroLoadingTabMotion");
         motion_.setEasingCurve(QEasingCurve::InOutCubic);
         connect(&motion_,&QVariantAnimation::valueChanged,this,[this](const QVariant& value){
@@ -241,6 +341,31 @@ class HydroNumber final:public QDoubleSpinBox {
 };
 QColor curveColor(int index){return QColor::fromHsl((205+137*index)%360,165,115);}
 QString full(double value){return QString::number(value,'g',17);}
+const QStringList HydroLengthInputs{"draft","start","end","step","trim","lcg","tcg","vcg"};
+QJsonArray displayedHydroRows(const QJsonObject& result,bool mm){
+    const auto rows=result["rows"].toArray();
+    if(!mm)return rows;
+    const auto unit=lengthPresentation::nativeUnit(result["units"]=="imperial");
+    const double scale=lengthPresentation::scale(unit,true);
+    const QStringList lengths{"draft","trim","lwl","bwl","midship_x","kmt","kml","kn","gz","gz_integral",
+        "longitudinal_residual","lcg","tcg","vcg","gg0","aft_draft","forward_draft","required_gz","gz_margin"};
+    QJsonArray shown;
+    for(const auto& entry:rows){
+        auto row=entry.toObject();
+        for(const auto& key:lengths)if(row.value(key).isDouble())row[key]=row.value(key).toDouble()*scale;
+        for(const auto* key:{"buoyancy","waterplane_cog"})if(row.value(key).isArray()){
+            auto values=row.value(key).toArray();
+            for(qsizetype i=0;i<values.size();++i)
+                if(values.at(i).isDouble())values.replace(i,values.at(i).toDouble()*scale);
+            row[key]=values;
+        }
+        shown.append(row);
+    }
+    return shown;
+}
+QJsonValue displayedHydroInput(const QJsonObject& inputs,const QString& key,const QString& unit,bool mm){
+    return lengthPresentation::value(inputs.value(key),unit,mm&&HydroLengthInputs.contains(key));
+}
 QString list(const QJsonArray& data){
     QStringList parts;for(const auto& v:data)parts<<tableNumber::display(v.toDouble());return parts.join(", ");
 }
@@ -349,7 +474,7 @@ public:
         if(!index.isValid())return {};
         const int col=index.column();
         if(role==Qt::TextAlignmentRole)return int(Qt::AlignVCenter|((file_=="Weights.txt"||file_==AboveWaterFile)&&col==0?Qt::AlignLeft:Qt::AlignRight));
-        if(role!=Qt::DisplayRole&&role!=Qt::ToolTipRole)return {};
+        if(role!=Qt::DisplayRole&&role!=Qt::ToolTipRole&&role!=spreadsheet::ValueRole)return {};
         if(file_==AboveWaterFile)return geometryRows_.at(index.row()).value(col);
         QJsonValue cell;
         if(file_=="Weights.txt"){
@@ -374,6 +499,7 @@ public:
             else if(file_=="Sterns.txt")cell=row[col==1?"aft_x":"fore_x"];
             else cell=row[file_=="SACs.txt"?"sac_areas":"bonjean_areas"].toArray().at(col-1);
         }
+        if(role==spreadsheet::ValueRole)return cell.toVariant();
         if(!cell.isDouble())return QStringLiteral("—");
         return role==Qt::ToolTipRole?full(cell.toDouble()):reportNumber(cell.toDouble());
     }
@@ -602,7 +728,7 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
     plotLayout->addWidget(plot_,1);
     tabs_->addTab(plotPage,uiText("曲线"));
     tabs_->setTabVisible(tabs_->indexOf(plotPage),mode!="single");
-    text_=new report::Browser;text_->setObjectName("HydroReport");text_->setProperty("calculation_page","report");tabs_->addTab(text_,uiText("报告与基准"));
+    reportPage_=new HydroReportPage;reportPage_->setObjectName("HydroReport");reportPage_->setProperty("calculation_page","report");tabs_->addTab(reportPage_,uiText("报告与基准"));
     if(mode=="cross"){
         comparison_=new QTableWidget;comparison_->setObjectName("LoadingComparison");comparison_->setProperty("calculation_page","comparison");
         comparison_->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -617,7 +743,7 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
         auxiliaryNotice_=new StudioMessage(StudioMessageRole::Warning);
         auxiliaryNotice_->setObjectName("AuxiliaryReportNotice");
         auto* selector=new QWidget;selector->setObjectName("AuxiliaryReportSelector");
-        selector->setStyleSheet(
+        setStudioStyle(selector,
             "QWidget#AuxiliaryReportSelector {background:#eef3f0;border:1px solid #d7e3dd;border-radius:6px;}"
             "QToolButton {color:#315d57;background:transparent;border:1px solid transparent;border-radius:4px;padding:7px 14px;}"
             "QToolButton:hover {background:#e3eee8;}"
@@ -715,7 +841,7 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
     watchFields(fields_,false);
     watchFields(loadingFields_,true);
     auto* footer=new QHBoxLayout;layout->addLayout(footer);
-    for(const auto& format:{QString("csv"),QString("txt"),QString("json"),QString("pdf")}){
+    for(const auto& format:{QString("xlsx"),QString("csv"),QString("txt"),QString("json"),QString("pdf")}){
         auto* b=new QPushButton;
         const auto refreshFormat=[b,format]{setStudioFormatButton(b,format,uiText("导出 ")+format.toUpper());};
         refreshFormat();bindUiRefresh(b,refreshFormat);
@@ -726,14 +852,35 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
     }
     footer->addStretch();
     connect(run_,&QPushButton::clicked,this,[this]{calculate();});connect(cancel_,&QPushButton::clicked,this,[this]{session_.cancelHydrostatics();if(session_.busy())status_->setMessage(uiText("正在取消…"),StudioMessageRole::Feedback,true);});
+    refreshLengthUnit();
     refreshOutputTabs();
     refreshState();
 }
-void HydroDialog::changeEvent(QEvent* event){
-    QDialog::changeEvent(event);
-    if(event->type()!=QEvent::LanguageChange)return;
+void HydroDialog::refreshLengthUnit(){
     const auto model=session_.model();
-    const QString unit=model&&model->units=="metric"?"m":"ft";
+    if(!model)return;
+    const auto unit=modelingLengthUnit(model->units);
+    const bool millimetres=unit.symbol=="mm";
+    if(lengthInMillimetres_==millimetres)return;
+    lengthInMillimetres_=millimetres;
+    const double factor=unit.scale;
+    for(const auto& key:HydroLengthInputs){
+        for(auto* field:{fields_.value(key),loadingFields_.value(key)}){
+            auto* number=qobject_cast<QDoubleSpinBox*>(field);
+            if(!number)continue;
+            number->interpretText();
+            const double stored=number->value()/lengthPresentation::editorScale(*number);
+            lengthPresentation::rescaleEditor(*number,factor,stored);
+        }
+    }
+    refreshFieldLabels();
+    if(!result_.isEmpty())render(false);
+    refreshState();
+}
+void HydroDialog::refreshFieldLabels(){
+    const auto model=session_.model();
+    const auto unit=lengthPresentation::symbol(lengthPresentation::nativeUnit(model&&model->units=="imperial"),
+                                                 lengthInMillimetres_);
     const QString mass=model&&model->units=="metric"?"t":"long ton";
     auto setLabel=[this](const QString& key,const QString& value){
         if(fieldLabels_.contains(key))fieldLabels_[key]->setText(value);
@@ -759,6 +906,11 @@ void HydroDialog::changeEvent(QEvent* event){
         translateLoadingInputs();refreshLoadingSummary();
         if(!session_.busy())run_->setEnabled(refreshInputValidity());
     }
+}
+void HydroDialog::changeEvent(QEvent* event){
+    QDialog::changeEvent(event);
+    if(event->type()!=QEvent::LanguageChange)return;
+    refreshFieldLabels();
     if(run_)run_->setText(uiText("计算"));
     if(cancel_)cancel_->setText(uiText("取消计算"));
     if(tabs_){
@@ -771,8 +923,8 @@ void HydroDialog::changeEvent(QEvent* event){
         const int plotIndex=tabs_->indexOf(plot_->parentWidget());
         if(plotIndex>=0)tabs_->setTabText(plotIndex,uiText("曲线"));
         if(comparison_)tabs_->setTabText(tabs_->indexOf(comparison_),uiText("工况对比"));
-        if(text_){
-            const int reportIndex=tabs_->indexOf(text_);
+        if(reportPage_){
+            const int reportIndex=tabs_->indexOf(reportPage_);
             if(reportIndex>=0)tabs_->setTabText(reportIndex,uiText("报告与基准"));
         }
         if(auxiliaryPage_){
@@ -797,7 +949,7 @@ void HydroDialog::changeEvent(QEvent* event){
 static QJsonObject fieldValues(const QMap<QString,QWidget*>& fields){
     QJsonObject values;
     for(auto it=fields.cbegin();it!=fields.cend();++it){
-        if(auto* n=qobject_cast<QDoubleSpinBox*>(it.value()))values[it.key()]=n->value();
+        if(auto* n=qobject_cast<QDoubleSpinBox*>(it.value()))values[it.key()]=n->value()/lengthPresentation::editorScale(*n);
         else if(auto* n=dynamic_cast<HydroNumberList*>(it.value()))values[it.key()]=n->values();
         else if(auto* n=qobject_cast<QCheckBox*>(it.value()))values[it.key()]=n->isChecked();
     }
@@ -845,11 +997,15 @@ bool HydroDialog::refreshInputValidity(){
     const auto& active=named?loadingFields_:fields_;
     for(auto it=active.cbegin();it!=active.cend();++it)if(auto* field=qobject_cast<QDoubleSpinBox*>(it.value())){
         bool valid=false;
-        numeric[it.key()]=calculationInput::number(*field,valid);
+        numeric[it.key()]=calculationInput::number(*field,valid)/lengthPresentation::editorScale(*field);
         if(!valid)errors[it.key()]=uiText("请输入范围内的数值。");
     }
     if(mode_=="table"&&!errors.contains("start")&&!errors.contains("end")&&!errors.contains("step")){
-        const auto draftAt=[&](double v){return QString::number(v,'g',10)+" "+(model&&model->units=="imperial"?"ft":"m");};
+        const auto draftAt=[&](double v){
+            const auto native=lengthPresentation::nativeUnit(model&&model->units=="imperial");
+            const bool mm=lengthInMillimetres_;
+            return QString::number(v*lengthPresentation::scale(native,mm),'g',10)+" "+lengthPresentation::symbol(native,mm);
+        };
         const auto start=numeric["start"],end=numeric["end"],step=numeric["step"],span=end-start;
         if(span<0){
             errors["start"]=QString(uiText("须不大于当前%1（%2）。")).arg(uiText("终止吃水"),draftAt(end));
@@ -911,7 +1067,8 @@ void HydroDialog::translateLoadingInputs(){
 }
 void HydroDialog::refreshLoadingSummary(){
     const bool metric=session_.model()->units=="metric";
-    const QString length=metric?"m":"ft",mass=metric?"t":"long ton";
+    const bool mm=lengthInMillimetres_;
+    const QString length=lengthPresentation::symbol(lengthPresentation::nativeUnit(!metric),mm),mass=metric?"t":"long ton";
     const auto column=[&](const char* key,const QString& unit){return QString(uiText(key))+" ("+unit+")";};
     loadingValues_->setHorizontalHeaderLabels({uiText("工况名称"),column("排水量",mass),
         column("重心 X",length),column("重心 Y",length),column("重心 Z",length)});
@@ -921,14 +1078,14 @@ void HydroDialog::refreshLoadingSummary(){
     else if(loadingBook_.value("cases").toArray().isEmpty())loadingError_=uiText("请先编辑装载工况。");
     else try{
         const auto cases=fs::loading::parse(loadingBook_);
-        const double lengthUnit=metric?1.:.3048,massUnit=metric?1.:1.0160469088;
+        const double lengthUnit=mm?.001:metric?1.:.3048,massUnit=metric?1.:1.0160469088;
         for(const auto& load:cases){
             const auto g=load.gravity({0,0,1});const int row=loadingValues_->rowCount();loadingValues_->insertRow(row);
             auto* name=new QTableWidgetItem(load.name);name->setData(Qt::UserRole,load.name);
             name->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);loadingValues_->setItem(row,0,name);
             const double values[]{load.mass/massUnit,g.x/lengthUnit,g.y/lengthUnit,g.z/lengthUnit};
             for(int i=0;i<4;++i){
-                auto* item=new QTableWidgetItem(tableNumber::display(values[i]));item->setData(Qt::UserRole,values[i]);item->setToolTip(full(values[i]));
+                auto* item=new QTableWidgetItem(tableNumber::display(values[i]));item->setData(Qt::UserRole,values[i]);item->setData(spreadsheet::ValueRole,values[i]);item->setToolTip(full(values[i]));
                 item->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);item->setFlags(Qt::ItemIsEnabled|Qt::ItemIsSelectable);
                 loadingValues_->setItem(row,i+1,item);
             }
@@ -1029,24 +1186,27 @@ void HydroDialog::refreshOutputTabs(){
     const auto enable=[this](QWidget* page,bool ready){tabs_->setTabEnabled(tabs_->indexOf(page),ready);};
     const auto rows=result_.value("rows").toArray();
     enable(table_,mode_=="single"?!rows.isEmpty()&&rows.first().toObject()["status"]=="ok":!rows.isEmpty());
-    enable(text_,!result_.isEmpty());
+    enable(reportPage_,!result_.isEmpty());
     const bool chart=mode_=="cross"?stabilityChart_&&stabilityChart_->data&&!stabilityChart_->data->curves.isEmpty()
         :mode_=="table"&&std::any_of(rows.begin(),rows.end(),[](const auto& entry){return entry.toObject()["status"]=="ok";});
     enable(plot_->parentWidget(),chart);
     if(comparison_)enable(comparison_,tabs_->isTabVisible(tabs_->indexOf(comparison_))&&comparison_->rowCount()>0);
     if(auxiliaryPage_)enable(auxiliaryPage_,!auxiliaryResults_.isEmpty()||!aboveWaterGeometry(result_).isEmpty());
 }
-void HydroDialog::render(){
+void HydroDialog::render(bool updateStatus){
     data_motion::beginTableUpdate(table_);
-    const QString u=result_["units"]=="metric"?"m":"ft",w=result_["units"]=="metric"?"t":"long ton";
-    columns_={{"draft",uiText("吃水 (")+u+")"},{"heel",uiText("横倾 (°)")},{"trim",uiText("纵倾 (")+u+")"},{"displacement",uiText("排水量 (")+w+")"},{"volume",uiText("排水体积 (")+u+"³)"}};
+    const bool mm=lengthInMillimetres_;
+    const auto native=lengthPresentation::nativeUnit(result_["units"]=="imperial");
+    const auto u=lengthPresentation::symbol(native,mm);
+    const QString w=result_["units"]=="metric"?"t":"long ton";
+    columns_={{"draft",uiText("吃水 (")+u+")"},{"heel",uiText("横倾 (°)")},{"trim",uiText("纵倾 (")+u+")"},{"displacement",uiText("排水量 (")+w+")"},{"volume",uiText("排水体积 (")+native+"³)"}};
     if(mode_=="cross")columns_={{"target_displacement",uiText("目标排水量 (")+w+")"},{"heel",uiText("横倾 (°)")},{"trim",uiText("纵倾 (")+u+")"},{"displacement",uiText("排水量 (")+w+")"},{"kn","KN ("+u+")"},{"gz","GZ ("+u+")"},{"gz_integral",uiText("GZ 积分 (")+u+"·rad)"},{"mass_residual",uiText("排水量残差 (")+w+")"},{"longitudinal_residual",uiText("纵向平衡残差 (")+u+")"}};
     else for(auto pair:QVector<QPair<QString,QString>>{{"buoyancy.0",uiText("浮心 X")},{"buoyancy.1",uiText("浮心 Y")},{"buoyancy.2",uiText("浮心 Z")},{"lwl",uiText("水线长")},{"bwl",uiText("水线宽")},{"midship_x",uiText("中剖面 X")},{"midship_area",uiText("中剖面积")},{"waterplane_area",uiText("水线面面积")},{"wetted_area",uiText("湿表面积")},{"cb","Cb"},{"cp","Cp"},{"cvp","Cvp"},{"cm","Cm"},{"cwp","Cwp"},{"waterplane_cog.0",uiText("漂心 X")},{"waterplane_cog.1",uiText("漂心 Y")},{"waterplane_ix",uiText("水线面 Ix")},{"waterplane_iy",uiText("水线面 Iy")},{"kmt",uiText("横稳心高度 KMt")},{"kml",uiText("纵稳心高度 KMl")},{"lateral_area",uiText("侧投影面积")},{"weight",uiText("船壳材料重量")}}){
         const auto k=pair.first;QString suffix;
-        if(k=="weight")suffix=w;else if(k.contains("area"))suffix=u+"²";else if(k=="waterplane_ix"||k=="waterplane_iy")suffix=u+"⁴";else if(!QStringList{"cb","cp","cvp","cm","cwp"}.contains(k))suffix=u;
+        if(k=="weight")suffix=w;else if(k.contains("area"))suffix=native+"²";else if(k=="waterplane_ix"||k=="waterplane_iy")suffix=native+"⁴";else if(!QStringList{"cb","cp","cvp","cm","cwp"}.contains(k))suffix=u;
         columns_.append({k,pair.second+(suffix.isEmpty()?QString{}:" ("+suffix+")")});
     }
-    const auto rows=result_["rows"].toArray();
+    const auto rows=displayedHydroRows(result_,lengthInMillimetres_);
     const auto reported=[&](const QString& key){return std::any_of(rows.begin(),rows.end(),[&](const QJsonValue& r){return r.toObject().value(key).isDouble();});};
     if(mode_=="cross"&&reported("pitch_deg"))columns_.insert(3,{"pitch_deg",uiText("纵倾角 (°)")});
     const bool named=result_["inputs"].toObject()["use_loading_book"].toBool();
@@ -1076,7 +1236,7 @@ void HydroDialog::render(){
                     const auto val=row[summary[j].first];
                     auto* item=new QTableWidgetItem(!j?val.toString():val.isDouble()?tableNumber::display(val.toDouble()):QStringLiteral("—"));
                     if(j)item->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
-                    if(val.isDouble())item->setToolTip(full(val.toDouble()));
+                    if(val.isDouble()){item->setData(spreadsheet::ValueRole,val.toDouble());item->setToolTip(full(val.toDouble()));}
                     comparison_->setItem(index,j,item);
                 }
             }
@@ -1103,7 +1263,7 @@ void HydroDialog::render(){
         group("aft_draft","垂线吃水 (%1)",u,{uiText("艉"),uiText("艏")},groups);
         group("buoyancy.0","浮心 (%1)",u,{"X","Y","Z"},groups);
         group("waterplane_cog.0","漂心 (%1)",u,{"X","Y"},groups);
-        group("waterplane_ix","水线面惯性矩 (%1)",u+"⁴",{"Ix","Iy"},groups);
+        group("waterplane_ix","水线面惯性矩 (%1)",native+"⁴",{"Ix","Iy"},groups);
         group("kmt","稳心高度 (%1)",u,{"KMt","KMl"},groups);
         setStudioHeaderGroups(table_,std::move(groups));
         table_->setRowCount(rows.size());
@@ -1129,14 +1289,15 @@ void HydroDialog::render(){
             }
             QString s=v.isDouble()?reportNumber(v.toDouble(),key):v.toString();
             if(v.isNull()&&valid)s=(key=="trim"&&row.contains("pitch_deg"))?uiText("不适用"):uiText("未提供");
-            auto* item=new QTableWidgetItem(s);item->setToolTip(v.isDouble()?full(v.toDouble()):s);if(mode_=="table"&&v.isDouble())item->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);if(!valid)item->setForeground(QColor(160,45,30));else if(row["partial"].toBool())item->setForeground(QColor(130,85,10));table_->setItem(i,j,item);}
+            auto* item=new QTableWidgetItem(s);if(v.isDouble())item->setData(spreadsheet::ValueRole,v.toDouble());item->setToolTip(v.isDouble()?full(v.toDouble()):s);if(mode_=="table"&&v.isDouble())item->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);if(!valid)item->setForeground(QColor(160,45,30));else if(row["partial"].toBool())item->setForeground(QColor(130,85,10));table_->setItem(i,j,item);}
     }
     const auto singleRow=mode_=="single"&&!rows.isEmpty()?rows.first().toObject():QJsonObject{};
     if(mode_=="single")renderSingleResult(singleRow);
     refreshStudioDataTable(table_);
     renderCurve(rows,u,w);
-    text_->setReport(reportText(true));
+    reportPage_->setTables(reportTables(false));
     data_motion::finishTableUpdate(table_,"hydro:"+mode_);
+    if(!updateStatus)return;
     const auto issue=mode_=="single"?singleHydroIssue(result_):QString{};
     if(!issue.isEmpty()){
         status_->setMessage(issue,StudioMessageRole::Warning);
@@ -1147,7 +1308,8 @@ void HydroDialog::render(){
 }
 void HydroDialog::renderCurve(const QJsonArray& rows,const QString& lengthUnit,const QString& massUnit){
     if(mode_!="cross"){
-        auto* plot=static_cast<HydroPlot*>(plot_);plot->result=result_;plot->update();return;
+        auto* plot=static_cast<HydroPlot*>(plot_);
+        plot->result=result_;plot->result["rows"]=rows;plot->lengthUnit=lengthUnit;plot->update();return;
     }
     auto data=std::make_shared<CalculationChartData>();
     data->method="hydro_cross";data->captionLanguage=uiLanguage();
@@ -1222,7 +1384,7 @@ void HydroDialog::renderSingleResult(const QJsonObject& row){
             for(int col=0;col<3;++col){
                 auto* cell=new QTableWidgetItem(cells[col]);cell->setData(Qt::UserRole,key);
                 cell->setTextAlignment(Qt::AlignVCenter|(col==1&&v.isDouble()?Qt::AlignRight:Qt::AlignLeft));
-                if(col==1){cell->setToolTip(v.isDouble()?full(v.toDouble()):display);if(v.isDouble())cell->setData(Qt::UserRole+1,v.toDouble());}
+                if(col==1){cell->setToolTip(v.isDouble()?full(v.toDouble()):display);if(v.isDouble()){cell->setData(Qt::UserRole+1,v.toDouble());cell->setData(spreadsheet::ValueRole,v.toDouble());}}
                 if(!valid||row["partial"].toBool())cell->setForeground(QColor(!valid?"#a02d1e":"#82550a"));
                 table_->setItem(at,col,cell);
             }
@@ -1233,7 +1395,7 @@ QByteArray HydroDialog::csv()const{
     auto quote=[](QString s){return '"'+s.replace('"',"\"\"")+'"';};QStringList lines,heads;
     for(auto c:columns_)heads<<quote(c.second);
     lines<<heads.join(',');
-    for(const auto& entry:result_["rows"].toArray()){
+    for(const auto& entry:displayedHydroRows(result_,lengthInMillimetres_)){
         const auto values=entry.toObject();QStringList row;
         for(const auto& column:columns_){
             const auto field=value(values,column.first);
@@ -1245,43 +1407,52 @@ QByteArray HydroDialog::csv()const{
     return QByteArray("\xEF\xBB\xBF")+(lines.join("\r\n")+"\r\n").toUtf8();
 }
 QString HydroDialog::reportText(bool html,const report::PdfTableLayout* pdf)const{
-    if(mode_=="table")return draftReport(html,pdf);
-    const auto renderTable=[html,pdf](const report::Table& table){return report::render(table,html,pdf);};
+    QString text=report::heading("FreeShip 26 — "+windowTitle(),html,true);
+    for(const auto& table:reportTables(pdf!=nullptr))text+=report::render(table,html,pdf);
+    return text;
+}
+QList<HydroReportTable> HydroDialog::reportTables(bool printLayout)const{
+    if(mode_=="table")return draftReportTables(printLayout);
+    QList<HydroReportTable> tables;
     const bool metric=result_["units"]=="metric";
-    const QString unit=metric?"m":"ft",mass=metric?"t":"long ton";
+    const bool mm=lengthInMillimetres_;
+    const auto native=lengthPresentation::nativeUnit(!metric);
+    const QString unit=lengthPresentation::symbol(native,mm),mass=metric?"t":"long ton";
     const auto inputs=result_["inputs"].toObject();
     const QStringList headings{uiText("参数"),uiText("数值"),uiText("单位")};
     const QList<int> columnWidths{42,34,24};
-    report::Table conditions{uiText("计算基准"),headings,{}, {0,1,2},columnWidths,480};
-    conditions.rows={{uiText("模型"),inputs["model_name"].toString(),{}},
-        {uiText("船体最低点 Z"),reportNumber(result_["keel_z"].toDouble()),unit},
-        {uiText("水密度"),tableNumber::display(result_["water_density"].toDouble()),metric?"t/m³":"lb/ft³"},
-        {uiText("附体系数"),tableNumber::display(result_["appendage_coefficient"].toDouble()),{}}};
-    report::Table parameters{uiText("输入"),headings,{}, {0,1,2},columnWidths,480};
+    HydroReportTable conditions({uiText("计算基准"),headings,{}, {0,1,2},columnWidths,480});
+    const double keel=result_["keel_z"].toDouble()*lengthPresentation::scale(native,mm);
+    const double density=result_["water_density"].toDouble(),appendage=result_["appendage_coefficient"].toDouble();
+    conditions.append({uiText("模型"),inputs["model_name"].toString(),{}});
+    conditions.append({uiText("船体最低点 Z"),reportNumber(keel),unit},{{},keel});
+    conditions.append({uiText("水密度"),tableNumber::display(density),metric?"t/m³":"lb/ft³"},{{},density});
+    conditions.append({uiText("附体系数"),tableNumber::display(appendage),{}},{{},appendage});
+    HydroReportTable parameters({uiText("输入"),headings,{}, {0,1,2},columnWidths,480});
     const QList<QPair<QString,QString>> fields{
         {"draft",uiText("吃水 (")+unit+")"},{"heel",uiText("横倾角 (°)")},{"trim",uiText("纵倾差 (")+unit+")"},
         {"angles",uiText("横倾角 (°)")},{"displacements",uiText("排水量 (")+mass+")"},{"lcg",uiText("重心 X (")+unit+")"},
         {"tcg",uiText("重心 Y (")+unit+")"},{"vcg",uiText("重心 Z (")+unit+")"},{"free_trim",uiText("自由纵倾")}};
     for(const auto& field:fields){
         if(inputs["use_loading_book"].toBool()&&QStringList{"displacements","lcg","tcg","vcg"}.contains(field.first))continue;
-        const auto v=inputs[field.first];if(v.isUndefined()||v.isNull())continue;
+        const auto v=displayedHydroInput(inputs,field.first,native,mm);if(v.isUndefined()||v.isNull())continue;
         const auto [label,units]=splitUnit(field.second);
         const auto display=v.isBool()?QString(v.toBool()?uiText("是"):uiText("否")):
             v.isArray()?list(v.toArray()):reportNumber(v.toDouble());
-        parameters.rows.append({label,display,units});
+        parameters.append({label,display,units},{{},v});
     }
-    QString text=report::heading("FreeShip 26 — "+windowTitle(),html,true)+renderTable(conditions)+renderTable(parameters);
+    tables<<std::move(conditions)<<std::move(parameters);
     if(inputs["use_loading_book"].toBool()){
         using namespace fs::loading;
         const auto book=unifiedBook(inputs["loading_book"].toObject(),uiText("货物"));
         const auto appendWeights=[&](const QString& title,const QJsonArray& items){
             if(items.isEmpty())return;
-            report::Table table{title,{},{},{}};
-            if(pdf)table.leftColumns={0,1};
+            HydroReportTable table({title,{},{},{}});
+            if(printLayout)table.leftColumns={0,1};
             struct WeightColumn {int field; bool tankCoordinate=false;};
             std::vector<WeightColumn> columns;
             for(int col=Name;col<ColumnCount;++col){
-                if(pdf&&col==X){
+                if(printLayout&&col==X){
                     for(const bool tank:{false,true}){
                         const bool hasKind=std::any_of(items.begin(),items.end(),[tank](const auto& item){
                             return (itemShape(item.toObject()["kind"].toString())>=0)==tank;
@@ -1306,17 +1477,19 @@ QString HydroDialog::reportText(bool html,const report::PdfTableLayout* pdf)cons
             for(auto entry:items){
                 const auto item=entry.toObject();const auto kind=item["kind"].toString();
                 QStringList cells;
+                QList<QJsonValue> raw;
                 for(const auto& column:columns){
                     const int col=column.field;
                     const auto v=item[itemFields[col].key];
                     if(col==Kind)cells<<uiText(itemTitle(kind));
                     else if(!usesItemColumn(kind,ItemColumn(col)))cells<<QStringLiteral("—");
-                    else if(pdf&&col>=X&&col<=Z&&column.tankCoordinate!=(itemShape(kind)>=0))cells<<QStringLiteral("—");
+                    else if(printLayout&&col>=X&&col<=Z&&column.tankCoordinate!=(itemShape(kind)>=0))cells<<QStringLiteral("—");
                     else cells<<(v.isDouble()?tableNumber::display(v.toDouble()):v.toString());
+                    raw.append(cells.last()==QStringLiteral("—")?QJsonValue():v);
                 }
-                table.rows.append(cells);
+                table.append(std::move(cells),raw);
             }
-            text+=renderTable(table);
+            tables.append(std::move(table));
         };
         appendWeights(uiText("所有工况都具有的重量项"),book["shared_items"].toArray());
         for(auto entry:book["cases"].toArray()){
@@ -1324,7 +1497,7 @@ QString HydroDialog::reportText(bool html,const report::PdfTableLayout* pdf)cons
             appendWeights(row.at(0).toString()+" · "+uiText("重量项"),row.at(1).toArray());
         }
     }
-    const auto rows=result_["rows"].toArray();
+    const auto rows=displayedHydroRows(result_,lengthInMillimetres_);
     const auto cell=[](const QJsonObject& row,const QString& key){
         const auto v=value(row,key);
         if(v.isDouble())return reportNumber(v.toDouble(),key);
@@ -1336,67 +1509,77 @@ QString HydroDialog::reportText(bool html,const report::PdfTableLayout* pdf)cons
     };
     if(mode_=="single"){
         const auto row=rows.isEmpty()?QJsonObject{}:rows.first().toObject();
-        report::Table results{uiText("结果"),headings,{}, {0,1,2},columnWidths,480};
+        HydroReportTable results({uiText("结果"),headings,{}, {0,1,2},columnWidths,480});
         for(const auto& field:columns_){
             const auto [label,units]=splitUnit(field.second);
             if(row["status"]!="ok"&&value(row,field.first).isUndefined()&&field.first!="message")continue;
-            results.rows.append({label,cell(row,field.first),units});
+            results.append({label,cell(row,field.first),units},{{},value(row,field.first)});
         }
-        text+=renderTable(results);
+        tables.append(std::move(results));
     }else{
         if(inputs["use_loading_book"].toBool()){
             const auto book=inputs["loading_book"].toObject();
             for(auto c:book["cases"].toArray()){
                 const auto name=c.toArray()[0].toString().trimmed();
-                report::Table eq{name+" · "+uiText("正浮角 0°"),headings,{}, {}};
-                if(pdf){
+                HydroReportTable eq({name+" · "+uiText("正浮角 0°"),headings,{}, {}});
+                if(printLayout){
                     eq.headers.clear();
                     eq.groups={
                         {QString(uiText("总重心"))+" ("+unit+")",1,{"X","Y","Z"}},
                         {QString(uiText("垂线吃水 (%1)")).arg(unit),5,{uiText("艉"),uiText("艏")}}
                     };
                 }
-                report::Table curve{name+" · GZ",{uiText("横倾角 (°)"),"GZ ("+unit+")",uiText("状态")},{},{}};
-                report::Table criteria{uiText("自定义 GZ 衡准"),{uiText("横倾角 (°)"),uiText("要求值")+QString(" (")+unit+")",uiText("计算值")+QString(" (")+unit+")",uiText("裕量")+QString(" (")+unit+")",uiText("判定")},{},{}};
+                HydroReportTable curve({name+" · GZ",{uiText("横倾角 (°)"),"GZ ("+unit+")",uiText("状态")},{},{}});
+                HydroReportTable criteria({uiText("自定义 GZ 衡准"),{uiText("横倾角 (°)"),uiText("要求值")+QString(" (")+unit+")",uiText("计算值")+QString(" (")+unit+")",uiText("裕量")+QString(" (")+unit+")",uiText("判定")},{},{}});
                 for(auto item:rows){auto r=item.toObject();if(r["case_name"]!=name)continue;
                     if(r["heel"].toDouble()==0){
                         QStringList upright;
                         for(const auto& col:columns_){
                             if(!QStringList{"target_displacement","lcg","tcg","vcg","gg0","aft_draft","forward_draft"}.contains(col.first))continue;
-                            if(pdf){
+                            if(printLayout){
                                 if(eq.headers.size()<7)eq.headers.append(col.second);
                                 upright.append(cell(r,col.first));
                             }else{
                                 auto [title,u]=splitUnit(col.second);
-                                eq.rows.append({title,cell(r,col.first),u});
+                                eq.append({title,cell(r,col.first),u},{{},value(r,col.first)});
                             }
                         }
-                        if(pdf)eq.rows.append(upright);
+                        if(printLayout)eq.append(std::move(upright));
                     }
-                    curve.rows.append({cell(r,"heel"),cell(r,"gz"),cell(r,"message")});
-                    if(r.contains("required_gz")){auto margin=r["gz_margin"];criteria.rows.append({cell(r,"heel"),cell(r,"required_gz"),cell(r,"gz"),cell(r,"gz_margin"),!margin.isDouble()?uiText("未评估"):margin.toDouble()>=0?uiText("满足"):uiText("不满足")});}
+                    curve.append({cell(r,"heel"),cell(r,"gz"),cell(r,"message")},{r["heel"],r["gz"]});
+                    if(r.contains("required_gz")){
+                        const auto margin=r["gz_margin"];
+                        criteria.append({cell(r,"heel"),cell(r,"required_gz"),cell(r,"gz"),cell(r,"gz_margin"),
+                                         !margin.isDouble()?uiText("未评估"):margin.toDouble()>=0?uiText("满足"):uiText("不满足")},
+                                        {r["heel"],r["required_gz"],r["gz"],margin});
+                    }
                 }
-                text+=renderTable(eq)+renderTable(curve)+renderTable(criteria);
-            }return text;
+                tables<<std::move(eq)<<std::move(curve)<<std::move(criteria);
+            }return tables;
         }
-        report::Table results{uiText("结果"),{},{},{int(columns_.size()-1)}};
+        HydroReportTable results({uiText("结果"),{},{},{int(columns_.size()-1)}});
         for(const auto& field:columns_)results.headers.append(field.second);
         for(const auto& entry:rows){
             QStringList cells;const auto row=entry.toObject();
-            for(const auto& field:columns_)cells.append(cell(row,field.first));
-            results.rows.append(cells);
+            QList<QJsonValue> raw;
+            for(const auto& field:columns_){
+                cells.append(cell(row,field.first));
+                raw.append(value(row,field.first));
+            }
+            results.append(std::move(cells),raw);
         }
-        text+=renderTable(results);
+        tables.append(std::move(results));
     }
-    return text;
+    return tables;
 }
-QString HydroDialog::draftReport(bool html,const report::PdfTableLayout* pdf)const{
+QList<HydroReportTable> HydroDialog::draftReportTables(bool printLayout)const{
     const bool metric=result_["units"]=="metric";
-    const QString unit=metric?"m":"ft";
+    const bool mm=lengthInMillimetres_;
+    const auto native=lengthPresentation::nativeUnit(!metric);
+    const auto unit=lengthPresentation::symbol(native,mm);
     const auto inputs=result_["inputs"].toObject();
     const auto summary=tableNumber::display;
-    const auto length=[&](const char* key){return summary(inputs[key].toDouble());};
-    const auto rows=result_["rows"].toArray();
+    const auto rows=displayedHydroRows(result_,lengthInMillimetres_);
     QList<DraftTable> tables{
         {uiText("排水量与水线尺度"),{"draft","displacement","volume","lwl","bwl","weight"}},
         {uiText("浮心与稳心"),{"draft","buoyancy.0","buoyancy.1","buoyancy.2","kmt","kml"}},
@@ -1408,45 +1591,55 @@ QString HydroDialog::draftReport(bool html,const report::PdfTableLayout* pdf)con
         for(const auto& column:columns_)if(column.first==key)return column.second;
         return key;
     };
-    report::Table conditions{uiText("计算基准"),{uiText("参数"),uiText("数值"),uiText("单位")},{},{0,1,2},{42,34,24},480};
-    conditions.rows={{uiText("模型"),inputs["model_name"].toString().simplified()},
-        {uiText("起始吃水"),length("start"),unit},{uiText("终止吃水"),length("end"),unit},{uiText("吃水间隔"),length("step"),unit},
-        {uiText("横倾"),"0","°"},{uiText("纵倾差"),length("trim"),unit},
-        {uiText("水密度"),summary(result_["water_density"].toDouble()),metric?"t/m³":"lb/ft³"},
-        {uiText("附体系数"),summary(result_["appendage_coefficient"].toDouble())}};
-    QString report=report::heading("FreeShip 26 — "+windowTitle(),html,true)+report::render(conditions,html,pdf);
-    report::Table issues{uiText("需查看的工况"),{columnHeading("draft"),columnHeading("message")},{},{1}};
+    HydroReportTable conditions({uiText("计算基准"),{uiText("参数"),uiText("数值"),uiText("单位")},{},{0,1,2},{42,34,24},480});
+    const auto addCondition=[&](const QString& label,double number,const QString& units={}){
+        conditions.append({label,summary(number),units},{{},number});
+    };
+    const auto length=[&](const char* key){return displayedHydroInput(inputs,key,native,mm).toDouble();};
+    conditions.append({uiText("模型"),inputs["model_name"].toString().simplified()});
+    addCondition(uiText("起始吃水"),length("start"),unit);
+    addCondition(uiText("终止吃水"),length("end"),unit);
+    addCondition(uiText("吃水间隔"),length("step"),unit);
+    addCondition(uiText("横倾"),0,"°");
+    addCondition(uiText("纵倾差"),length("trim"),unit);
+    addCondition(uiText("水密度"),result_["water_density"].toDouble(),metric?"t/m³":"lb/ft³");
+    addCondition(uiText("附体系数"),result_["appendage_coefficient"].toDouble());
+    QList<HydroReportTable> sections;
+    sections.append(std::move(conditions));
+    HydroReportTable issues({uiText("需查看的工况"),{columnHeading("draft"),columnHeading("message")},{},{1}});
     for(const auto& entry:rows){
         const auto row=entry.toObject();
         if(row["status"]=="ok"&&!row["partial"].toBool())continue;
         auto message=hydroMessage(row["message"].toString()).simplified();
         if(message.isEmpty())message=row["status"]=="ok"?uiText("部分量未提供"):uiText("未得到有效结果");
-        issues.rows.append({reportNumber(row["draft"].toDouble(),"draft"),message});
+        issues.append({reportNumber(row["draft"].toDouble(),"draft"),message},{row["draft"]});
     }
-    report+=report::render(issues,html,pdf);
+    sections.append(std::move(issues));
     for(const auto& group:tables){
-        report::Table table{group.title,{},{},{}};
+        HydroReportTable table({group.title,{},{},{}});
         for(const auto& key:group.keys)table.headers.append(columnHeading(key));
-        if(pdf&&group.keys.contains("buoyancy.0"))table.groups={
+        if(printLayout&&group.keys.contains("buoyancy.0"))table.groups={
             {QString(uiText("浮心 (%1)")).arg(unit),1,{"X","Y","Z"}},
             {QString(uiText("稳心高度 (%1)")).arg(unit),4,{"KMt","KMl"}}
         };
-        if(pdf&&group.keys.contains("waterplane_cog.0"))table.groups={
+        if(printLayout&&group.keys.contains("waterplane_cog.0"))table.groups={
             {QString(uiText("漂心 (%1)")).arg(unit),1,{"X","Y"}},
-            {QString(uiText("水线面惯性矩 (%1)")).arg(unit+"⁴"),3,{"Ix","Iy"}}
+            {QString(uiText("水线面惯性矩 (%1)")).arg(native+"⁴"),3,{"Ix","Iy"}}
         };
         for(const auto& entry:rows){
             const auto row=entry.toObject();QStringList cells;
+            QList<QJsonValue> raw;
             for(const auto& key:group.keys){
                 const auto field=value(row,key);
-                cells.append(field.isDouble()&&(key=="draft"||row["status"]=="ok")?
-                    reportNumber(field.toDouble(),key):QStringLiteral("—"));
+                const bool valid=field.isDouble()&&(key=="draft"||row["status"]=="ok");
+                cells.append(valid?reportNumber(field.toDouble(),key):QStringLiteral("—"));
+                raw.append(valid?field:QJsonValue());
             }
-            table.rows.append(cells);
+            table.append(std::move(cells),raw);
         }
-        report+=report::render(table,html,pdf);
+        sections.append(std::move(table));
     }
-    return report;
+    return sections;
 }
 int HydroDialog::currentAuxiliaryIndex()const{
     return auxiliaryStack_?auxiliaryStack_->currentIndex():-1;
@@ -1517,6 +1710,29 @@ QString HydroDialog::exportAuxiliary(const QString& path,int index)const{
 }
 QString HydroDialog::exportReport(const QString& path,const QString& format)const{
     if(result_.isEmpty())return uiText("尚无完整计算结果。");
+    if(format=="xlsx"){
+        const auto input=result_["inputs"].toObject();
+        const bool metric=result_["units"]=="metric";
+        const bool mm=lengthInMillimetres_;
+        const auto native=lengthPresentation::nativeUnit(!metric);
+        const QString length=lengthPresentation::symbol(native,mm),mass=metric?"t":"long ton";
+        spreadsheet::Rows conditions{{uiText("参数"),uiText("数值"),uiText("单位")},
+            {uiText("模型"),input["model_name"].toString()},
+            {uiText("水密度"),result_["water_density"].toVariant(),metric?"t/m³":"lb/ft³"},
+            {uiText("附体系数"),result_["appendage_coefficient"].toVariant()}};
+        const QList<std::tuple<const char*,QString,QString>> fields{
+            {"start",uiText("起始吃水"),length},{"end",uiText("终止吃水"),length},{"step",uiText("吃水间隔"),length},
+            {"draft",uiText("吃水"),length},{"trim",uiText("纵倾差"),length},{"heel",uiText("横倾角"),"°"},
+            {"angles",uiText("横倾角"),"°"},{"displacements",uiText("排水量"),mass},
+            {"lcg","LCG",length},{"tcg","TCG",length},{"vcg","VCG",length}};
+        for(const auto& [key,label,unit]:fields){
+            const auto value=displayedHydroInput(input,key,native,mm);
+            if(value.isUndefined()||value.isNull())continue;
+            conditions.append({label,value.isArray()?QVariant(list(value.toArray())):value.toVariant(),unit});
+        }
+        return spreadsheet::writeWorkbook(path,{{uiText("结果表"),spreadsheet::tableRows(*table_,false,true)},
+                                                  {uiText("计算条件"),std::move(conditions)}});
+    }
     QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly))return uiText("无法写入报告：")+file.errorString();
     if(format=="pdf"){
         QPdfWriter writer(&file);writer.setPageSize(QPageSize(QPageSize::A4));writer.setResolution(120);

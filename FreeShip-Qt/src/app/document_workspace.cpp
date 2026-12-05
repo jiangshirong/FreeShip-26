@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "document_workspace.h"
+#include "app/studio_theme.h"
 #include "main_window.h"
 #include "studio_caption.h"
 #include "studio_ui.h"
@@ -38,10 +39,10 @@ protected:
         const QRectF bounds(rect());
         if(hovered||pressed){
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(pressed?"#c5dbd2":"#d7e7e0"));
+            painter.setBrush(studioColor(pressed?0xc5dbd2:0xd7e7e0));
             painter.drawRoundedRect(bounds.adjusted(1,1,-1,-1),4,4);
         }
-        painter.setPen(QPen(QColor(hovered||pressed?"#245b51":"#526f66"),1.3,Qt::SolidLine,Qt::RoundCap));
+        painter.setPen(QPen(studioColor(hovered||pressed?0x245b51:0x526f66),1.3,Qt::SolidLine,Qt::RoundCap));
         const auto center=bounds.center();
         painter.drawLine(center+QPointF(-3.5,-3.5),center+QPointF(3.5,3.5));
         painter.drawLine(center+QPointF(-3.5,3.5),center+QPointF(3.5,-3.5));
@@ -53,7 +54,7 @@ DocumentWorkspace::DocumentWorkspace(bool persistent):tabs_(new QTabBar),pages_(
     setWindowTitle("FreeShip 26");setStudioWindowIcon(this,"brand");enableStudioMinimizeCaption(this);
     tabs_->setObjectName("DocumentTabs");tabs_->setExpanding(false);tabs_->setDrawBase(false);
     tabs_->setElideMode(Qt::ElideMiddle);tabs_->setUsesScrollButtons(true);tabs_->setFocusPolicy(Qt::NoFocus);
-    tabs_->setStyleSheet(QStringLiteral(
+    setStudioStyle(tabs_,QStringLiteral(
         "QTabBar#DocumentTabs::tab {background:transparent;color:#38574d;"
         "border:1px solid transparent;border-radius:6px;margin:2px 3px 2px 0;"
         "padding:2px 7px 2px 10px;min-height:20px;}"

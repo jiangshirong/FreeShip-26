@@ -1,4 +1,5 @@
 #include "app/ui_language.h"
+#include "app/studio_theme.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "calculation_plot.h"
 #include "message_style.h"
@@ -366,7 +367,7 @@ CalculationPlot::CalculationPlot(QWidget* parent):QWidget(parent){
     setProperty("performance_chart",true);auto* root=new QVBoxLayout(this);root->setContentsMargins(0,0,0,0);
     content_=new QBoxLayout(QBoxLayout::TopToBottom);root->addLayout(content_,1);
     legend_=new QScrollArea;legend_->setFrameShape(QFrame::NoFrame);legend_->setWidgetResizable(true);legend_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);content_->addWidget(legend_);
-    legend_->setStyleSheet("QToolButton {color:#7b8582;background:transparent;border:1px solid transparent;border-radius:2px;padding:3px;} QToolButton:checked {color:#173b37;background:#eff6f3;border-color:#d6e3de;} QToolButton:hover {background:#e7f2fc;border-color:#abd5f5;}");
+    setStudioStyle(legend_,"QToolButton {color:#7b8582;background:transparent;border:1px solid transparent;border-radius:2px;padding:3px;} QToolButton:checked {color:#173b37;background:#eff6f3;border-color:#d6e3de;} QToolButton:hover {background:#e7f2fc;border-color:#abd5f5;}");
     auto* plotScroll=new QScrollArea;plotScroll->setFrameShape(QFrame::NoFrame);plotScroll->setWidgetResizable(true);plotScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     canvas_=new CalculationCanvas(this);canvas_->setObjectName("CalculationCanvas");plotScroll->setWidget(canvas_);content_->addWidget(plotScroll,1);
 }

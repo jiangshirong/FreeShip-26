@@ -128,6 +128,7 @@ public:
     }
     std::function<void(std::shared_ptr<const fs::ModelSnapshot>)> onBatchHistoryPreview;
     std::function<void()> onUpdated;
+    std::function<bool()> drawingOnDemand;
     std::function<void(std::shared_ptr<const fs::ModelSnapshot>)> onFirstFrame;
     std::function<void()> onStateChanged;
     std::function<void(const QString&)> onCompleted;
@@ -219,6 +220,7 @@ private:
     bool busy_ = false, healthy_ = false, canUndo_ = false, canRedo_ = false;
     bool modified_ = false, stopping_ = false;
     bool previewEnabled_ = false;
+    bool previewWritable_ = false;
     // One previous verified display for immediate batch undo/redo. The new
     // publication must independently match its model, scene and geometry digests.
     std::shared_ptr<const fs::ModelSnapshot> batchHistoryModel_;

@@ -125,8 +125,9 @@ PreparedSnapshot prepareSnapshot(const QJsonObject& response,const QJsonObject& 
         return std::make_shared<Scene>(Scene::load(sceneFile));
     };
     std::future<std::shared_ptr<const Scene>> drawingJob;
-    const bool pointEdit=method_=="move_point"||method_=="move_points"||response["point_placement"]==true;
-    const bool parallel=allowParallel&&pointEdit&&QThread::idealThreadCount()>=4&&QFileInfo(modelFile).size()>=2*1024*1024;
+    const bool interactiveEdit=method_=="move_point"||method_=="move_points"||
+        method_=="advanced"||method_=="update_project"||response["point_placement"]==true;
+    const bool parallel=allowParallel&&interactiveEdit&&QThread::idealThreadCount()>=4&&QFileInfo(modelFile).size()>=2*1024*1024;
     if(parallel&&!deferred)drawingJob=std::async(std::launch::async,readDrawing);
     const bool metadata=model_ && !model_->sourceDigest().isEmpty() && response["metadata_reused"]==true &&
         response["metadata_base_sha256"].toString().toLatin1()==model_->sourceDigest() && response["metadata_patch"].isObject();
@@ -182,7 +183,7 @@ PreparedSnapshot prepareSnapshot(const QJsonObject& response,const QJsonObject& 
         error("剖面线结果校验失败。");
     const auto [surfaceData,surfaceHash]=surfaceJob.valid()?surfaceJob.get():readSurface();
     std::optional<fs::SnapshotSurface> decodedSurface;
-    if(!nextModel&&pointEdit&&surfaceData.size()>=1024*1024&&surfaceData.size()<=64LL*1024*1024&&
+    if(!nextModel&&interactiveEdit&&surfaceData.size()>=1024*1024&&surfaceData.size()<=64LL*1024*1024&&
        surfaceHash!=surfaceDigest_){
         // The worker's surface and the snapshot carry the same large arrays.
         // Reuse the decode only after matching the actual serialized arrays.
@@ -766,10 +767,11 @@ bool ModelSession::save(const QString& destination,const QJsonObject& calculatio
         QJsonObject fields;
         pendingSavedCalculators_=calculationDrafts.keys();
         if(!calculationDrafts.isEmpty())fields["calculation_drafts"]=calculationDrafts;
-        // An untouched file is still copied byte for byte, including its JPEG.
+        // Preserve existing previews on unchanged copies. Backfill missing ones on save.
         lastSavePreviewMs_=0;
-        if((modified_||!calculationDrafts.isEmpty())&&previewEnabled_&&makeSavePreview){
+        if(previewWritable_&&(!previewEnabled_||modified_||!calculationDrafts.isEmpty())&&makeSavePreview){
             QElapsedTimer timer;timer.start();fields["preview_jpeg"]=QString::fromLatin1(makeSavePreview(model_).toBase64());
+            fields["enable_preview"]=true;
             lastSavePreviewMs_=timer.nsecsElapsed()/1e6;
         }
         return currentRequest("save",fields);
@@ -818,7 +820,9 @@ bool ModelSession::request(const QString& method, QJsonObject fields) {
         fields.insert("output", outputDir_);
         fields.insert("native_linesplan", true);
         fields.insert("first_frame",method=="load"&&!model_&&!property("disable_first_frame").toBool()&&!property("startup_cache_candidate").toBool());
-        fields.insert("defer_drawing",method=="load"&&!model_&&property("defer_startup_drawing").toBool());
+        const bool deferLoad=method=="load"&&!model_&&property("defer_startup_drawing").toBool();
+        const bool drawingMayWait=method!="load"&&method!="snapshot"&&drawingOnDemand&&drawingOnDemand();
+        fields.insert("defer_drawing",deferLoad||drawingMayWait);
         if(method=="move_points"&&QThread::idealThreadCount()>=4&&QFileInfo(modelPath_).size()>=2*1024*1024)
             fields["prepare_point_publication"]=true;
         if(!linesCacheRoot_.isNull())fields["lines_cache_root"]=linesCacheRoot_;
@@ -909,6 +913,7 @@ void ModelSession::readState(const QJsonObject& response) {
     canRedo_ = response.value("can_redo").toBool();
     modified_ = response.value("modified").toBool();
     previewEnabled_ = response.value("preview_enabled").toBool();
+    previewWritable_ = response.value("preview_writable").toBool();
     if(response["calculation_cache_revision"].isDouble())calculationCacheRevision_=quint64(response["calculation_cache_revision"].toDouble());
 }
 
@@ -1049,7 +1054,9 @@ void ModelSession::receive(const QJsonObject& response) {
         // If even one file is unavailable, wait for the authoritative reply.
         try{
             QJsonObject paths;
-            for(const auto* key:{"model","scene","dxf","sections","surface","native_report"})paths[key]=artifact(response,key);
+            for(const auto* key:{"model","scene","dxf","sections","surface","native_report"})
+                if(!response["drawing_deferred"].toBool()||(QByteArray(key)!="scene"&&QByteArray(key)!="dxf"))
+                    paths[key]=artifact(response,key);
             auto pending=std::make_shared<PendingMoveUndo>();
             pending->prepare(this,pending,response,paths);
             if(pending->candidateRevision)pendingMoveUndo_=std::move(pending);
@@ -1264,7 +1271,8 @@ void ModelSession::receive(const QJsonObject& response) {
         finish("save");
         return;
     }
-    if(method_=="move_point"||method_=="move_points"||(method_=="topology"&&response["point_placement"]==true)||method_=="manage_layers"||method_=="update_layer"||method_=="load"||method_=="snapshot"||method_=="sections"||method_=="undo"||method_=="redo"){
+    if(method_=="move_point"||method_=="move_points"||(method_=="topology"&&response["point_placement"]==true)||method_=="manage_layers"||method_=="update_layer"||method_=="load"||method_=="snapshot"||method_=="sections"||method_=="undo"||method_=="redo"||method_=="update_project"||method_=="advanced"||
+       response["drawing_deferred"].toBool()){
         QJsonObject paths;for(const char* key:{"model","scene","dxf","sections","surface","native_report"})
             if(!response["drawing_deferred"].toBool()||(QByteArray(key)!="scene"&&QByteArray(key)!="dxf"))paths[key]=artifact(response,key);
         if(method_=="move_points"&&undoAfterMove_&&response["document_engine"]=="cpp-document"&&

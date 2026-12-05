@@ -1,3 +1,4 @@
+#include "studio_question.h"
 #include "app/ui_language.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Existing view-local Background image operations, backed by one document.
@@ -21,9 +22,9 @@
 #include <QVBoxLayout>
 namespace {
 void buttons(QDialog& dialog,QVBoxLayout& layout){
-    auto* b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    b->button(QDialogButtonBox::Ok)->setText(uiText("确定"));b->button(QDialogButtonBox::Cancel)->setText(uiText("取消"));
-    QObject::connect(b,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);QObject::connect(b,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout.addWidget(b);
+    auto* b=new QDialogButtonBox(QDialogButtonBox::Ok);
+    b->button(QDialogButtonBox::Ok)->setText(uiText("确定"));
+    QObject::connect(b,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);layout.addWidget(b);
 }
 }
 void MainWindow::backgroundAction(HullView* view,const QString& operation,QPointF position){
@@ -31,10 +32,10 @@ void MainWindow::backgroundAction(HullView* view,const QString& operation,QPoint
     const auto original=session_.model();const auto* image=view->background();
     auto current=[&]{return session_.model()==original&&!session_.busy();};
     auto confirm=[&](const QString& message){
-        QMessageBox dialog(QMessageBox::Question,uiText("背景影像"),message,QMessageBox::Yes|QMessageBox::No,this);
-        dialog.setProperty("background_operation",operation);dialog.setDefaultButton(QMessageBox::No);
-        dialog.button(QMessageBox::Yes)->setText(uiText("确认"));dialog.button(QMessageBox::No)->setText(uiText("取消"));
-        return runStudioDialog(dialog)==QMessageBox::Yes&&current();
+        StudioQuestion dialog(uiText("背景影像"),message,this);
+        dialog.setProperty("background_operation",operation);
+        dialog.addChoice(uiText("确认"));
+        return runStudioDialog(dialog)==QDialog::Accepted&&current();
     };
     if(operation=="import"){
         if(image&&!confirm(uiText("当前视图已有背景图片，是否替换？")))return;

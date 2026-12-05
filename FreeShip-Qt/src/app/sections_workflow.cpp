@@ -1,4 +1,5 @@
 // Hidden tests of production actions; no desktop input or user files.
+#include "studio_question.h"
 #include "studio_ui.h"
 #include "main_window.h"
 #include "section_dialog.h"
@@ -70,13 +71,14 @@ void MainWindow::sectionsStep(const QString& method){
                 }
                 if(values.contains("name"))for(auto* field:dialog->findChildren<QLineEdit*>())if(!qobject_cast<QDoubleSpinBox*>(field->parent()))field->setText(values["name"].toString());
                 if(values.contains("layer"))for(auto* field:dialog->findChildren<QComboBox*>())field->setCurrentIndex(field->findData(QVariant::fromValue(quint64(values["layer"].toDouble()))));
-                auto* buttons=dialog->findChild<QDialogButtonBox*>();auto* button=buttons?buttons->button(accept?QDialogButtonBox::Ok:QDialogButtonBox::Cancel):nullptr;
-                if(!button&&buttons)button=buttons->button(accept?QDialogButtonBox::Yes:QDialogButtonBox::No);
+                auto* buttons=dialog->findChild<QDialogButtonBox*>();auto* button=buttons?buttons->button(QDialogButtonBox::Ok):nullptr;
                 if(a->property("section_operation")=="clear"){
-                    const auto* yes=buttons?buttons->button(QDialogButtonBox::Yes):nullptr;
-                    workflowCase("clear-confirmation-caption",yes&&yes->text()==uiText("确定"));
+                    auto* question=dynamic_cast<StudioQuestion*>(dialog);
+                    button=question?question->choice(QDialog::Accepted):nullptr;
+                    workflowCase("clear-confirmation-caption",button&&button->text()==uiText("确定"));
                     dialog->grab().save(workflowOutput_+"/section-clear-confirmation.png");
                 }
+                if(!accept){handled=dialog->close();return;}
                 if(!button){error="Missing button role";dialog->reject();return;}handled=true;button->click();
             });
             timer.start(0);if constexpr(std::is_same_v<QAction,std::remove_pointer_t<decltype(a)>>)a->trigger();else a->click();if(!handled||!error.isEmpty())throw std::runtime_error(error.isEmpty()?"Dialog was not handled":error.toStdString());

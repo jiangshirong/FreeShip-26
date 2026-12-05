@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "comparison_parameters.h"
+#include "spreadsheet_transfer.h"
 #include "document/hydrostatics.h"
 #include "ui_language.h"
 #include "studio_ui.h"
 #include "studio_table.h"
 #include "solve_status_table.h"
 #include "table_number.h"
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
@@ -52,7 +54,7 @@ struct ComparisonParameters::Solvers {
 
 ComparisonParameters::ComparisonParameters(QString currentName,double designDraftM,QWidget* parent):QWidget(parent){
     auto* layout=new QVBoxLayout(this);auto* fields=new QGridLayout;layout->addLayout(fields);
-    mode_=new QComboBox;mode_->setObjectName("ComparisonMode");
+    mode_=new StudioOptionButtons;mode_->setObjectName("ComparisonMode");
     addUiItem(mode_,"固定吃水");addUiItem(mode_,"固定装载");
     fields->addWidget(mode_,0,0,1,2);
     auto field=[&](const char* key,const char* label,const char* unit,int row,int col,double min,double max,double value){
@@ -160,6 +162,7 @@ void ComparisonParameters::calculate(){
                 auto* cell=new QTableWidgetItem;
                 if(v.isDouble() && std::isfinite(v.toDouble())){
                     cell->setText(tableNumber::display(v.toDouble()));cell->setData(Qt::UserRole,v.toDouble());
+                    cell->setData(spreadsheet::ValueRole,v.toDouble());
                     if(row>0&&baseline.isDouble()){
                         const double difference=baseline.toDouble()-v.toDouble();
                         cell->setToolTip(QString::fromUtf8(uiText("差值（当前 − 参考）"))+QStringLiteral("  ")+

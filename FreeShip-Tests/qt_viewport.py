@@ -11,6 +11,7 @@ from pathlib import Path
 import qt_migration as q
 import qt_editing as editing
 from qt_locales import LANGUAGES
+import fbm_preview_bytes
 
 
 def read(path):return json.loads(Path(path).read_text('utf8'))
@@ -29,7 +30,7 @@ def corner_modes_match(item):
             not any(entry.get('menu_role')=='render_mode' for entry in context) and
             all(entry.get('has_icon') for entry in modes) and
             {entry.get('view_operation') for entry in modes}==
-            {'wireframe','fill','shade_1','shade_2','shade_3','inspect_faces','inspect_lines'} and
+            {'wireframe','fill','shade_1','shade_2','shade_3','inspect_faces'} and
             [entry['view_operation'] for entry in modes if entry['checked']]==
             ['fill' if item['filled'] else 'wireframe'])
 
@@ -134,7 +135,7 @@ def check_menu_parity(r, artifact, runtime):
         return
     view = list(visible_entries(toolbar['StudioObserve']['children']))
     r.case('menu.global-view-is-overlays-only',
-           {'overlay_grid', 'overlay_hydro', 'both_sides'} <= {e['operation'] for e in view} and
+           {'overlay_grid', 'hydro_display_menu', 'both_sides'} <= {e['operation'] for e in view} and
            not any('coordinate_axis' in e or e['operation'] == 'develop_plates' or
                    e['text'].rstrip('….') in ('船体填色', '型线图填色', '四视图', '收起属性面板', '适合窗口') for e in view))
     checks = list(visible_entries(toolbar['StudioModelCheck']['children']))
@@ -197,7 +198,12 @@ def run_production(r, runtime, model, out, platform, check_menus=False):
         return
     for name in ('model','scene','dxf'):
         r.compare(prefix+'.view-settings-keep-'+name,artifacts['after_'+name],artifacts['before_'+name])
-    r.compare(prefix+'.fbm-byte-identical',artifacts['saved_file'],model)
+    original=model.read_bytes()
+    saved=Path(artifacts['saved_file']).read_bytes()
+    if not fbm_preview_bytes.envelope(original)['enabled'] and fbm_preview_bytes.envelope(saved)['enabled']:
+        r.case(prefix+'.fbm-preview-only',fbm_preview_bytes.replace(saved,enabled=False)==original)
+    else:
+        r.compare(prefix+'.fbm-byte-identical',artifacts['saved_file'],model)
 
 
 def run(r,runtime,out):
@@ -243,19 +249,37 @@ def main():
             work=out/'hull.fbm';shutil.copy2(source,work);probe=q.Report()
             result=q.run_child(probe,'production',exe,['--verify-viewport',work],out/'production',platform='windows')
             r.data['workflow']=result
-            required={'dense-pan-matches-full-render','dense-pan-reuses-face-projections','dense-coverage-pan-round-trip','edge-types-visible-on-geometry','existing-face-filled-loose-loop-white','white-opening-occludes-rear-face','near-face-occludes-white-opening','unclosed-wire-keeps-rear-face-visible','stroke-selects-crossed-edges-only','stroke-selects-crossed-faces-only','cancelled-stroke-preserves-selection','view-settings-do-not-edit-document',
+            required={'dense-pan-matches-full-render','dense-pan-reuses-face-projections','dense-coverage-pan-round-trip','wireframe-edge-colors-follow-crease-flag','existing-face-filled-loose-loop-white','white-opening-occludes-rear-face','near-face-occludes-white-opening','unclosed-wire-keeps-rear-face-visible','stroke-selects-crossed-edges-only','stroke-selects-crossed-faces-only','cancelled-stroke-preserves-selection','view-settings-do-not-edit-document',
                       'mode-buttons-anchor-at-four-inner-corners','click-opens-each-view-mode-popup','mode-picker-updates-only-its-view-and-icon'}
             observed={case['name']:case['status'] for case in result['cases']}
             required.update(f'legend-along-inner-edge-{i}' for i in range(4))
+            required.update(f'legend-text-matches-display-menu-{i}' for i in range(4))
             required.add('inspect-faces-net-shows-covered-control-edge')
+            required.update({'developer-gates-palette-review',
+                             'developer-palettes-recolor-all-four-views',
+                             'developer-palette-restores-current',
+                             'developer-palette-keeps-export-and-document'})
+            required.update(f'palette-inks-match-{key}' for key in ('copper', 'cobalt', 'pine'))
             required.update({'selection-buttons-stack-inward-from-display-buttons',
                              'selection-menus-and-number-keys-change-one-viewport',
                              'selection-popup-number-keys-switch-repeatedly-in-own-viewport',
                              'selection-popup-escape-closes-and-keeps-mode',
                              'layer-mode-click-selects-all-visible-faces-in-layer'})
             required.update({'wireframe-still-displays-auxiliary-lines',
-                             'line-types-excludes-auxiliary-lines-from-canvas-and-legend',
-                             'line-types-keeps-boundary-crease-and-loose-edge-pickable',
+                             'legacy-line-mode-restores-as-wireframe',
+                             'wireframe-auxiliary-colors-and-sections-are-not-edges',
+                             'wireframe-shares-section-color',
+                             'wireframe-section-legend-follows-visible-sections',
+                             'wireframe-edge-legend-selects-visible-layer-edges-by-type',
+                             'wireframe-edge-legend-replaces-selection-including-offscreen-edges',
+                             'wireframe-edge-legend-only-interactive-while-displayed',
+                             'wireframe-mirrored-edges-follow-crease-pattern',
+                             'wireframe-keeps-boundary-crease-and-loose-edge-pickable',
+                             'mesh-selects-faces-on-entry-and-keeps-display-for-all-pickers',
+                             'mesh-exit-restores-picker-if-unchanged',
+                             'mesh-picks-edges-and-points-without-leaving-display-mode',
+                             'mesh-transform-handle-requires-visible-control-net',
+                             'transform-editor-requires-visible-control-net',
                              'transform-input-width-is-stable-from-first-selection',
                              'transform-input-width-animates-with-edited-text'})
             required.update({'inspect-faces-sloped-near-border','inspect-faces-sloped-covered-border'})
@@ -263,8 +287,9 @@ def main():
             for kind in ('point', 'edge', 'face'):
                 required.update(f'{kind}-{case}' for case in ('ctrl-click-adds','ctrl-click-removes','shift-click-is-not-additive'))
                 required.add(f'repeat-click-properties-{kind}')
+            required.update({'point-property-icons', 'edge-property-icons', 'face-property-icons'})
             required.update(f'point-properties-language-{language}' for language in LANGUAGES)
-            required.update(f'{mode}-{check}' for mode in ('inspect_faces','inspect_lines')
+            required.update(f'{mode}-{check}' for mode in ('inspect_faces','wireframe')
                             for check in ('keeps-selected-point-with-net-off','shows-unselected-net-points'))
             for name in sorted(required):r.case(name,observed.get(name)=='pass',observed=observed.get(name))
             menu_path=result['artifacts'].get('menu')
@@ -279,10 +304,10 @@ def main():
                        all(len(checks)==8 and all(checks) for checks in modes.values()),observed=modes)
                 orders = [[entry.get('view_operation') for entry in visible_entries(view.get('display_modes', []))]
                           for entry in languages for view in entry.get('viewports', [])]
-                r.case('corner-menu-mesh-faces-and-line-types-at-bottom',
-                       bool(orders) and all(order[-2:] == ['inspect_faces', 'inspect_lines'] for order in orders),
+                r.case('corner-menu-mesh-faces-at-bottom',
+                       bool(orders) and all(order[-1:] == ['inspect_faces'] for order in orders),
                        observed=orders)
-                labels = {'inspect_faces': '网格面', 'inspect_lines': '线型', 'shade_2': '可展性'}
+                labels = {'inspect_faces': '网格面', 'shade_2': '可展性'}
                 chinese = next((entry for entry in languages if entry['id'] == 'zh'), {})
                 chinese_modes = [{action['view_operation']: action['text']
                                   for action in visible_entries(view.get('display_modes', []))

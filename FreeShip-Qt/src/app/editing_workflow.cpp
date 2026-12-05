@@ -7,6 +7,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QInputMethodEvent>
 #include <QLineEdit>
 #include <QKeyEvent>
 #include <QPlainTextEdit>
@@ -98,7 +99,7 @@ void MainWindow::editingStep(const QString& method) {
             const double values[]{expected.x,expected.y,expected.z};int count=0;
             for(auto* f:pointPopup_->findChildren<QDoubleSpinBox*>()){
                 const int index=f->property("point_popup_axis").toInt();
-                if(index<0||index>2||std::abs(values[index]-f->value())>1e-9||f->isEnabled()==session_.busy())return false;
+                if(index<0||index>2||std::abs(values[index]-f->value())>1e-9||f->isReadOnly()!=session_.busy())return false;
                 ++count;
             }
             return count==3;
@@ -134,8 +135,9 @@ void MainWindow::editingStep(const QString& method) {
             QApplication::setActiveWindow(this);
             view->setFocus(Qt::MouseFocusReason);
             for(auto* canvas:views_)canvas->finishPresentation();
-            if(!view->selectDisplayMode(rotate?"inspect_faces":"inspect_lines"))
-                throw std::runtime_error("Inspection view unavailable");
+            if(!view->selectDisplayMode(rotate?"inspect_faces":"wireframe"))
+                throw std::runtime_error("Display mode unavailable");
+            if(!rotate)view->setSelectionKind(HullEntity::Edge);
             const auto actions=findChildren<QAction*>();
             const auto wanted=midship?"gizmo_rotate_midship":rotate?"gizmo_rotate":"gizmo_scale";
             const auto tool=std::find_if(actions.cbegin(),actions.cend(),[&](auto* action){
@@ -268,7 +270,9 @@ void MainWindow::editingStep(const QString& method) {
                     QApplication::sendEvent(&preview,&cancel);
                 };
                 checkLegend("inspect_faces",faceId,530,"faces");
-                checkLegend("inspect_lines",edgeId,220,"wrapped-lines");
+                preview.selectDisplayMode("wireframe");
+                preview.setSelectionKind(HullEntity::Edge);
+                checkLegend("wireframe",edgeId,220,"wrapped-lines");
             }
             auto *view=views_[3];view->setControlNetVisible(true);view->setFillVisible(false);
             const fs::ControlPoint *seed=nullptr;
@@ -478,10 +482,31 @@ void MainWindow::editingStep(const QString& method) {
             auto* name=pointPopup_->findChild<QLineEdit*>("PointName");
             if(!name||!name->isVisible())throw std::runtime_error("Cannot edit point name inline");
             auto* type=pointPopup_->findChild<QComboBox*>();if(!type||!type->isEnabled())throw std::runtime_error("Point type not editable");
-            type->setCurrentIndex((type->currentIndex()+1)%4);name->setText(QStringLiteral("左舷艏部・甲板 🚢"));workflowStage_=95;
-            QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);QApplication::sendEvent(name,&enter);break;}
+            workflowCase("point-properties-has-no-confirm-button",pointPopup_->findChildren<QPushButton*>().isEmpty());
+            type->setCurrentIndex((type->currentIndex()+1)%4);
+            type->activated(type->currentIndex());
+            name->selectAll();
+            QInputMethodEvent input;
+            input.setCommitString(QStringLiteral("左舷艏部・甲板 🚢"));
+            workflowStage_=95;
+            QApplication::sendEvent(name,&input);break;}
         case 95:{workflowCase("inline-unicode-rename",model->point(editingMoves_.first().id)->name==QStringLiteral("左舷艏部・甲板 🚢"));
             const auto id=editingMoves_.first().id;workflowCase("inline-type-change",model->point(id)->vertexType==(editingOriginal_->point(id)->vertexType+1)%4);
+            workflowStage_=120;
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_Z,Qt::ControlModifier);
+            QApplication::sendEvent(pointPopup_->findChild<QLineEdit*>("PointName"),&key);
+            if(!session_.busy())throw std::runtime_error("Point property undo did not start");
+            break;}
+        case 120:{
+            const auto id=editingMoves_.first().id;
+            const auto* point=model->point(id);const auto* before=editingOriginal_->point(id);
+            workflowCase("point-properties-ctrl-z-restores-name-and-type",point&&before&&
+                         point->name==before->name&&point->vertexType==before->vertexType);
+            redo_->trigger();break;}
+        case 121:{
+            const auto id=editingMoves_.first().id;
+            workflowCase("point-properties-redo",model->point(id)->name==QStringLiteral("左舷艏部・甲板 🚢")&&
+                         model->point(id)->vertexType==(editingOriginal_->point(id)->vertexType+1)%4);
             workflowStage_=93;
             beginPointPlacement();HullView *body=nullptr;for(auto *canvas:views_)if(canvas->projection()==HullProjection::Body)body=canvas;
             for(auto pos:{fs::Vec3{0,-.64,1.25},fs::Vec3{0,.83,1.55}}){auto px=body->project(pos);
@@ -500,8 +525,9 @@ void MainWindow::editingStep(const QString& method) {
             }
             workflowCase("redundant-point-actions-removed",clean&&placePoint_&&placePoint_->isEnabled());
             if(!pointPopup_||!pointPopup_->isVisible()||pointPopup_->pointId()!=model->points.last().id)throw std::runtime_error("Missing placed-point coordinate editor");
+            workflowStage_=96;
             for(auto* spin:pointPopup_->findChildren<QDoubleSpinBox*>())if(spin->isVisible()&&spin->property("point_popup_axis").toInt()==1)spin->setValue(2.25);
-            pointPopup_->findChild<QPushButton*>()->click();workflowStage_=96;break;}
+            break;}
         case 96:{
             workflowCase("placed-point-accepts-exact-inline-coordinate",model->points.last().position.y==2.25&&model->points.last().position.x==0&&model->points.size()==editingOriginal_->points.size()+2);
             beginPointPlacement();

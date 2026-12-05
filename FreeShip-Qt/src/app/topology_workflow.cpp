@@ -1,3 +1,4 @@
+#include "studio_question.h"
 #include "main_window.h"
 #include "studio_ui.h"
 #include <QAction>
@@ -35,8 +36,9 @@ void MainWindow::topologyStep(const QString& method){
                 if(!dialog){error="Production modal dialog not found";return;}
                 if(!dialog->testAttribute(Qt::WA_DontShowOnScreen)){error="Verification dialog is not private";dialog->reject();return;}
                 auto* buttons=dialog->findChild<QDialogButtonBox*>();
-                auto* button=buttons?buttons->button(accept?QDialogButtonBox::Ok:QDialogButtonBox::Cancel):nullptr;
-                if(!button && buttons)button=buttons->button(accept?QDialogButtonBox::Yes:QDialogButtonBox::No);
+                if(!accept){handled=dialog->close();return;}
+                auto* button=buttons?buttons->button(QDialogButtonBox::Ok):nullptr;
+                if(auto* question=dynamic_cast<StudioQuestion*>(dialog))button=question->choice(QDialog::Accepted);
                 if(button){handled=true;button->click();}else {error="Missing dialog button role";dialog->reject();}
             });
             timer.start(0);action->trigger();timer.stop();

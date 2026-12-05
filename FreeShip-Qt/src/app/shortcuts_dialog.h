@@ -1,5 +1,6 @@
 #pragma once
 #include "studio_ui.h"
+#include "app/studio_theme.h"
 #include "ui_language.h"
 #include "studio_read_ui.h"
 #include <QAction>
@@ -32,7 +33,7 @@ inline QWidget* shortcutScopeIcons(ShortcutScope scope,const QString& descriptio
         label->setProperty("shortcut_scope_icon",icon);
         label->setAccessibleName(caption);
         label->setToolTip(caption);
-        label->setPixmap(studioIcon(icon).pixmap(QSize(20,20),owner->devicePixelRatioF()));
+        setStudioIconPixmap(label,icon,{20,20});
         layout->addWidget(label);
     };
     if (scope == ShortcutScope::Plate || scope == ShortcutScope::Table) {
@@ -58,7 +59,7 @@ inline QWidget* shortcutScopeIcons(ShortcutScope scope,const QString& descriptio
     if(scope==ShortcutScope::CurrentOrLines){
         auto* separator=new QFrame;
         separator->setFixedSize(1,17);
-        separator->setStyleSheet("background:#cbded3");
+        setStudioStyle(separator,"background:#cbded3");
         row->addWidget(separator);
         add(row,"LinesPlan",uiText("型线图"));
     }
@@ -301,7 +302,7 @@ inline bool showShortcutGuide(QWidget* owner,QShortcut* languageShortcut=nullptr
             if(!entry.modifier.isEmpty()){
                 gestureLayout->addWidget(new StudioKeycap(entry.modifier,gestureCell));
                 auto* plus=new QLabel("+",gestureCell);
-                plus->setStyleSheet("color:#688378");gestureLayout->addWidget(plus);
+                setStudioStyle(plus,"color:#688378");gestureLayout->addWidget(plus);
             }
             auto* preview=new ShortcutGesturePreview(entry.gesture,entry.key);
             gestureLayout->addWidget(preview,0,Qt::AlignVCenter);

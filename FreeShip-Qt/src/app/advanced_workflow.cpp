@@ -43,7 +43,8 @@ void MainWindow::advancedStep(const QString&){
                 for(auto it=values.begin();it!=values.end();++it)if(!used.contains(it.key())){error="Parameter not discovered: "+it.key();dialog->reject();return;}
                 workflowArtifacts_[operation+"_fields"]=fields;
                 if(!dialog->grab().save(workflowOutput_+"/views/"+operation+(accept?"":"-cancel")+"-dialog.png")){error="Cannot save dialog evidence";dialog->reject();return;}
-                auto* buttons=dialog->findChild<QDialogButtonBox*>();auto* button=buttons?buttons->button(accept?QDialogButtonBox::Ok:QDialogButtonBox::Cancel):nullptr;
+                if(!accept){handled=dialog->close();return;}
+                auto* buttons=dialog->findChild<QDialogButtonBox*>();auto* button=buttons?buttons->button(QDialogButtonBox::Ok):nullptr;
                 if(!button){error="Missing confirmation role";dialog->reject();return;}handled=true;button->click();
             });
             timer.start(0);matches[0]->trigger();timer.stop();

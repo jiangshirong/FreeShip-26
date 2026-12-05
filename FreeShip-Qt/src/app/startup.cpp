@@ -5,6 +5,7 @@
 #include "studio_ui.h"
 #include "recovery_dialog.h"
 #include "fbm_encoding_dialog.h"
+#include "document/preview_image.h"
 #include <algorithm>
 #include <utility>
 #include <QApplication>
@@ -15,10 +16,38 @@
 #include <QUrl>
 #include <QAction>
 #include <QFileInfo>
+#include <QBuffer>
+#include <QFile>
+#include <QFutureWatcher>
+#include <QImageReader>
+#include <QLabel>
+#include <QListWidget>
 #include <QMenu>
+#include <QPainter>
+#include <QPromise>
+#include <QScreen>
 #include <QStatusBar>
+#include <QThreadPool>
 #include <QTimer>
+#include <QVBoxLayout>
 namespace {
+QImage recentThumbnail(const QString& path){
+    if(QFileInfo(path).suffix().compare("fbm",Qt::CaseInsensitive)!=0)return {};
+    QFile file(path);
+    if(!file.open(QIODevice::ReadOnly))return {};
+    // The preview precedes the control mesh. Bound reads even for large models.
+    const auto jpeg=fs::document::previewJpegFromFbmPrefix(file.read(4*1024*1024));
+    if(jpeg.isEmpty())return {};
+    QBuffer buffer;
+    buffer.setData(jpeg);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer,"JPEG");
+    const auto size=reader.size();
+    if(size.isEmpty()||qint64(size.width())*size.height()>4*1024*1024)return {};
+    reader.setScaledSize(size.scaled(400,300,Qt::KeepAspectRatio));
+    return reader.read();
+}
+
 QStringList droppedModels(const QMimeData* mime){
     QStringList paths;
     for(const auto& url:mime->urls()){
@@ -39,8 +68,11 @@ QList<MainWindow*> MainWindow::documentWindows(){
 }
 MainWindow* MainWindow::windowForFile(const QString& path) const {
     const QFileInfo target(path);
-    for(auto* w:documentWindows())for(const auto& p:{w->session_.sourcePath(),w->session_.pendingFilePath()})
-        if(!p.isEmpty() && QFileInfo(p)==target)return w;
+    for(auto* w:documentWindows()){
+        const auto scanning=w->encodingDialog_?w->encodingDialog_->property("fbm_path").toString():QString{};
+        for(const auto& p:{w->session_.sourcePath(),w->session_.pendingFilePath(),scanning})
+            if(!p.isEmpty()&&QFileInfo(p)==target)return w;
+    }
     return nullptr;
 }
 void MainWindow::activateDocument(){
@@ -60,37 +92,54 @@ void MainWindow::openDocument(const QString& path){
     if(path.isEmpty())return;
     if(auto* w=windowForFile(path)){
         w->activateDocument();
+        if(w->encodingDialog_&&w->encodingDialog_->isVisible()&&
+           QFileInfo(w->encodingDialog_->property("fbm_path").toString())==QFileInfo(path)){
+            w->encodingDialog_->raise();
+            w->encodingDialog_->activateWindow();
+        }
+        return;
+    }
+    if(encodingDialog_){
+        if(!deferredModelOpens_.contains(path))deferredModelOpens_.append(path);
         return;
     }
     if(QFileInfo(path).suffix().compare("fbm",Qt::CaseInsensitive)!=0){
         destinationWindow()->openModel(path);
         return;
     }
-    if(encodingDialog_){
-        const auto shown=encodingDialog_->property("fbm_path").toString();
-        if(QFileInfo(shown)==QFileInfo(path)){
-            encodingDialog_->raise();encodingDialog_->activateWindow();
-        }else if(!deferredModelOpens_.contains(path))deferredModelOpens_.append(path);
+    const auto remembered=fileHistory_?fileHistory_->read().encodingFor(path):QString{};
+    if(!remembered.isEmpty()){
+        destinationWindow()->session_.load(path,remembered);
         return;
     }
-    FbmEncodingDialog dialog(path,this);
-    encodingDialog_=&dialog;
-    const auto result=runStudioDialog(dialog);
-    encodingDialog_.clear();
-    if(result==QDialog::Accepted&&!dialog.encoding().isEmpty()&&!documentClosed_){
-        if(auto* already=windowForFile(path))already->activateDocument();
-        else destinationWindow()->session_.load(path,dialog.encoding(),&dialog.version());
-    }
-    if(!deferredModelOpens_.isEmpty()&&!documentClosed_){
+
+    auto* dialog=new FbmEncodingDialog(path,this);
+    encodingDialog_=dialog;
+    updateDocumentTitle();
+    dialog->onScanned=[this,dialog,path]{
+        QPointer<MainWindow> owner=this;
+        QPointer<FbmEncodingDialog> guard=dialog;
+        auto encoding=dialog->automaticEncoding();
+        if(!documentClosed_&&encoding.isEmpty()&&runStudioDialog(*dialog)==QDialog::Accepted&&guard)
+            encoding=guard->encoding();
+        if(!owner||!guard)return;
+        const auto version=guard->version();
+        encodingDialog_.clear();
+        guard->deleteLater();
+        if(documentClosed_)return;
+        if(!encoding.isEmpty()){
+            if(auto* already=windowForFile(path))already->activateDocument();
+            else destinationWindow()->session_.load(path,encoding,&version);
+        }
+        updateDocumentTitle();
         const auto paths=std::exchange(deferredModelOpens_,{});
-        QTimer::singleShot(0,this,[this,paths]{
-            QPointer<MainWindow> owner=this;
+        if(!paths.isEmpty())QTimer::singleShot(0,this,[owner,paths]{
             for(const auto& path:paths){
                 if(!owner||owner->documentClosed_)break;
                 owner->openDocument(path);
             }
         });
-    }
+    };
 }
 void MainWindow::dragEnterEvent(QDragEnterEvent* e){
     if(e->possibleActions().testFlag(Qt::CopyAction)&&!droppedModels(e->mimeData()).isEmpty()){e->setDropAction(Qt::CopyAction);e->accept();}else e->ignore();
@@ -116,21 +165,95 @@ void MainWindow::installWindowMenu(QMenu* file){
             connect(action,&QAction::triggered,w,&MainWindow::activateDocument);}
     });
 }
-void MainWindow::refreshRecentFiles(){
-    recentMenu_->clear();const auto state=fileHistory_?fileHistory_->read():RecentFiles{};
-    for(const auto& path:state.paths){
-        auto label=path;label.replace('&',"&&");
-        auto* action=recentMenu_->addAction(label);action->setData(path);action->setProperty("file_operation","recent");
-        connect(action,&QAction::triggered,this,[this,path]{openDocument(path);});
+void MainWindow::openRecentFiles(){
+    if(recentWindow_&&recentWindow_->isVisible()){
+        recentWindow_->raise();
+        recentWindow_->activateWindow();
+        return;
     }
-    if(state.paths.isEmpty()){auto* empty=recentMenu_->addAction(uiText("暂无最近打开的文件"));empty->setEnabled(false);}
+    auto* dialog=new QDialog(this);
+    recentWindow_=dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("RecentModelsWindow");
+    dialog->setWindowTitle(uiText("最近打开"));
+    setStudioWindowIcon(dialog,"History");
+    auto* layout=new QVBoxLayout(dialog);
+    const auto state=fileHistory_?fileHistory_->read():RecentFiles{};
+    if(state.paths.isEmpty()){
+        auto* empty=new QLabel(uiText("暂无最近打开的文件"),dialog);
+        empty->setAlignment(Qt::AlignCenter);
+        layout->addWidget(empty);
+        dialog->resize(500,220);
+        showStudioDialog(*dialog);
+        return;
+    }
+    auto* list=new QListWidget(dialog);
+    list->setObjectName("RecentModels");
+    list->setAccessibleName(uiText("最近打开"));
+    list->setViewMode(QListView::IconMode);
+    list->setMovement(QListView::Static);
+    list->setResizeMode(QListView::Adjust);
+    list->setUniformItemSizes(true);
+    list->setIconSize(QSize(200,150));
+    const QSize cardSize(228,188);
+    list->setGridSize(cardSize);
+    list->setTextElideMode(Qt::ElideMiddle);
+    list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    layout->addWidget(list);
+    // Leave room for four columns, four rows, and the list's margins.
+    const QSize preferred(cardSize.width()*4+80,cardSize.height()*4+40);
+    const auto* screen=this->screen();
+    dialog->resize(screen?preferred.boundedTo(screen->availableGeometry().size()-QSize(32,48)):preferred);
+    QPixmap emptyPreview(400,300);
+    emptyPreview.fill(list->palette().color(QPalette::AlternateBase));
+    {
+        QPainter painter(&emptyPreview);
+        studioIcon("OpenFile").paint(&painter,QRect(164,114,72,72));
+    }
+    const QIcon placeholder(emptyPreview);
+    for(const auto& path:state.paths){
+        const QFileInfo file(path);
+        auto* item=new QListWidgetItem(placeholder,file.fileName(),list);
+        item->setData(Qt::UserRole,path);
+        item->setSizeHint(QSize(214,176));
+        item->setToolTip("<qt>"+path.toHtmlEscaped()+"</qt>");
+        if(!file.isFile()){
+            item->setFlags(item->flags()&~Qt::ItemIsEnabled);
+            continue;
+        }
+        auto* watcher=new QFutureWatcher<QImage>(list);
+        QPromise<QImage> preview;
+        watcher->setFuture(preview.future());
+        connect(watcher,&QFutureWatcher<QImage>::finished,list,[watcher,item]{
+            const auto image=watcher->result();
+            if(!image.isNull()){
+                item->setIcon(QIcon(QPixmap::fromImage(image)));
+            }
+            item->setData(Qt::UserRole+1,!image.isNull());
+            watcher->deleteLater();
+        });
+        QThreadPool::globalInstance()->start([path,preview=std::move(preview)]()mutable{
+            preview.start();
+            preview.addResult(recentThumbnail(path));
+            preview.finish();
+        });
+    }
+    const auto open=[this,dialog](QListWidgetItem* item){
+        if(!dialog->isVisible()||!item||!item->flags().testFlag(Qt::ItemIsEnabled))return;
+        const auto path=item->data(Qt::UserRole).toString();
+        dialog->accept();
+        openDocument(path);
+    };
+    connect(list,&QListWidget::itemClicked,dialog,open);
+    connect(list,&QListWidget::itemActivated,dialog,open);
+    showStudioDialog(*dialog);
 }
 void MainWindow::rememberFile(const QString& path){
     if(!fileHistory_||path.isEmpty())return;
     const auto model=session_.model();
     if(!fileHistory_->remember(path,model?model->textEncoding:QString{}))
         showStatusMessage(uiText("船模已打开或保存，但未能更新最近文件记录。"),StudioMessageRole::Warning);
-    refreshRecentFiles();
 }
 void MainWindow::startSession(const QString& explicitFile,const std::function<void()>& reveal){
     bool revealed=false;
@@ -157,7 +280,7 @@ void MainWindow::startSession(const QString& explicitFile,const std::function<vo
     revealFor(restore?path:QString{});
     if(path.isEmpty())return;
     if(!restore){
-        fileHistory_->stopRestore(path);refreshRecentFiles();
+        fileHistory_->stopRestore(path);
         showStartupRestoreWarning(QString::fromUtf8(uiText("找不到上次打开的船模，请从“打开模型”重新选择："))+"\n"+path);return;
     }
     restoringFile_=path;session_.load(path,history.lastEncoding.isEmpty()?QStringLiteral("cp1252"):history.lastEncoding);

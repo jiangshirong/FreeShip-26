@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 #ifdef Q_OS_WIN
@@ -117,6 +118,36 @@ struct State {
     Edit edit=Edit::Other;
     quint64 memory()const{return quint64(saved->bytes().size())+(saved==engine?0:engine->bytes().size())+QJsonDocument(bindings).toJson(QJsonDocument::Compact).size()+quint64(engine->controlPoints().size()+(saved==engine?0:saved->controlPoints().size()))*sizeof(fs::document::FbmControlPoint);}
 };
+QJsonObject calculateNativePerformance(const State& state,const QJsonObject& request,const QString& directory,
+                                       std::shared_ptr<fs::document::Hydrostatics> prepared={}){
+    const auto calculator=request["calculator"].toString();
+    const auto projectUnits=fs::document::calculationParameterUnits(*state.engine);
+    const bool legacyImperial=projectUnits=="imperial"&&fs::usesLegacyResistanceSolver(calculator,request["values"].toObject());
+    const auto metricCopy=[&]{
+        const QJsonObject change{{"method","update_project"},{"changes",QJsonObject{{"units","metric"}}}};
+        const int minimum=fs::document::projectMinimumVersion(*state.engine,state.bindings,change);
+        const auto source=minimum>state.engine->version()?fs::document::promoteDocument(*state.engine,minimum,state.bindings):*state.engine;
+        return fs::document::editProject(source,state.bindings,change).document;
+    };
+    std::optional<Fbm> converted;
+    if(legacyImperial||fs::calculationInputUnits(calculator,projectUnits)!=projectUnits){
+        converted=metricCopy();
+        prepared.reset();
+    }
+    const auto& source=converted?*converted:*state.engine;
+    if(fs::document::nativeHydrodynamics(calculator))
+        return fs::document::hydrodynamics(source,request,directory,state.bindings,std::move(prepared));
+    if(fs::document::nativePropulsion(calculator))
+        return fs::document::propulsion(source,request,directory);
+    if(fs::document::nativeResistance(calculator)){
+        try{
+            return fs::document::resistance(source,request,directory,state.bindings,std::move(prepared),legacyImperial);
+        }catch(const fs::document::DelftMetricFallback&){
+            return fs::document::resistance(metricCopy(),request,directory,state.bindings,{},true);
+        }
+    }
+    bad("Unknown calculation method");
+}
 class Service {
     std::unique_ptr<fs::RecoveryLease> recovery_;
     QString recoveryRoot_,recoverySource_;
@@ -250,17 +281,23 @@ class Service {
         const bool placing=request["method"]=="topology"&&request["operation"]=="add_point";
         const bool pointMove=request["method"]=="move_point"||request["method"]=="move_points";
         const bool pointEdit=placing||pointMove;
+        const auto method=request["method"].toString();
+        // An explicit snapshot is the on-demand drawing entry point.
+        const bool displayOnly=method!="snapshot"&&request["defer_drawing"].toBool();
+        const bool precisionEdit=method=="update_project"&&request["changes"].toObject().contains("precision");
+        const bool interactivePublication=pointEdit||precisionEdit||method=="advanced";
         const bool changedPointEdit=pointEdit&&rev>revision_;
         if(changedPointEdit&&!history_.empty()){
             if(reuseValidated&&publicationSource_==current().engine)rememberPointHistoryFrame();
             else touchPointHistoryFrame(current().engine,current().bindings,id);
         }
         const PointHistoryFrame *frame=nullptr;
-        const auto &method=request["method"];
         const auto edit=method=="undo"&&index_>0?current().edit:
             method=="redo"&&index_+1<history_.size()?history_[index_+1].edit:State::Edit::Other;
         if(edit!=State::Edit::Other){
-            for(const auto &f:pointHistoryFrames_)if(f.engine.lock()==state.engine&&f.bindings==state.bindings&&f.snapshot.documentId==id){frame=&f;break;}
+            for(const auto &f:pointHistoryFrames_)
+                if(f.engine.lock()==state.engine&&f.bindings==state.bindings&&f.snapshot.documentId==id&&
+                   (displayOnly||f.output.hasDrawing())){frame=&f;break;}
         }
         std::optional<QJsonObject> metadata;
         // Releasing the outgoing solver and large JSON trees can take a full
@@ -272,10 +309,12 @@ class Service {
             }else publication_.reset();publicationSource_.reset();publicationBindings_={};}
         else if(!reused) {
             auto prepared=std::make_unique<fs::document::Publication>(*state.engine,state.bindings,publication_.get(),
-                request["method"]=="load"||pointEdit,placing);
-            if(reuseValidated)metadata=prepared->metadataChanges(*publication_);
+                method=="load"||interactivePublication,placing);
+            if(reuseValidated&&(displayOnly||prepared->hasDrawing()))
+                metadata=prepared->metadataChanges(*publication_);
             publication_=std::move(prepared);publicationSource_=state.engine;publicationBindings_=state.bindings;
-        }else if(reuseValidated&&publication_->canReuseMetadata())metadata=QJsonObject{};
+        }else if(reuseValidated&&publication_->canReuseMetadata()&&(displayOnly||publication_->hasDrawing()))
+            metadata=QJsonObject{};
         const bool metadataOnly=metadata.has_value();
         auto previousValidated=std::move(validatedPublication_);
         validatedResponse_={};
@@ -302,9 +341,12 @@ class Service {
             delivered=true;
         };
         QJsonObject batchTimings;
-        auto* timing=pointEdit?&batchTimings:nullptr;
+        auto* timing=interactivePublication?&batchTimings:nullptr;
         std::unique_ptr<fs::SnapshotSurface> parsedSurface;
-        auto result=frame?frame->output.replay(stage.path(),id,rev):metadataOnly?publication_->generateMetadata(stage.path(),*metadata,id,rev):publication_->generate(stage.path(),cache,id,rev,displayReady,request["method"]=="load"&&request["defer_drawing"].toBool(),timing,pointEdit?&parsedSurface:nullptr);
+        auto result=frame?frame->output.replay(stage.path(),id,rev):
+            metadataOnly?publication_->generateMetadata(stage.path(),*metadata,id,rev):
+            publication_->generate(stage.path(),cache,id,rev,displayReady,displayOnly,timing,
+                                   interactivePublication?&parsedSurface:nullptr);
         if(displayReady&&!delivered)displayReady(result);
         const double generatedMs=clock.nsecsElapsed()/1e6;
         // This is a hint to parse bytes, not a document acknowledgement. Only
@@ -314,7 +356,7 @@ class Service {
             QThread::idealThreadCount()>=4 && QFileInfo(result["model"].toString()).size()>=2*1024*1024;
         if(prepareMove){
             QJsonObject notice{{"id",request["id"]},{"ok",true},{"point_publication_candidate",true},
-                {"document_id",id},{"revision",qint64(rev)}};
+                {"document_id",id},{"revision",qint64(rev)},{"drawing_deferred",result["drawing_deferred"]}};
             for(const auto* key:{"model","scene","dxf","sections","surface","native_report"})notice[key]=result[key];
             const auto bytes=QJsonDocument(notice).toJson(QJsonDocument::Compact);
             std::cout.write(bytes.constData(),bytes.size());std::cout<<'\n'<<std::flush;
@@ -337,9 +379,9 @@ class Service {
             if(metadata->contains("save_preview"))validated.savePreview=(*metadata)["save_preview"].toBool();
             if(metadata->contains("generate_auxiliary_reports"))validated.generateAuxiliaryReports=(*metadata)["generate_auxiliary_reports"].toBool();
         } else {
-            validated=validateArtifacts(result,stage.path(),id,rev,true,pointEdit,timing,parsedSurface.get());
+            validated=validateArtifacts(result,stage.path(),id,rev,true,interactivePublication,timing,parsedSurface.get());
             const double parsedMs=clock.nsecsElapsed()/1e6;
-            if(!result["drawing_deferred"].toBool())publication_->retainValidatedArtifacts(stage.path());
+            publication_->retainValidatedArtifacts(stage.path(),result["drawing_deferred"].toBool());
             if(timing)batchTimings["publication_retain_ms"]=clock.nsecsElapsed()/1e6-parsedMs;
         }
         const double validatedMs=clock.nsecsElapsed()/1e6;
@@ -496,7 +538,8 @@ class Service {
         mark("publication_validate_drawing_wait_ms");
         if(native){
             const auto sections=read(artifact(r,"sections",directory),256*1024*1024);
-            if(report["status"]!="pass"||report["engine"]!="cpp-native"||report["document_id"]!=id||integer(report["revision"],1)!=rev||report["sections_sha256"]!=digest(sections))bad("Invalid computed document artifacts");
+            if(report["status"]!="pass"||report["engine"]!="cpp-native"||report["document_id"]!=id||integer(report["revision"],1)!=rev||
+               report["drawing_deferred"].toBool()!=deferred||report["sections_sha256"]!=digest(sections))bad("Invalid computed document artifacts");
             model.loadSectionDisplay(sections);
             mark("publication_validate_sections_ms");
             const auto bytes=surfaceJob.valid()?surfaceJob.get():checkedSurface();
@@ -517,7 +560,9 @@ class Service {
         response["layer_id_high_water"]=highWater_["layers"];
         response["history_bytes"]=double(memory());response["history_limit_bytes"]=double(limit_);
         const auto info=current().saved->inspect();
-        response["preview_enabled"]=info["preview"].toObject()["enabled"].toBool()&&info["opaque_tail_bytes"].toInteger()==0;
+        const bool previewWritable=info["opaque_tail_bytes"].toInteger()==0;
+        response["preview_writable"]=previewWritable;
+        response["preview_enabled"]=info["preview"].toObject()["enabled"].toBool()&&previewWritable;
     }
 public:
     Service(){if(!work_.isValid())bad("Cannot create native document workspace");}
@@ -662,7 +707,15 @@ public:
                     if(!value.isString()||value.toString().size()>700000)bad("Invalid preview payload");
                     auto decoded=QByteArray::fromBase64Encoding(value.toString().toLatin1(),QByteArray::AbortOnBase64DecodingErrors);
                     if(!decoded)bad("Invalid preview encoding");
-                    auto preview=std::make_shared<Fbm>(fs::document::withPreviewImage(*saved,decoded.decoded));
+                    auto source=saved;
+                    const auto info=saved->inspect();
+                    if(request["enable_preview"]==true&&info["opaque_tail_bytes"].toInteger()==0&&
+                       !info["preview"].toObject()["enabled"].toBool()){
+                        if(source->version()<16)
+                            source=std::make_shared<Fbm>(fs::document::promoteDocument(*source,16,current().bindings));
+                        source=std::make_shared<Fbm>(fs::document::withPreviewEnabled(*source,true));
+                    }
+                    auto preview=std::make_shared<Fbm>(fs::document::withPreviewImage(*source,decoded.decoded));
                     previewUpdated=preview->bytes()!=saved->bytes();saved=std::move(preview);
                 }
                 if(request.contains("format")&&request["format"]!="fbm")bad("Only FBM model saving is supported");
@@ -759,21 +812,21 @@ public:
                 result["performance"]=filename;result["analysis_engine"]="cpp-addmass";
             }else if((method=="performance_defaults"||method=="performance")&&fs::document::nativeHydrodynamics(request["calculator"].toString())){
                 const auto directory=output(request);
-                auto report=fs::document::hydrodynamics(*current().engine,request,directory,current().bindings,availableHydro());
+                auto report=calculateNativePerformance(current(),request,directory,availableHydro());
                 if(request["development_sample"]==true)report["development_sample"]=true;
                 report["document_id"]=document_;report["revision"]=double(revision_);
                 const auto filename=directory+"/performance.json";write(filename,QJsonDocument(report).toJson(QJsonDocument::Compact));
                 result["performance"]=filename;result["analysis_engine"]="cpp-hydrodynamics";
             }else if((method=="performance_defaults"||method=="performance")&&fs::document::nativePropulsion(request["calculator"].toString())){
                 const auto directory=output(request);
-                auto report=fs::document::propulsion(*current().engine,request,directory);
+                auto report=calculateNativePerformance(current(),request,directory);
                 if(request["development_sample"]==true)report["development_sample"]=true;
                 report["document_id"]=document_;report["revision"]=double(revision_);
                 const auto filename=directory+"/performance.json";write(filename,QJsonDocument(report).toJson(QJsonDocument::Compact));
                 result["performance"]=filename;result["analysis_engine"]="cpp-propulsion";
             }else if((method=="performance_defaults"||method=="performance")&&fs::document::nativeResistance(request["calculator"].toString())){
                 const auto directory=output(request);
-                auto report=fs::document::resistance(*current().engine,request,directory,current().bindings,availableHydro());
+                auto report=calculateNativePerformance(current(),request,directory,availableHydro());
                 if(request["development_sample"]==true)report["development_sample"]=true;
                 report["document_id"]=document_;report["revision"]=double(revision_);
                 const auto filename=directory+"/performance.json";write(filename,QJsonDocument(report).toJson(QJsonDocument::Compact));
@@ -865,10 +918,7 @@ public:
                     inspect["calculation_cache_revision"]=double(calculationCacheRevision_);
                     const auto calculator=request["calculator"].toString();QJsonObject schema;
                     if(calculator=="addmass")schema=fs::document::addedMass(*base.engine,inspect,directory+"/parameter-validation",base.bindings,nullptr);
-                    else if(fs::document::nativeHydrodynamics(calculator))schema=fs::document::hydrodynamics(*base.engine,inspect,directory+"/parameter-validation",base.bindings);
-                    else if(fs::document::nativePropulsion(calculator))schema=fs::document::propulsion(*base.engine,inspect,directory+"/parameter-validation");
-                    else if(fs::document::nativeResistance(calculator))schema=fs::document::resistance(*base.engine,inspect,directory+"/parameter-validation",base.bindings);
-                    else bad("Unknown calculation method");
+                    else schema=calculateNativePerformance(base,inspect,directory+"/parameter-validation");
                     const auto values=request["values"].toObject();const auto fields=schema["fields"].toArray();
                     if(values.size()!=fields.size())bad("Complete calculation snapshot is missing fields");
                     for(const auto& value:fields)if(!values.contains(value.toObject()["key"].toString()))bad("Complete calculation snapshot is missing a parameter");

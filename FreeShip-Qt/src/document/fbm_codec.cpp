@@ -9,6 +9,7 @@
 #include "group_fixes.h"
 #include "calculation_parameters_format.h"
 #include "fbm_text.h"
+#include "preview_image.h"
 
 #include <QByteArrayView>
 #include <QJsonArray>
@@ -179,7 +180,7 @@ public:
     using TextVisitor = std::function<void(qsizetype,QByteArrayView)>;
     explicit Parser(const QByteArray &bytes, TextVisitor visitor={}) : r_(bytes), bytes_(bytes), visitText_(std::move(visitor)) {}
 
-    Parsed parse() {
+    void parseHeader() {
         if (r_.string("signature") != QByteArrayView("FREE!ship", 9))
             r_.fail("signature", "expected FREE!ship binary header");
         v_ = int(r_.byte("version"));
@@ -190,7 +191,17 @@ public:
         block("header", 0);
 
         parseVisibility();
-        parseSettings();
+    }
+
+    QJsonObject parsePreview() {
+        parseHeader();
+        parseSettings(true);
+        return preview_;
+    }
+
+    Parsed parse() {
+        parseHeader();
+        parseSettings(false);
         parseSurface();
         sections("stations");
         sections("buttocks");
@@ -267,7 +278,7 @@ private:
         if (v_ >= fv250) r_.flag("show flowlines");
         block("visibility", begin);
     }
-    void parseSettings() {
+    void parseSettings(bool previewOnly) {
         const auto begin = r_.position();
         // SaveBinary gates the early project fields, although the modern
         // Pascal LoadBinary no longer contains all the pre-1.65 gates.
@@ -295,6 +306,7 @@ private:
             if (enabled) preview_=r_.jpeg("preview JPEG");
             preview_["enabled"]=enabled;preview_["flag_offset"]=qint64(flagOffset);
         }
+        if(previewOnly)return;
         if (v_ >= fv230) r_.flag("simplify intersections");
         if (v_ >= fv250) {
             r_.reals(4, "hydrostatic draft settings");
@@ -782,6 +794,17 @@ Fbm Fbm::read(const QByteArray &bytes) {
     result.inspection_ = std::move(parsed.info);
     for (auto &c : parsed.caches) result.caches_.push_back({c.offset, c.size, std::move(c.empty)});
     return result;
+}
+
+QByteArray previewJpegFromFbmPrefix(const QByteArray &prefix) {
+    try {
+        const auto preview=Parser(prefix).parsePreview();
+        const auto size=preview["bytes"].toInteger();
+        if(size>0)return prefix.mid(preview["offset"].toInteger()+12,size);
+    } catch(const std::invalid_argument&) {
+        // Old, truncated and unreadable thumbnails use the file icon.
+    }
+    return {};
 }
 
 QJsonObject Fbm::inspectText(const QByteArray &bytes, QList<QByteArrayView>& fields) {

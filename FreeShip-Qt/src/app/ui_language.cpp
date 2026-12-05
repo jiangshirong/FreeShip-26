@@ -67,9 +67,9 @@ QString lookup(const QString& source){
     }
     const auto split=source.indexOf(QChar(4));
     const auto plain=split<0?source:source.mid(split+1);
-    // Units are scientific notation, not translated UI vocabulary. This also
-    // protects old callers which still send a standalone unit through uiText.
-    if(!notation::unitLatex(plain).isEmpty())return notation::unit(plain);
+    // Unscoped units use scientific notation. Explicitly scoped unit names
+    // can appear as words in controls such as a length-unit selector.
+    if(split<0&&!notation::unitLatex(plain).isEmpty())return notation::unit(plain);
     if(language=="zh"){
         auto t=selected.value(source).toString();
         if(t.isEmpty()&&split>=0)t=selected.value(plain).toString();

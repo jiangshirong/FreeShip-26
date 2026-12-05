@@ -1,4 +1,5 @@
 // Retained hidden production workflow. No desktop input injection.
+#include "studio_question.h"
 #include "studio_ui.h"
 #include "main_window.h"
 #include <QAction>
@@ -72,7 +73,10 @@ void MainWindow::backgroundStep(const QString& method){
                     return;
                 }
                 if(!first)return;
-                if(auto* message=qobject_cast<QMessageBox*>(dialog)){message->button(accept?QMessageBox::Yes:QMessageBox::No)->click();return;}
+                if(auto* question=dynamic_cast<StudioQuestion*>(dialog)){
+                    if(accept)question->choice(QDialog::Accepted)->click();else question->close();
+                    return;
+                }
                 const auto operation=dialog->property("background_operation").toString();
                 if(operation=="alpha"||operation=="tolerance"){
                     auto* field=dialog->findChild<QSpinBox*>();
@@ -83,7 +87,8 @@ void MainWindow::backgroundStep(const QString& method){
                 }
                 for(auto* field:dialog->findChildren<QDoubleSpinBox*>()){const auto key=field->property("background_field").toString();if(values.contains(key))field->setValue(values[key].toDouble());}
                 for(auto* field:dialog->findChildren<QSpinBox*>()){const auto key=field->property("background_field").toString();if(values.contains(key))field->setValue(values[key].toInt());}
-                auto* box=dialog->findChild<QDialogButtonBox*>();auto* button=box?box->button(accept?QDialogButtonBox::Ok:QDialogButtonBox::Cancel):nullptr;
+                if(!accept){dialog->close();return;}
+                auto* box=dialog->findChild<QDialogButtonBox*>();auto* button=box?box->button(QDialogButtonBox::Ok):nullptr;
                 if(!button){failure="Unrecognized dialog";dialog->reject();return;}button->click();
             });
             timer.start();trigger();

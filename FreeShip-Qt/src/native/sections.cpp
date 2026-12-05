@@ -10,10 +10,12 @@
 #include "sections.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace fs::native_geometry {
@@ -84,13 +86,20 @@ struct MeshView {
             if (int(p.type) < 0 || int(p.type) > 3)
                 throw std::invalid_argument("Unknown section mesh vertex type");
         }
-        std::vector<std::vector<Index>> expected(mesh.edges.size());
+        // All mesh IDs are below maximumItems. Pack each undirected edge
+        // into one key and keep its two possible incident faces inline.
+        constexpr Index missing=maximumItems;
+        std::unordered_map<std::uint64_t,Index> edges;
+        edges.reserve(mesh.edges.size());
+        std::vector<std::array<Index,2>> expected(mesh.edges.size(),{missing,missing});
+        edgeOffsets.reserve(mesh.faces.size());
+        faceEdges.reserve(mesh.faces.size()*4);
         for (Index i = 0; i < mesh.edges.size(); ++i) {
             const auto &edge = mesh.edges[i];
             if (edge.points[0] >= mesh.points.size() || edge.points[1] >= mesh.points.size() ||
                 edge.points[0] == edge.points[1])
                 throw std::invalid_argument("Section mesh edge point index is invalid");
-            if (!edges.emplace(edgeKey(edge.points[0], edge.points[1]), i).second)
+            if (!edges.emplace(edgeNumber(edge.points[0],edge.points[1]),i).second)
                 throw std::invalid_argument("Duplicate section mesh edge");
         }
         for (Index i = 0; i < mesh.faces.size(); ++i) {
@@ -103,38 +112,52 @@ struct MeshView {
                 (mesh.level > 0 && face.childIndex != int(root.size())))
                 throw std::invalid_argument("Section child order does not match its root face");
             root.push_back(i);
-            std::set<Index> unique;
-            for (auto p : face.points) {
-                if (p >= mesh.points.size() || !unique.insert(p).second)
+            std::set<Index> largeFace;
+            for(auto p=face.points.begin();p!=face.points.end();++p){
+                const bool repeated=face.points.size()<=8
+                    ?std::find(face.points.begin(),p,*p)!=p:!largeFace.insert(*p).second;
+                if(*p>=mesh.points.size()||repeated)
                     throw std::invalid_argument("Section face contains an invalid or repeated point");
             }
-            for (Index j = 0; j < face.points.size(); ++j) {
-                const auto found =
-                    edges.find(edgeKey(face.points[j], face.points[(j + 1) % face.points.size()]));
-                if (found == edges.end())
+            edgeOffsets.push_back(faceEdges.size());
+            auto previous=face.points.back();
+            for(auto next:face.points){
+                const auto found=edges.find(edgeNumber(previous,next));
+                if(found==edges.end())
                     throw std::invalid_argument("Section face boundary edge is missing");
-                expected[found->second].push_back(i);
+                const auto edge=found->second;
+                auto& faces=expected[edge];
+                if(faces[0]==missing)faces[0]=i;
+                else if(faces[1]==missing)faces[1]=i;
+                else throw std::invalid_argument("Section mesh contains a nonmanifold edge");
+                faceEdges.push_back(std::uint32_t(edge));
+                previous=next;
             }
         }
         for (Index i = 0; i < mesh.edges.size(); ++i) {
             const auto &actual = mesh.edges[i].faces;
             if (actual.size() > 2)
                 throw std::invalid_argument("Section mesh contains a nonmanifold edge");
-            auto ordered = actual;
-            std::sort(ordered.begin(), ordered.end());
-            if (ordered != expected[i])
+            auto adjacent=expected[i];
+            if(actual.size()==2&&actual[0]>actual[1])std::swap(adjacent[0],adjacent[1]);
+            const auto count=std::count_if(adjacent.begin(),adjacent.end(),[](Index face){return face!=missing;});
+            if(size_t(count)!=actual.size()||!std::equal(actual.begin(),actual.end(),adjacent.begin()))
                 throw std::invalid_argument("Section edge/face adjacency is inconsistent");
         }
     }
-    Index edge(Index a, Index b) const { return edges.at(edgeKey(a, b)); }
+    static std::uint64_t edgeNumber(Index a,Index b) {
+        const auto [lo,hi]=edgeKey(a,b);
+        return std::uint64_t(lo)*maximumItems+hi;
+    }
     bool adjacentEdges(Index first, Index second) const {
         const auto &a = mesh.edges.at(first).points;
         const auto &b = mesh.edges.at(second).points;
         return a[0] == b[0] || a[0] == b[1] || a[1] == b[0] || a[1] == b[1];
     }
     const SubdivisionLevel &mesh;
-    std::map<Key, Index> edges;
-    std::map<Index, std::vector<Index>> roots;
+    std::vector<Index> edgeOffsets;
+    std::vector<std::uint32_t> faceEdges;
+    std::map<Index,std::vector<Index>> roots;
 };
 
 void validateCurve(const SectionCurve &curve) {
@@ -255,11 +278,12 @@ void addRawSegments(const MeshView &view, const Plane &plane, const std::vector<
             std::vector<SectionEndpoint> hits;
             Index first = face.points.back();
             float side1 = plane.evaluate(mesh.points[first].position);
+            auto edgeIndex=view.edgeOffsets[faceId];
             for (Index second : face.points) {
                 const auto &p1 = mesh.points[first];
                 const auto &p2 = mesh.points[second];
                 const float side2 = plane.evaluate(p2.position);
-                const Index edgeId = view.edge(first, second);
+                const Index edgeId=view.faceEdges[edgeIndex++];
                 const auto &edge = mesh.edges[edgeId];
                 if ((side1 < -1e-5 && side2 > 1e-5) || (side1 > 1e-5 && side2 < -1e-5)) {
                     const float t = number(-side1 / (side2 - side1));
@@ -452,8 +476,9 @@ struct SectionIndex::Impl {
     MeshView view;
     Bounds global;
     std::vector<Bounds> rootBounds;
+    std::vector<std::vector<Index>> layerRoots;
     Impl(const GeometryInput &source, const SubdivisionLevel &level)
-        : input(source), mesh(level), view(level), rootBounds(source.faces.size()) {
+        : input(source), mesh(level), view(level), rootBounds(source.faces.size()),layerRoots(source.layers.size()) {
         checkCount(input.points.size());
         checkCount(input.edges.size());
         checkCount(input.faces.size());
@@ -480,6 +505,7 @@ struct SectionIndex::Impl {
             }
             if (!view.roots.count(i))
                 throw std::invalid_argument("Section mesh is missing a control face");
+            layerRoots[face.layer].push_back(i);
         }
         for (const auto &face : mesh.faces)
             if (face.rootControlFace >= input.faces.size() ||
@@ -509,12 +535,11 @@ struct SectionIndex::Impl {
                 if (!(options.hydrostaticsLayersOnly ? input.layers[layer].useInHydrostatics
                                                      : input.layers[layer].useForIntersections))
                     continue;
-                for (Index i = 0; i < input.faces.size(); ++i)
-                    if (input.faces[i].layer == layer) {
-                        const auto &bounds = rootBounds[i];
-                        if (!bounds.empty && plane.intersectsBox(bounds.minimum, bounds.maximum))
-                            roots.push_back(i);
-                    }
+                for(auto i:layerRoots[layer]){
+                    const auto& bounds=rootBounds[i];
+                    if(!bounds.empty&&plane.intersectsBox(bounds.minimum,bounds.maximum))
+                        roots.push_back(i);
+                }
             }
         }
         return roots;

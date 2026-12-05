@@ -15,6 +15,8 @@ struct EditorRange {
     double minimum=-infinity,maximum=infinity;
     int decimals=3;
     bool parsed=true;
+    double displayScale=1.;
+    QString displayUnit;
 };
 
 struct Boundary {
@@ -53,8 +55,10 @@ inline QString entryText(double value,int decimals){
     }
     return text;
 }
-inline QString rangeMessage(const InputRange& range,const EditorRange& editor,double unit,const char* units,
+inline QString rangeMessage(const InputRange& range,const EditorRange& editor,double unit,QString units,
                             const char* fieldName,const char* sentence,int displayDecimals=3){
+    unit/=editor.displayScale;
+    if(!editor.displayUnit.isEmpty())units=editor.displayUnit;
     // Round into the allowed interval. Use more digits only when the displayed
     // field would otherwise lose a valid, representable interval.
     int decimals=std::min(displayDecimals,editor.decimals);

@@ -8,6 +8,7 @@
 #include <memory>
 #include <functional>
 #include "core/model_exchange.h"
+namespace fs { class ModelSnapshot; }
 class ModelSession;
 class QLineEdit;
 class QComboBox;
@@ -49,12 +50,15 @@ public:
 private:
     void submit();
     void refreshCurveImport();
+    void refreshMichletWaveBounds();
     QString lengthUnit() const;
     void estimateObjTolerance();
     void scheduleObjLayers();
     void readObjLayers();
     void startObjFit(const QString& path,const fs::exchange::Options& options);
     void importPrepared(fs::exchange::Document document,const QString& path);
+    QString outputExtension() const;
+    QString outputTitle() const;
     QString chooseExportPath();
     void startSections(const QString& path);
     QJsonObject referenceValues() const;
@@ -79,6 +83,8 @@ private:
     QJsonObject objFitEvidence_;
     QMap<QString,QLineEdit*> references_;
     QMap<QString,StudioAutomaticNumber*> automaticReferences_;
+    std::weak_ptr<const fs::ModelSnapshot> waveBoundsModel_;
+    QString waveBoundsDraft_;
     QMap<QString,QComboBox*> referenceChoices_;
     StudioAutomaticNumber* surfaceColumns_=nullptr;
     QSpinBox *columns_=nullptr,*rows_=nullptr;QCheckBox* intermediate_=nullptr;

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "studio_table.h"
 #include "math_notation.h"
+#include "spreadsheet_transfer.h"
 #include <QAbstractItemModel>
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QCursor>
 #include <QEvent>
 #include <QElapsedTimer>
@@ -181,7 +183,10 @@ protected:
         if(event->type()==QEvent::MouseButtonPress){
             const auto* mouse=static_cast<QMouseEvent*>(event);
             if(mouse->button()==Qt::RightButton){pressed_=true;dragging_=false;press_=mouse->position();
-                scroll_=QPoint(table_->horizontalScrollBar()->value(),table_->verticalScrollBar()->value());}
+                scroll_=QPoint(table_->horizontalScrollBar()->value(),table_->verticalScrollBar()->value());
+                // The right button opens the menu or pans without changing the selection.
+                return table_->contextMenuPolicy()==Qt::DefaultContextMenu;
+            }
         }
         if(event->type()==QEvent::MouseMove&&pressed_){
             const auto* mouse=static_cast<QMouseEvent*>(event);
@@ -197,8 +202,12 @@ protected:
         if(event->type()==QEvent::MouseButtonRelease&&static_cast<QMouseEvent*>(event)->button()==Qt::RightButton){
             const bool consumed=dragging_;finishDrag();
             if(consumed){suppressContext_=true;QTimer::singleShot(300,this,[this]{suppressContext_=false;});return true;}
+            return table_->contextMenuPolicy()==Qt::DefaultContextMenu;
         }
-        if(event->type()==QEvent::ContextMenu&&suppressContext_)return true;
+        if(event->type()==QEvent::ContextMenu){
+            if(suppressContext_)return true;
+            return spreadsheet::tableMenu(*table_,*static_cast<QContextMenuEvent*>(event));
+        }
         if(event->type()==QEvent::Hide)finishDrag();
         return false;
     }
@@ -517,6 +526,14 @@ QString studioHeaderCaption(const QTableView* table,int column){
     const auto label=table->model()->headerData(column,Qt::Horizontal).toString();
     if(const auto* header=dynamic_cast<const GroupedHeader*>(table->horizontalHeader()))return header->caption(column,label);
     return label;
+}
+QString studioSpreadsheetHeading(const QTableView* table,int column){
+    if(const auto* header=dynamic_cast<const GroupedHeader*>(table->horizontalHeader())){
+        for(const auto& group:header->groups)
+            if(column>=group.first&&column<group.first+group.labels.size())
+                return group.title+' '+group.labels[column-group.first];
+    }
+    return studioHeaderCaption(table,column).simplified();
 }
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn){configureStudioDataTable(table,matchHeaderFont,wrapColumn,false);}
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn,bool fitRowHeaders){if(table&&!controller(table))new TableNavigation(table,matchHeaderFont,wrapColumn,fitRowHeaders);}

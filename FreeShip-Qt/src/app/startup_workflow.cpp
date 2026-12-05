@@ -1,4 +1,5 @@
 // Retained hidden-process observation of the production startup/open/save paths.
+#include "studio_question.h"
 #include "main_window.h"
 #include "document_workspace.h"
 #include <QAbstractButton>
@@ -49,12 +50,15 @@
 #include <QLabel>
 #include <QShortcut>
 #include <QStyleOptionMenuItem>
+#include <QStyleOptionSpinBox>
+#include <QStyleOptionButton>
 #include <QPainter>
 #include <QScopeGuard>
 #include <QToolBar>
 #include <QToolButton>
 #include <QTextEdit>
 #include "studio_motion.h"
+#include "studio_sliding_choice.h"
 #include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QTabWidget>
@@ -192,6 +196,9 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
         const auto recommended=sample["recommended"].toString();
         DocumentWorkspace sampleHost(false);
         auto* doc=sampleHost.addDocument();sampleHost.resize(920,650);sampleHost.show();
+        if(const auto group=sample["history"].toString();!group.isEmpty())
+            doc->fileHistory_=std::make_unique<FileHistory>(output+"/sample-history-"+group+".json");
+        const bool automatic=sample["automatic"].toBool();
         const auto expectedEncoding=sample["choose"].toString();
         const bool cancel=sample["cancel"].toBool();
         bool sawDialog=false;
@@ -267,11 +274,13 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
             else answerFbmEncodingDialog(*dialog,expectedEncoding);
             if(dialog->isVisible())dialog->reject();
         });
-        testingEncoding=true;inspect.start();doc->openDocument(path);inspect.stop();testingEncoding=false;
-        workflowCase(name+"-dialog-observed",sawDialog);
+        testingEncoding=true;inspect.start();doc->openDocument(path);
+        const bool finished=wait([&]{return !doc->encodingDialog_&&!doc->session_.busy();});
+        inspect.stop();testingEncoding=false;
+        workflowCase(name+(automatic?"-opens-without-dialog":"-dialog-observed"),finished&&sawDialog!=automatic);
         if(cancel)workflowCase(name+"-cancel-keeps-empty-tab",!doc->session_.busy()&&!doc->session_.model()&&sampleHost.tabBar()->count()==1);
         else{
-            const bool loaded=wait([&]{return !doc->session_.busy();})&&doc->session_.ready();
+            const bool loaded=finished&&doc->session_.ready();
             const auto actual=loaded?doc->session_.model()->textEncoding:QString{};
             const auto defaultEncoding=recommended.isEmpty()?expected:recommended;
             const bool correct=actual.compare(expectedEncoding.isEmpty()?defaultEncoding:expectedEncoding,Qt::CaseInsensitive)==0;
@@ -300,8 +309,8 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
         });
         workflowCase("first-show-title-"+mode,historyReady&&shownWithNoLoadedModel&&shownName==expected,shownName);
         if(mode!="blank"){
-            const bool pendingName=startupHost.tabBar()->tabText(0)==expected&&QFileInfo(doc->session_.pendingFilePath())==QFileInfo(a);
-            const bool loaded=wait([&]{return !doc->session_.busy();})&&doc->session_.ready()&&QFileInfo(doc->session_.sourcePath())==QFileInfo(a);
+            const bool pendingName=startupHost.tabBar()->tabText(0)==expected&&QFileInfo(doc->documentDisplayPath())==QFileInfo(a);
+            const bool loaded=wait([&]{return !doc->encodingDialog_&&!doc->session_.busy();})&&doc->session_.ready()&&QFileInfo(doc->session_.sourcePath())==QFileInfo(a);
             workflowCase("stable-loading-title-"+mode,pendingName&&loaded&&startupHost.tabBar()->tabText(0)==expected);
         }
         startupHost.close();
@@ -317,15 +326,23 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
     const auto externalPath=p["external"].toString();
     workflowCase("irrelevant-and-remote-drops-ignored",!drop({QUrl("https://example.invalid/ship.fbm"),QUrl::fromLocalFile(request)}));
     workflowCase("multi-file-drop-accepted",drop({QUrl::fromLocalFile(a),QUrl::fromLocalFile(b),QUrl::fromLocalFile(a)}));
-    workflowCase("new-document-tabs-use-source-names-immediately",tabs->count()==2&&tabs->tabText(0)==QFileInfo(a).fileName()&&tabs->tabText(1)==QFileInfo(b).fileName());
-    QPointer<MainWindow> other=windowForFile(b);
-    if(!other||other==this||!wait([&]{return session_.ready()&&other->session_.ready()&&!session_.busy()&&!other->session_.busy();})){finishWorkflow("Both dropped models must load");return;}
+    const bool firstName=tabs->tabText(0)==QFileInfo(a).fileName();
+    QPointer<MainWindow> other;
+    if(!wait([&]{
+        other=windowForFile(b);
+        return other&&other!=this&&session_.ready()&&other->session_.ready()&&!session_.busy()&&!other->session_.busy();
+    })){finishWorkflow("Both dropped models must load");return;}
+    workflowCase("new-document-tabs-use-source-names",firstName&&tabs->count()==2&&
+                 tabs->tabText(0)==QFileInfo(a).fileName()&&tabs->tabText(1)==QFileInfo(b).fileName());
     workflowCase("independent-documents-and-deduplicated-load",documentWindows().size()==2&&windowForFile(a)==this&&session_.model()->documentId!=other->session_.model()->documentId);
     const auto id=other->session_.model()->documentId;const auto rev=other->session_.model()->revision;
     const bool edited=session_.updateLayer(session_.model()->layers.front().id,{{"name","QA temporary name"}})&&wait([&]{return !session_.busy();});
     const bool externalLaunched=explorerLaunch(externalPath);
-    QPointer<MainWindow> external=windowForFile(externalPath);
-    const bool loadedExternal=externalLaunched&&external&&wait([&]{return external->session_.ready()&&!external->session_.busy();});
+    QPointer<MainWindow> external;
+    const bool loadedExternal=externalLaunched&&wait([&]{
+        external=windowForFile(externalPath);
+        return external&&external->session_.ready()&&!external->session_.busy();
+    });
     workflowCase("explorer-second-process-opens-new-tab",loadedExternal&&host->active()==external&&tabs->count()==3&&session_.modified());
     host->showMinimized();
     const bool repeat=explorerLaunch(b);
@@ -350,7 +367,7 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
     workflowCase("document-tab-wheel-keeps-active-model",tabs->currentIndex()==0&&host->active()==this);
     tabs->setCurrentIndex(0);
     bool cancelSeen=false;
-    QTimer::singleShot(0,this,[&]{if(auto* box=qobject_cast<QMessageBox*>(frontStudioDialog())){cancelSeen=true;box->button(QMessageBox::Cancel)->click();}});
+    QTimer::singleShot(0,this,[&]{if(auto* box=dynamic_cast<StudioQuestion*>(frontStudioDialog()))cancelSeen=box->close();});
     const bool closed=host->close();
     workflowCase("cancel-close-keeps-dirty-document",cancelSeen&&!closed&&isVisible()&&session_.modified()&&documentWindows().size()==2);
     const bool undone=session_.undo()&&wait([&]{return !session_.busy();})&&session_.model()->layers.front().name!="QA temporary name";
@@ -374,6 +391,8 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
     QDir().mkpath(workflowOutput_);QFile file(request);
     if(!file.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read startup request");return;}
     const auto config=QJsonDocument::fromJson(file.readAll()).object();
+    const auto settings=config["settings_file"].toString();
+    if(!settings.isEmpty())loadPreferences(settings);
     const bool observeEntrance=config["observe_open_entrance"].toBool();
     const bool observeGuide=config["observe_rotation_guide"].toBool();
     if(observeEntrance||observeGuide||config["measure_first_frame"].toBool()||config["observe_restore_notice"].toBool()) {
@@ -386,9 +405,7 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
         }
 #endif
         if(observeGuide){
-            const auto settings=config["settings_file"].toString();
             if(settings.isEmpty()){finishWorkflow("Rotation guide requires a private settings file");return;}
-            loadPreferences(settings);
             setProperty("observe_rotation_guide",true);
             if(!setUiLanguage(config["language"].toString("en")).isEmpty()){
                 finishWorkflow("Rotation guide language unavailable");return;
@@ -399,17 +416,17 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
             if(!setUiLanguage(language).isEmpty()){finishWorkflow("Notice language unavailable: "+language);return;}
             showNormal();resize(980,700);
         }else if(observeEntrance){
-            const auto settings=config["settings_file"].toString();
-            if(!settings.isEmpty())loadPreferences(settings);
             auto* host=window();
             host->showNormal();host->resize(920,650);
             setProperty("observe_open_entrance",true);
             setProperty("resize_on_open_entrance",config["resize_on_open_entrance"].toBool());
+            setProperty("capture_open_legend",config["capture_open_legend"].toBool());
         }else show();
     }
     session_.setProperty("disable_first_frame",config["disable_first_frame"].toBool());
     session_.setProperty("disable_startup_cache",config["disable_startup_cache"].toBool());
     session_.setProperty("defer_startup_drawing",config["defer_drawing"].toBool(config["measure_first_frame"].toBool()));
+    setProperty("defer_edit_drawing",config["defer_edit_drawing"].toBool());
     setProperty("disable_drag_preparation",config["disable_drag_preparation"].toBool());
     setProperty("disable_drag_original_preparation",config["disable_drag_original_preparation"].toBool());
     if(observeEntrance&&config["rebuild_opening_frame"].toBool()){
@@ -441,7 +458,10 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
         if(!property("observe_open_entrance").toBool()||!view->presentationActive())return;
         auto evidence=property("open_entrance_frames").toJsonObject();
         auto sample=evidence[key].toObject();
-        if(sample.isEmpty())sample["first_ms"]=now;
+        if(sample.isEmpty()){
+            sample["first_ms"]=now;
+            sample["first_visible_frame_has_legend"]=view->viewSettingsEvidence()["legend_visible"];
+        }
         sample["last_ms"]=now;
         sample["count"]=sample["count"].toInt()+1;
         evidence[key]=sample;setProperty("open_entrance_frames",evidence);
@@ -459,7 +479,7 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
     if(config.contains("recovery_root"))session_.setRecoveryRoot(config["recovery_root"].toString());
     if(config.contains("lines_cache_root"))session_.setLinesCacheRoot(config["lines_cache_root"].toString());
     connect(qApp,&QCoreApplication::aboutToQuit,this,[this]{if(startupClosing_&&!workflowFinished_)startupStep("close");});
-    startupCommands_=config["commands"].toArray();startupCommand_=0;refreshRecentFiles();
+    startupCommands_=config["commands"].toArray();startupCommand_=0;
     QTimer::singleShot(120000,this,[this]{if(!workflowFinished_)finishWorkflow("Startup workflow timed out");});
     startupStep("begin");
 }
@@ -496,6 +516,10 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 {"views",property("open_entrance_frames").toJsonObject()},
                 {"resized",property("open_entrance_resize_applied").toBool()},
                 {"rebuilt_first_frame",property("rebuilt_opening_frame").toBool()},{"still_active",active}};
+            if(property("capture_open_legend").toBool()){
+                const auto picture=workflowOutput_+"/opening-wireframe-legend.png";
+                if(window()->grab().save(picture))workflowArtifacts_["opening_wireframe_legend"]=picture;
+            }
             startupStep(operation,error);
         };
         QTimer::singleShot(3000,this,[this,capture]{setProperty("observe_open_entrance",false);capture();});
@@ -517,9 +541,8 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
     }
     if(operation!="begin"){
         QJsonArray recent;for(const auto& path:fileHistory_->read().paths)recent.append(path);
-        QJsonArray actions;for(auto* action:recentMenu_->actions())actions.append(QJsonObject{{"text",action->text()},{"path",action->data().toString()},{"enabled",action->isEnabled()},{"operation",action->property("file_operation").toString()}});
         QJsonObject item{{"operation",operation},{"error",error},{"source",session_.sourcePath()},{"ready",session_.ready()},{"modified",session_.modified()},
-            {"last",fileHistory_->read().last},{"recent",recent},{"actions",actions},{"status_text",statusBar()->currentMessage()}};
+            {"last",fileHistory_->read().last},{"recent",recent},{"status_text",statusBar()->currentMessage()}};
         if(property("batch_release_ns").isValid()){
             item["release_to_ready_ms"]=(completedAt-property("batch_release_ns").toLongLong())/1e6;
             item["batch_move_timings"]=session_.property("batch_move_load_timings").toJsonObject();
@@ -527,6 +550,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
         }
         if(property("undo_wrong_frame").isValid()){item["undo_wrong_frame"]=property("undo_wrong_frame").toBool();setProperty("undo_wrong_frame",QVariant());}
         if(property("shell_probe").isValid()){item["shell_probe"]=property("shell_probe").toJsonObject();setProperty("shell_probe",QVariant());}
+        if(property("recent_gallery").isValid()){item["recent_gallery"]=property("recent_gallery").toJsonObject();setProperty("recent_gallery",QVariant());}
         if(property("drag_preview_profile").isValid()){
             item["drag_preview_profile"]=property("drag_preview_profile").toJsonArray();setProperty("drag_preview_profile",QVariant());
             item["drag_preview_raster_matches"]=property("drag_preview_raster_matches").toJsonArray();setProperty("drag_preview_raster_matches",QVariant());
@@ -589,6 +613,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             ModelSession::atomicCopy(session_.modelPath(),target);item["model"]=target;
             const auto published=QFileInfo(session_.modelPath()).dir();
             for(const auto& artifact:{qMakePair(QString("scene"),session_.scenePath()),qMakePair(QString("dxf"),session_.dxfPath()),qMakePair(QString("surface"),published.filePath("surface.json")),qMakePair(QString("sections"),published.filePath("sections.json"))}){
+                if(artifact.second.isEmpty())continue;
                 const auto saved=workflowOutput_+'/'+artifact.first+'-'+QString::number(startupCommand_)+'.'+artifact.first;
                 ModelSession::atomicCopy(artifact.second,saved);item[artifact.first]=saved;
             }
@@ -617,14 +642,14 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             if(!id.isEmpty())for(auto* list:dialog->findChildren<QListWidget*>())for(int i=0;i<list->count();++i)
                 if(list->item(i)->data(Qt::UserRole).toString()==id)list->setCurrentRow(i);
             QDir().mkpath(workflowOutput_+"/views");dialog->grab().save(workflowOutput_+"/views/recovery-"+QString::number(startupCommand_)+".png");
+            if(command["recovery_decision"]=="later"){dialog->close();return;}
             QList<QPushButton*> found;for(auto* b:dialog->findChildren<QPushButton*>())if(b->property("recovery_action")==command["recovery_decision"].toString())found.append(b);
             if(found.size()!=1||!found[0]->isEnabled()){
                 workflowCases_.append(QJsonObject{{"name","recovery_action_unavailable"},{"status","not_run"}});dialog->reject();return;
             }
             if(command["recovery_decision"]=="delete")QTimer::singleShot(0,this,[dialog,command]{
-                if(auto* question=qobject_cast<QMessageBox*>(frontStudioDialog())){
-                    auto* button=question->button(command["confirm_delete"].toBool()?QMessageBox::Yes:QMessageBox::No);
-                    if(button)button->click();
+                if(auto* question=dynamic_cast<StudioQuestion*>(frontStudioDialog())){
+                    if(command["confirm_delete"].toBool())question->choice(QDialog::Accepted)->click();else question->close();
                 }
                 QTimer::singleShot(0,dialog,&QDialog::reject);
             });
@@ -1315,7 +1340,8 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 if(item->property("viewPreference")=="control_net"){controlNet=item;break;}
             }
             for(auto* view:{views_[0],perspective}){
-                view->setControlNetVisible(true);view->setFillVisible(false);view->fit();
+                if(controlNet)controlNet->setChecked(true);
+                view->setFillVisible(false);view->fit();
                 // Start at a blank margin and enclose visible points. Compare
                 // a projected mark as well as selection to distinguish orbit.
                 QPointF from(1,1),to(view->width()-2,view->height()-2);
@@ -1334,14 +1360,14 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         const auto pixel=view->projectControlPoint(id);
                         if(!view->rect().adjusted(12,12,-12,-12).contains(pixel.toPoint())||view->entityAt(pixel)!=id)continue;
                         drag(view,pixel,pixel,Qt::NoModifier);
-                        workflowCase(name+"-click-reveals-selected-control-point",controlNet->isChecked()&&
+                        workflowCase(name+"-point-click-keeps-control-net-hidden",!controlNet->isChecked()&&
                             view->selectedPoints()==QSet<fs::EntityId>{id});
                         break;
                     }
                     controlNet->setChecked(false);
                     drag(view,from,to,Qt::NoModifier);
                 }
-                workflowCase(name+"-box-reveals-selected-control-points",controlNet&&controlNet->isChecked()&&
+                workflowCase(name+"-point-box-keeps-control-net-hidden",controlNet&&!controlNet->isChecked()&&
                     !expected.isEmpty()&&view->selectedPoints()==expected);
                 drag(view,from,(from+to)*.5,Qt::NoModifier);
                 const auto firstBox=view->selectedPoints();
@@ -1728,11 +1754,12 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             if(!requestedLanguage.isEmpty())setUiLanguage(previousLanguage);
         }
         else if(kind=="startup"||kind=="open_document"){
-            QTimer choose;choose.setInterval(25);
-            connect(&choose,&QTimer::timeout,this,[]{
+            auto* choose=new QTimer(this);choose->setInterval(25);
+            connect(choose,&QTimer::timeout,this,[this,choose]{
                 if(auto* dialog=frontStudioDialog();dialog&&dialog->objectName()=="FbmEncodingDialog")answerFbmEncodingDialog(*dialog);
+                if(!encodingDialog_)choose->deleteLater();
             });
-            choose.start();
+            choose->start();
             if(kind=="startup")startSession(path);
             else openDocument(path);
         }
@@ -1763,11 +1790,65 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             split->setSizes({430,670});
             workflowCase("canvas-close-warning-refits-on-split",notice->width()<wide.width()&&fits());
             if(notice->grab().save(workflowOutput_+"/close-busy-warning-narrow.png"))workflowArtifacts_["close_busy_warning_narrow"]=workflowOutput_+"/close-busy-warning-narrow.png";
+            const QStringList modes{"fill","wireframe","shade_1","shade_3"};
+            for(size_t i=0;i<views_.size();++i)views_[i]->restoreDisplayMode(modes[i]);
+            const auto flow=std::find_if(displayToggles_.cbegin(),displayToggles_.cend(),[](const auto* toggle){
+                return toggle->property("operation")=="show_flowlines";
+            });
+            if(flow==displayToggles_.cend())throw std::runtime_error("Flowline visibility action missing");
+            restoredDisplay_["show_flowlines"]=false;
+            updateDisplayControls();
+            const bool initiallyHidden=!(*flow)->isChecked();
             const bool canPlace=addFlow_&&addFlow_->isEnabled()&&!addFlow_->isChecked();
             if(canPlace)addFlow_->trigger();
             workflowCase("canvas-menu-action-shows-complete-hint",canPlace&&fits()&&
-                body->toPlainText()==uiText("在横剖、纵剖或俯视图连续点击流线起点；Esc 或右键结束。"));
-            endFlowline();
+                body->toPlainText()==command["flow_hint"].toString());
+            auto* profile=views_[0];
+            QStringList actualModes;
+            for(auto* view:views_)actualModes.append(view->displayModeKey());
+            workflowCase("flow-placement-preserves-four-display-modes",actualModes==modes);
+            bool allVisible=true,orthoCursors=true;
+            for(auto* view:views_){
+                view->finishPresentation();
+                view->grab();
+                allVisible&=view->overlayEvidence()["show_flowlines"].toBool();
+                const bool custom=view->cursor().shape()==Qt::BitmapCursor;
+                orthoCursors&=custom==(view->projection()!=HullProjection::Perspective);
+            }
+            workflowCase("flow-placement-forces-visibility",initiallyHidden&&(*flow)->isChecked()&&!(*flow)->isEnabled()&&allVisible);
+            workflowCase("flow-placement-cursor-in-orthographic-views",orthoCursors);
+            const auto placing=[this]{
+                return addFlow_&&addFlow_->isChecked()&&std::all_of(views_.begin(),views_.end(),[](const auto* view){
+                    return view->flowPlacement()==(view->projection()!=HullProjection::Perspective);
+                });
+            };
+            const QPoint start=profile->rect().center();
+            const auto mouse=[profile](QEvent::Type type,QPoint pos,Qt::MouseButton button,Qt::MouseButtons buttons){
+                QMouseEvent event(type,pos,profile->mapToGlobal(pos),button,buttons,Qt::NoModifier);
+                QApplication::sendEvent(profile,&event);
+            };
+            const auto model=session_.model();
+            mouse(QEvent::MouseButtonPress,start,Qt::RightButton,Qt::RightButton);
+            mouse(QEvent::MouseButtonRelease,start,Qt::RightButton,Qt::NoButton);
+            QContextMenuEvent menu(QContextMenuEvent::Mouse,start,profile->mapToGlobal(start));
+            QApplication::sendEvent(profile,&menu);
+            workflowCase("flow-placement-right-click-stays-active",placing()&&!QApplication::activePopupWidget()&&session_.model()==model);
+            const auto original=profile->project({});
+            const QPoint delta(31,13);
+            mouse(QEvent::MouseButtonPress,start,Qt::RightButton,Qt::RightButton);
+            mouse(QEvent::MouseMove,start+delta,Qt::NoButton,Qt::RightButton);
+            mouse(QEvent::MouseButtonRelease,start+delta,Qt::RightButton,Qt::NoButton);
+            workflowCase("flow-placement-right-drag-pans",placing()&&
+                QLineF(profile->project({})-original,QPointF(delta)).length()<.001);
+            workflowCase("flow-placement-cursor-restored-after-pan",profile->cursor().shape()==Qt::BitmapCursor);
+            if(placing())addFlow_->trigger();
+            workflowCase("flow-placement-menu-reselection-stays-active",placing());
+            QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+            QApplication::sendEvent(profile,&escape);
+            workflowCase("flow-placement-escape-exits",!addFlow_->isChecked()&&
+                std::none_of(views_.begin(),views_.end(),[](const auto* view){return view->flowPlacement();}));
+            workflowCase("flow-placement-exit-keeps-visibility-and-clears-cursor",(*flow)->isChecked()&&
+                std::none_of(views_.begin(),views_.end(),[](const auto* view){return view->cursor().shape()==Qt::BitmapCursor;}));
             auto* scroll=body->verticalScrollBar();
             const auto longPath=QString(460,QChar('x'))+".fbm";
             showStatusMessage(longPath,StudioMessageRole::Warning);
@@ -1786,6 +1867,58 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             workflowCase("canvas-short-feedback-does-not-block-canvas",fits()&&dismiss->isHidden()&&notice->testAttribute(Qt::WA_TransparentForMouseEvents));
         }
         else if(kind=="rotation_guide_check")auditRotationGuide(command);
+        else if(kind=="hydro_display_check"){
+            QAction* group=nullptr;
+            for(auto* action:findChildren<QAction*>())
+                if(action->property("operation")=="hydro_display_menu"){group=action;break;}
+            auto* submenu=group?group->menu():nullptr;
+            const auto model=session_.model();
+            if(!submenu||!model){finishWorkflow("Hydrostatic display settings unavailable");return;}
+            int features=0;
+            QAction* displacement=nullptr;
+            QAction* km=nullptr;
+            QVector<QImage> icons;
+            for(auto* action:submenu->actions()){
+                if(action->isCheckable()&&action->property("hydro_display_feature").isValid())++features;
+                if(action->property("operation")=="hydro_displacement")displacement=action;
+                if(action->property("operation")=="hydro_metacentric_height")km=action;
+                if(const auto icon=action->icon().pixmap(16,16).toImage();!icon.isNull()&&!icons.contains(icon))
+                    icons.append(icon);
+            }
+            const auto label=command["label"].toString();
+            workflowCase("hydro-display-menu-"+label,group->isEnabled()&&submenu->actions().size()==5&&features==5&&icons.size()==5&&displacement);
+            if(label=="initial"){
+                const bool caption=km&&km->text()==uiText("稳心高度 KM")&&
+                    km->property("studio_menu_help")==uiText("以船体最低点为基准");
+                bool shown=false,stable=false;
+                if(caption){
+                    const auto motion=qApp->property("studio_motion_enabled");
+                    qApp->setProperty("studio_motion_enabled",false);
+                    const auto restoreMotion=qScopeGuard([motion]{qApp->setProperty("studio_motion_enabled",motion);});
+                    submenu->setAttribute(Qt::WA_DontShowOnScreen);
+                    submenu->popup({40,40});
+                    submenu->setActiveAction(nullptr);
+                    submenu->grab().save(workflowOutput_+"/hydro-display-menu.png");
+                    const auto row=submenu->actionGeometry(km);
+                    const QPoint pos(row.right()-39,row.center().y());
+                    const auto checked=km->isChecked();
+                    QMouseEvent move(QEvent::MouseMove,pos,submenu->mapToGlobal(pos),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+                    QApplication::sendEvent(submenu,&move);
+                    shown=QToolTip::isVisible()&&QToolTip::text()==uiText("以船体最低点为基准");
+                    stable=km->isChecked()==checked&&!session_.busy();
+                    QEvent leave(QEvent::Leave);QApplication::sendEvent(submenu,&leave);
+                    submenu->hide();
+                }
+                workflowCase("hydro-display-km-help",caption&&shown&&stable);
+            }
+            const bool visible=std::any_of(model->overlay.markers.cbegin(),model->overlay.markers.cend(),
+                [](const auto& marker){return marker.key=="displacement";});
+            const bool expected=command["shown"].toBool();
+            workflowCase("hydro-display-overlay-"+label,displacement&&displacement->isChecked()==expected&&
+                model->hydroFeatures[0]==expected&&visible==expected&&
+                std::all_of(views_.begin(),views_.end(),[](auto* view){return view->hydroVisible();}));
+            if(command["toggle"].toBool()&&displacement&&displacement->isEnabled())displacement->trigger();
+        }
         else if(kind=="restore_notice_check"){
             auto* notice=findChild<QWidget*>("StartupRestoreNotice");
             if(command["action"]=="verify_open"){
@@ -1833,6 +1966,56 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 break;
             }
             if(!session_.busy()){finishWorkflow("Could not change the lines-plan layer from the left panel");return;}
+        }
+        else if(kind=="sweep_lines_layers"){
+            linesDialog_->setAttribute(Qt::WA_DontShowOnScreen);
+            linesAction_->trigger();
+            QApplication::processEvents();
+            QSet<fs::EntityId> occupied;
+            for(const auto& face:session_.model()->faces)occupied.insert(face.layer);
+            const auto checks=linesLayers_->findChildren<QCheckBox*>();
+            QList<QCheckBox*> candidates;
+            for(auto* check:checks){
+                if(check->isEnabled()&&check->isChecked()&&
+                   occupied.contains(check->property("calculation_layer_id").toULongLong()))
+                    candidates.append(check);
+            }
+            if(candidates.size()<2){
+                finishWorkflow("The lines-plan fixture requires two included layers with faces");return;
+            }
+            auto* first=candidates[0];
+            auto* second=candidates[1];
+            first->click();
+            workflowCase("lines-layer-panel-stays-enabled-while-redrawing",session_.busy()&&
+                !first->isChecked()&&first->isEnabled()&&second->isEnabled());
+            first->click();
+            workflowCase("lines-layer-panel-accepts-rapid-reversal",session_.busy()&&first->isChecked());
+            const auto checkCenter=[](QCheckBox* box){
+                QStyleOptionButton option;
+                option.initFrom(box);
+                option.text=box->text();
+                return box->mapToGlobal(box->style()->subElementRect(QStyle::SE_CheckBoxIndicator,&option,box).center());
+            };
+            const auto send=[&](QEvent::Type type,QPoint position,Qt::MouseButton button,Qt::MouseButtons buttons){
+                QMouseEvent event(type,first->mapFromGlobal(position),position,button,buttons,Qt::NoModifier);
+                QApplication::sendEvent(first,&event);
+            };
+            const auto start=checkCenter(first),end=checkCenter(second);
+            send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+            send(QEvent::MouseMove,end,Qt::NoButton,Qt::LeftButton);
+            send(QEvent::MouseButtonRelease,end,Qt::LeftButton,Qt::NoButton);
+            workflowCase("lines-layer-panel-sweep-works-while-redrawing",session_.busy()&&
+                first->isEnabled()&&second->isEnabled()&&!first->isChecked()&&!second->isChecked());
+            QJsonArray swept;
+            const auto span=QRect(start,end).normalized();
+            for(auto* check:checks){
+                if(span.contains(checkCenter(check)))swept.append(QJsonValue::fromVariant(check->property("calculation_layer_id")));
+            }
+            workflowArtifacts_["swept_lines_layers"]=swept;
+            workflowArtifacts_["last_swept_lines_layer"]=QJsonValue::fromVariant(second->property("calculation_layer_id"));
+            const auto picture=workflowOutput_+"/lines-layer-panel-during-redraw.png";
+            if(linesDialog_->grab().save(picture))workflowArtifacts_["lines_layer_panel_during_redraw"]=picture;
+            if(!session_.busy()){finishWorkflow("Could not queue lines-plan layer changes");return;}
         }
         else if(kind=="lines_window_check"){
             qApp->setQuitOnLastWindowClosed(false);
@@ -2015,7 +2198,53 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
         }
         else if(kind=="save")session_.save(path);
-        else if(kind=="new_hull")session_.newHull(command["fields"].toObject());
+        else if(kind=="new_hull"){
+            if(!command["via_dialog"].toBool())session_.newHull(command["fields"].toObject());
+            else{
+                QTimer::singleShot(0,this,[this,command]{
+                    auto* dialog=frontStudioDialog();
+                    if(!dialog||dialog->property("modeling_operation")!="new"){finishWorkflow("New hull dialog did not open");return;}
+                    QComboBox* units=nullptr;
+                    for(auto* widget:dialog->findChildren<QComboBox*>())
+                        if(widget->property("field")=="units")units=widget;
+                    if(!units){dialog->reject();finishWorkflow("New hull unit selector missing");return;}
+                    const auto dimensions=command["fields"].toObject();
+                    const auto snapshot=[&]{
+                        QJsonObject result;
+                        for(auto* field:dialog->findChildren<QDoubleSpinBox*>()){
+                            const auto name=field->property("field").toString();
+                            result[name]=QJsonObject{{"suffix",field->suffix()},{"value",field->value()}};
+                        }
+                        return result;
+                    };
+                    QJsonArray choices;
+                    for(int i=0;i<units->count();++i)
+                        choices.append(QJsonObject{{"id",units->itemData(i).toString()},{"label",units->itemText(i)}});
+                    const auto initial=units->currentData().toString();
+                    QJsonObject converted;
+                    for(const auto& choice:command["unit_sequence"].toArray()){
+                        const auto id=choice.toString();
+                        const int row=units->findData(id);
+                        if(row<0){dialog->reject();finishWorkflow("New hull unit choice missing");return;}
+                        if(auto* buttons=dynamic_cast<StudioOptionButtons*>(units))buttons->option(row)->click();
+                        else units->setCurrentIndex(row);
+                        converted[id]=snapshot();
+                    }
+                    for(auto* field:dialog->findChildren<QDoubleSpinBox*>()){
+                        const auto name=field->property("field").toString();
+                        if(dimensions.contains(name))field->setValue(dimensions[name].toDouble());
+                    }
+                    workflowArtifacts_["new_hull_unit_dialog"]=QJsonObject{{"choices",choices},{"initial",initial},
+                        {"converted",converted},{"submitted",snapshot()}};
+                    dialog->accept();
+                });
+                modelingDialog("new");
+            }
+        }
+        else if(kind=="open_lines_on_demand"){
+            openLinesWindow();
+            if(session_.busy())return;
+        }
         else if(kind=="update_project")session_.updateProject(command["changes"].toObject());
         else if(kind=="project_action"){
             QList<QAction*> actions;for(auto* action:findChildren<QAction*>())if(action->property("document_operation")=="project_settings")actions.append(action);
@@ -2025,6 +2254,53 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             QTimer::singleShot(0,this,[this,command]{
                 auto* dialog=dynamic_cast<ProjectDialog*>(frontStudioDialog());
                 if(!dialog){finishWorkflow("Project dialog did not open");return;}
+                if(command["step_perpendiculars"].toBool()){
+                    auto* aft=qobject_cast<QDoubleSpinBox*>(dialog->fieldEditor("aft_perpendicular"));
+                    auto* fore=qobject_cast<QDoubleSpinBox*>(dialog->fieldEditor("forward_perpendicular"));
+                    auto* lpp=qobject_cast<QDoubleSpinBox*>(dialog->fieldEditor("length_between_perpendiculars"));
+                    if(!aft||!fore||!lpp){dialog->reject();finishWorkflow("Perpendicular editors not found");return;}
+                    for(auto* tabs:dialog->findChildren<QTabWidget*>())for(int i=0;i<tabs->count();++i)
+                        if(tabs->widget(i)->isAncestorOf(aft))tabs->setCurrentIndex(i);
+                    dialog->setProperty("project_probe_live",true);
+                    const auto click=[](QWidget* widget,const QPoint& point){
+                        QMouseEvent press(QEvent::MouseButtonPress,point,widget->mapToGlobal(point),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                        QMouseEvent release(QEvent::MouseButtonRelease,point,widget->mapToGlobal(point),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                        QApplication::sendEvent(widget,&press);
+                        QApplication::sendEvent(widget,&release);
+                    };
+                    QTimer::singleShot(30,dialog,[this,dialog,aft,fore,lpp,click]{
+                        const int aftWidth=aft->width(),foreWidth=fore->width();
+                        const double aftStart=aft->value(),foreStart=fore->value();
+                        for(int i=0;i<4;++i){
+                            for(auto* box:{aft,fore})if(auto* editor=box->findChild<QLineEdit*>())click(editor,{5,editor->height()/2});
+                        }
+                        QTimer::singleShot(30,dialog,[this,dialog,aft,fore,lpp,click,aftWidth,foreWidth,aftStart,foreStart]{
+                            workflowCase("project-perpendicular-focus-keeps-width",aft->width()==aftWidth&&fore->width()==foreWidth&&
+                                aft->value()==aftStart&&fore->value()==foreStart&&!session_.busy());
+                            const auto step=[&](QDoubleSpinBox* box,QStyle::SubControl arrow){
+                                QStyleOptionSpinBox option;option.initFrom(box);option.buttonSymbols=box->buttonSymbols();option.frame=box->hasFrame();
+                                const auto hit=box->style()->subControlRect(QStyle::CC_SpinBox,&option,arrow,box);
+                                if(hit.isValid())click(box,hit.center());
+                            };
+                            for(int i=0;i<3;++i)step(aft,QStyle::SC_SpinBoxUp);
+                            workflowCase("project-perpendicular-stepping-accumulates-before-submit",!session_.busy()&&
+                                std::abs(aft->value()-aftStart-3*aft->singleStep())<1e-8);
+                            dialog->applyChanges();
+                            workflowCase("project-perpendicular-arrows-enabled-during-submit",session_.busy()&&aft->isEnabled()&&fore->isEnabled());
+                            step(aft,QStyle::SC_SpinBoxUp);
+                            for(int i=0;i<2;++i)step(fore,QStyle::SC_SpinBoxDown);
+                            workflowCase("project-perpendicular-lpp-updates-during-submit",
+                                std::abs(aft->value()-aftStart-4*aft->singleStep())<1e-8&&
+                                std::abs(fore->value()-foreStart+2*fore->singleStep())<1e-8&&
+                                std::abs(lpp->value()-(fore->value()-aft->value()))<1e-8);
+                            dialog->reject();
+                        });
+                    });
+                    QTimer::singleShot(15000,dialog,[this,dialog]{
+                        workflowCase("project-perpendicular-submit-timeout",false);dialog->QDialog::reject();
+                    });
+                    return;
+                }
                 if(command["observe_fields"].toBool()){
                     QJsonArray fields;
                     for(const auto* field:dialog->findChildren<QWidget*>()){
@@ -2042,13 +2318,50 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     if(it.key()=="align_to_baseline"&&it.value().isBool()&&qobject_cast<QPushButton*>(found[0]))align=it.value().toBool();
                     else if(auto* box=qobject_cast<QCheckBox*>(found[0]);box&&it.value().isBool())box->setChecked(it.value().toBool());
                     else if(auto* box=qobject_cast<QLineEdit*>(found[0]);box&&it.value().isString())box->setText(it.value().toString());
-                    else if(auto* box=qobject_cast<QComboBox*>(found[0]);box&&it.value().isDouble()&&it.value().toDouble()==it.value().toInt()&&it.value().toInt()>=0&&it.value().toInt()<box->count())box->setCurrentIndex(it.value().toInt());
+                    else if(auto* box=qobject_cast<QComboBox*>(found[0]);box){
+                        const int index=it.key()=="units"&&it.value().isString()
+                            ?box->findData(it.value().toString()):it.value().toInt(-1);
+                        if(index<0||index>=box->count()){
+                            dialog->reject();finishWorkflow("Project choice is unavailable");return;
+                        }
+                        if(auto* row=dynamic_cast<StudioOptionButtons*>(box))row->option(index)->click();
+                        else box->setCurrentIndex(index);
+                    }
+                    else if(auto* choice=dynamic_cast<StudioSlidingChoice*>(found[0]);choice&&it.value().isDouble()&&it.value().toDouble()==it.value().toInt(-1)&&choice->option(it.value().toInt())){
+                        const int before=choice->currentIndex();
+                        const auto motion=qApp->property("studio_motion_enabled");
+                        qApp->setProperty("studio_motion_enabled",true);
+                        const auto restoreMotion=qScopeGuard([motion]{qApp->setProperty("studio_motion_enabled",motion);});
+                        choice->option(it.value().toInt())->click();
+                        const auto* animation=choice->findChild<QVariantAnimation*>();
+                        QJsonArray options;
+                        for(auto* option:choice->findChildren<QToolButton*>(Qt::FindDirectChildrenOnly))
+                            options.append(QJsonObject{{"text",option->text()},{"x",option->x()},{"y",option->y()},
+                                                       {"visible",option->isVisible()},{"checked",option->isChecked()}});
+                        const auto path=workflowOutput_+"/project-subdivision.png";
+                        dialog->grab().save(path);
+                        workflowArtifacts_["project_subdivision_choice"]=QJsonObject{
+                            {"before",before},{"selected",choice->currentIndex()},{"options",options},
+                            {"animation_started",animation&&animation->state()==QAbstractAnimation::Running&&
+                                animation->startValue().toInt()==before&&animation->endValue().toInt()==choice->currentIndex()},
+                            {"image",path}};
+                    }
                     else if(auto* box=qobject_cast<QDoubleSpinBox*>(found[0]);box&&!box->isReadOnly()&&it.value().isDouble()&&it.value().toDouble()>=box->minimum()&&it.value().toDouble()<=box->maximum())box->setValue(it.value().toDouble());
                     else if(auto* box=qobject_cast<QSpinBox*>(found[0]);box&&it.value().isDouble()&&it.value().toDouble()==it.value().toInt()&&it.value().toInt()>=box->minimum()&&it.value().toInt()<=box->maximum())box->setValue(it.value().toInt());
                     else {dialog->reject();finishWorkflow("Project field is outside the safe probe adapter");return;}
                 }
                 if(command["observe_fields"].toBool()){
                     QJsonObject numbers;
+                    QJsonObject choices;
+                    for(auto* combo:dialog->findChildren<QComboBox*>())if(auto* row=dynamic_cast<StudioOptionButtons*>(combo)){
+                        QJsonArray options;
+                        for(int i=0;i<row->count();++i){
+                            auto* button=row->option(i);
+                            options.append(QJsonObject{{"text",button->text()},{"checked",button->isChecked()},{"enabled",button->isEnabled()}});
+                        }
+                        choices[row->property("modelField").toString()]=options;
+                    }
+                    workflowArtifacts_["project_option_buttons"]=choices;
                     for(const auto* field:dialog->findChildren<QDoubleSpinBox*>()){
                         const auto key=field->property("modelField").toString();
                         if(!key.isEmpty())numbers[key]=QJsonObject{{"value",field->value()},{"read_only",field->isReadOnly()},{"enabled",field->isEnabled()},{"suffix",field->suffix()}};
@@ -2058,13 +2371,24 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     auto states=workflowArtifacts_["project_field_states"].toArray();states.append(numbers);
                     workflowArtifacts_["project_field_states"]=states;
                     if(command["capture_dimensions"].toBool()){
-                        auto* target=dialog->findChild<QWidget*>("project_aft_perpendicular");
+                        auto* target=qobject_cast<QDoubleSpinBox*>(dialog->fieldEditor("aft_perpendicular"));
+                        auto* depth=qobject_cast<QDoubleSpinBox*>(dialog->fieldEditor("moulded_depth"));
                         for(auto* tabs:dialog->findChildren<QTabWidget*>())for(int i=0;i<tabs->count();++i)
                             if(target&&tabs->widget(i)->isAncestorOf(target))tabs->setCurrentIndex(i);
                         const auto path=workflowOutput_+QString("/project-dimensions-%1.png").arg(states.size());
                         // Capture the actual page, not the outgoing page's
                         // temporary tab-transition animation overlay.
                         workflowCase("project-dimensions-image",target&&target->parentWidget()->grab().save(path));
+                        if(target&&depth&&!target->isEnabled()&&!depth->isEnabled()){
+                            const auto arrows=[](QDoubleSpinBox* field){
+                                const int width=std::min(32,field->width());
+                                return field->grab(QRect(field->width()-width,0,width,field->height())).toImage();
+                            };
+                            const auto reference=arrows(target);
+                            auto matches=workflowArtifacts_["project_disabled_stepper_matches"].toArray();
+                            matches.append(!reference.isNull()&&reference==arrows(depth));
+                            workflowArtifacts_["project_disabled_stepper_matches"]=matches;
+                        }
                     }
                 }
                 if(command["expect_invalid"].toBool()){
@@ -2085,7 +2409,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     });
                     poll->start();
                     auto* author=qobject_cast<QLineEdit*>(dialog->fieldEditor("created_by"));
-                    if(author)QMetaObject::invokeMethod(author,"editingFinished",Qt::DirectConnection);
+                    if(author&&changes.contains("created_by"))QMetaObject::invokeMethod(author,"editingFinished",Qt::DirectConnection);
                     QTimer::singleShot(15000,dialog,[this,dialog]{
                         workflowCase("project-applied-with-window-open",false,"Timed out waiting for a settings edit");
                         dialog->reject();
@@ -2285,18 +2609,49 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 for(const auto id:face.points){const auto* p=model->point(id);if(p&&!p->locked&&p->batchMovable)points.insert(id);}
             }
             if(points.size()<2){finishWorkflow("No movable face selection");return;}
-            auto* view=views_.front();view->selectDisplayMode("inspect_faces");
-            views_.back()->selectDisplayMode("fill");
-            for(auto* canvas:views_)canvas->fit();
+            for(auto* canvas:views_)canvas->selectDisplayMode("wireframe");
             selectEntities(HullEntity::Face,faces);
+            auto* perspective=views_.back();
+            perspective->fit();
+            perspective->repaint();
+            const QPointF orbitStart=perspective->rect().center();
+            send(perspective,QEvent::MouseButtonPress,orbitStart,Qt::MiddleButton,Qt::MiddleButton);
+            QJsonArray orbitTimes,orbitStages;
+            bool orbitExact=true;
+            auto previous=perspective->project(anchor);
+            perspective->measureDragPaint=true;
+            for(int i=1;i<=12;++i){
+                const auto count=perspective->paintCount;
+                QElapsedTimer elapsed;elapsed.start();
+                send(perspective,QEvent::MouseMove,orbitStart+QPointF(i*8,i*3),Qt::NoButton,Qt::MiddleButton);
+                perspective->repaint();
+                orbitTimes.append(elapsed.nsecsElapsed()/1e6);
+                auto stages=perspective->dragPaintTimings;
+                stages.insert("paint_ms",perspective->lastPaintMs);
+                orbitStages.append(stages);
+                const auto next=perspective->project(anchor);
+                orbitExact&=count!=perspective->paintCount&&next!=previous&&perspective->selectedEntities()==faces;
+                previous=next;
+            }
+            send(perspective,QEvent::MouseButtonRelease,orbitStart+QPointF(96,36),Qt::MiddleButton,Qt::NoButton);
+            perspective->measureDragPaint=false;
+            results["wireframe_orbit"]=QJsonObject{{"frames",orbitTimes},{"stages",orbitStages},
+                {"selected_faces",faces.size()},{"exact",orbitExact&&model==session_.model()}};
+            auto* view=views_.front();
             fs::Vec3 pivot{};
             for(auto id:points){const auto p=model->point(id)->position;pivot.x+=p.x;pivot.y+=p.y;pivot.z+=p.z;}
             pivot={pivot.x/points.size(),pivot.y/points.size(),pivot.z/points.size()};
-            for(const auto& mode:{QStringLiteral("gizmo_move"),QStringLiteral("gizmo_rotate"),QStringLiteral("gizmo_scale")}){
-                for(auto* action:findChildren<QAction*>())if(action->property("operation")==mode)action->trigger();
+            for(const auto& mode:{QStringLiteral("wireframe_gizmo_rotate"),QStringLiteral("gizmo_move"),
+                                  QStringLiteral("gizmo_rotate"),QStringLiteral("gizmo_scale")}){
+                const bool wireframe=mode=="wireframe_gizmo_rotate";
+                const QString operation=wireframe?QStringLiteral("gizmo_rotate"):mode;
+                view->selectDisplayMode(wireframe?"wireframe":"inspect_faces");
+                perspective->selectDisplayMode(wireframe?"wireframe":"fill");
+                for(auto* canvas:views_)canvas->fit();
+                for(auto* action:findChildren<QAction*>())if(action->property("operation")==operation)action->trigger();
                 for(auto* canvas:views_)canvas->repaint();
                 const auto center=view->project(pivot);
-                const bool rotation=mode=="gizmo_rotate";
+                const bool rotation=operation=="gizmo_rotate";
                 const auto start=center+(rotation?QPointF(0,-57):QPointF(53,0));
                 auto sample=std::find_if(model->points.cbegin(),model->points.cend(),[&](const auto& p){
                     return points.contains(p.id)&&std::abs(p.position.x-pivot.x)>.1;
@@ -2778,7 +3133,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
             auto* responder=new QTimer(this);responder->setInterval(5);
             connect(responder,&QTimer::timeout,this,[this,command,responder]{
-                auto* dialog=qobject_cast<QMessageBox*>(frontStudioDialog());
+                auto* dialog=dynamic_cast<StudioQuestion*>(frontStudioDialog());
                 if(!dialog)return;
                 QJsonObject evidence{{"edit_in_flight",session_.busy()},{"owner_minimized",isMinimized()},{"owner_visible",isVisible()},
                     {"dialog_frame_x",dialog->frameGeometry().x()},{"dialog_frame_y",dialog->frameGeometry().y()},
@@ -2803,25 +3158,34 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 int blue=0;const auto icon=dialog->iconPixmap().toImage();
                 for(int y=0;y<icon.height();++y)for(int x=0;x<icon.width();++x){const auto color=icon.pixelColor(x,y);if(color.alpha()>30&&color.blue()>color.green()+15&&color.blue()>color.red()+30)++blue;}
                 evidence["blue_icon_pixels"]=blue;evidence["body_icon_present"]=!icon.isNull();
+                const auto* iconLabel=dialog->findChild<QLabel*>("StudioQuestionIcon");
+                const auto* body=dialog->findChild<QLabel*>("StudioQuestionText");
+                if(iconLabel&&body){
+                    evidence["icon_body_gap"]=body->x()-(iconLabel->x()+iconLabel->width());
+                    evidence["body_width"]=body->width();
+                    evidence["body_height"]=body->height();
+                    evidence["body_wrapped_height"]=body->heightForWidth(body->width());
+                }
                 QDir().mkpath(workflowOutput_+"/views");
                 const auto image=workflowOutput_+"/views/unsaved-close.png";
                 workflowCase("close-prompt-picture",dialog->grab().save(image));evidence["image"]=image;
                 workflowArtifacts_["close_prompt"]=evidence;
                 const int count=property("close_probe_prompt_count").toInt()+1;
                 setProperty("close_probe_prompt_count",count);
-                if(auto* discard=dialog->button(QMessageBox::Discard))setProperty("close_probe_discard_caption",discard->text());
+                if(auto* discard=dialog->choice(QMessageBox::Discard))setProperty("close_probe_discard_caption",discard->text());
                 if(count>1){
-                    responder->stop();dialog->button(QMessageBox::Cancel)->click();
+                    responder->stop();dialog->close();
                     finishWorkflow("Close confirmation repeated after the user chose to continue");return;
                 }
                 const auto decision=command["choice"].toString(command["discard"].toBool()?"discard":"cancel");
-                const auto choice=decision=="discard"?QMessageBox::Discard:decision=="save"?QMessageBox::Save:QMessageBox::Cancel;
+                const int choice=decision=="discard"?int(QMessageBox::Discard):decision=="save"?int(QMessageBox::Save):int(QDialog::Rejected);
                 setProperty("probe_close_decision_ms",workflowTimer_.elapsed());
                 setProperty("probe_close_revision",session_.model()?double(session_.model()->revision):0.);
-                if(command["queued_layers"].toInt()>0&&choice!=QMessageBox::Cancel)new CloseDialogObserver(this);
-                if(auto* button=dialog->button(choice))button->click();
-                if(choice==QMessageBox::Cancel){
+                if(command["queued_layers"].toInt()>0&&choice!=QDialog::Rejected)new CloseDialogObserver(this);
+                if(auto* button=dialog->choice(choice))button->click();
+                if(choice==QDialog::Rejected){
                     responder->stop();
+                    dialog->close();
                     // DefWindowProc(SC_CLOSE) can post WM_CLOSE. Do not finish
                     // the startup workflow until that close prompt was observed.
                     if(command["native_system_close"].toBool()){
@@ -2877,12 +3241,63 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }found[0]->trigger();
         }
         else if(kind=="recent"){
-            QList<QAction*> found;for(auto* action:recentMenu_->actions())if(action->property("file_operation")=="recent"&&action->data().toString()==path)found.append(action);
-            if(found.size()!=1||!found[0]->isEnabled()){
-                workflowCases_.append(QJsonObject{{"name","recent_action_unavailable"},{"status","not_run"}});finishWorkflow();return;
-            }found[0]->trigger();
+            for(auto* action:findChildren<QAction*>()){
+                if(action->property("operation")=="recent_files"){action->trigger();break;}
+            }
+            auto* list=recentWindow_?recentWindow_->findChild<QListWidget*>("RecentModels"):nullptr;
+            QListWidgetItem* target=nullptr;
+            for(int i=0;list&&i<list->count();++i){
+                auto* item=list->item(i);
+                if(QFileInfo(item->data(Qt::UserRole).toString())==QFileInfo(path)&&item->flags().testFlag(Qt::ItemIsEnabled)){
+                    target=item;
+                    break;
+                }
+            }
+            if(!target||!recentWindow_->isVisible()){
+                finishWorkflow("The recent models window did not show the requested path");
+                return;
+            }
+            const auto activate=[this,list,target,observed]{
+                const auto thumbnail=target->data(Qt::UserRole+1).toBool();
+                list->doItemsLayout();
+                const auto viewport=list->viewport()->rect();
+                const int firstRow=list->visualItemRect(list->item(0)).center().y();
+                int visibleFirstRow=0;
+                int visibleCards=0;
+                QSet<int> visibleRows;
+                for(int i=0;i<list->count();++i){
+                    const auto rect=list->visualItemRect(list->item(i));
+                    if(!viewport.contains(rect))continue;
+                    ++visibleCards;
+                    const int row=rect.center().y();
+                    visibleRows.insert(row);
+                    if(row==firstRow)++visibleFirstRow;
+                }
+                setProperty("recent_gallery",QJsonObject{{"file_name",target->text()},{"thumbnail",thumbnail},{"items",list->count()},
+                    {"first_row_visible",visibleFirstRow},{"visible_rows",visibleRows.size()},{"visible_cards",visibleCards},
+                    {"window_width",recentWindow_->width()},{"window_height",recentWindow_->height()},{"viewport_width",viewport.width()}});
+                const auto path=workflowOutput_+"/recent-models.png";
+                if(thumbnail&&recentWindow_->grab().save(path))workflowArtifacts_["recent_gallery_image"]=path;
+                list->setCurrentItem(target);
+                list->itemActivated(target);
+                if(startupObservations_.size()==observed&&!session_.busy()&&!workflowFinished_)startupStep("idle");
+            };
+            const auto thumbnailsReady=[list]{
+                for(int i=0;i<list->count();++i){
+                    const auto* item=list->item(i);
+                    if(item->flags().testFlag(Qt::ItemIsEnabled)&&!item->data(Qt::UserRole+1).isValid())return false;
+                }
+                return true;
+            };
+            if(command["expect_thumbnail"].toBool()&&!thumbnailsReady()){
+                connect(list,&QListWidget::itemChanged,list,[thumbnailsReady,activate]{
+                    if(thumbnailsReady())activate();
+                });
+                QTimer::singleShot(5000,list,[this]{finishWorkflow("Recent model thumbnails did not finish loading");});
+            }else activate();
+            return;
         }else{finishWorkflow("Unknown startup observation command");return;}
         // A first launch, or an absent file, intentionally starts no backend.
-        if(startupObservations_.size()==observed&&!session_.busy()&&!workflowFinished_)startupStep("idle");
+        if(startupObservations_.size()==observed&&!session_.busy()&&!encodingDialog_&&!workflowFinished_)startupStep("idle");
     });
 }

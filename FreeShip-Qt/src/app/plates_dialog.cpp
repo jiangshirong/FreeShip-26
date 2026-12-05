@@ -1,7 +1,9 @@
 #include "layer_panel.h"
+#include "app/studio_theme.h"
 #include "app/ui_language.h"
 #include "preferences_store.h"
 #include "plates_dialog.h"
+#include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
 #include "plate_assembly.h"
@@ -11,6 +13,7 @@
 #include "studio_ui.h"
 #include "studio_automatic_number.h"
 #include "studio_read_ui.h"
+#include "rotation_spotlight.h"
 #include "render/winding_contours.h"
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -42,6 +45,7 @@
 #include <QSaveFile>
 #include <QScopedValueRollback>
 #include <QSignalBlocker>
+#include <QSettings>
 #include <QSplitter>
 #include <QTimer>
 #include <QWheelEvent>
@@ -51,6 +55,7 @@
 #include <QSpinBox>
 #include <QStyle>
 #include <QElapsedTimer>
+#include <QPaintEvent>
 #include <QTemporaryDir>
 #include <QApplication>
 #include <QJsonArray>
@@ -61,6 +66,9 @@
 #include <QtMath>
 
 namespace {
+constexpr auto plateRotationGuideKey = "tutorial/plate_rotation";
+const QColor plateLongerEdge(216,57,44);
+const QColor plateShorterEdge(20,100,202);
 class PlateLayerTree final : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
@@ -103,12 +111,17 @@ class PlateView:public QGraphicsView {
     QPoint last_,press_;bool pan_=false,moved_=false;
     std::optional<QPointF> pivot_;
     QPointF previousArm_;
+    bool rotated_=false;
     void turnTo(QPoint pos){
         const auto arm=QPointF(pos)-viewportTransform().map(*pivot_);
         if(QLineF({},arm).length()<4){previousArm_={};return;}
         if(!previousArm_.isNull()){
             const double cross=previousArm_.y()*arm.x()-previousArm_.x()*arm.y();
-            rotateBy(qRadiansToDegrees(std::atan2(cross,QPointF::dotProduct(previousArm_,arm))));
+            const double degrees=qRadiansToDegrees(std::atan2(cross,QPointF::dotProduct(previousArm_,arm)));
+            if(degrees!=0){
+                rotateBy(degrees);
+                rotated_=true;
+            }
         }
         previousArm_=arm;
     }
@@ -119,14 +132,20 @@ public:
     std::function<void(QPainter*)> overlay;
     std::function<std::optional<QPointF>(QPoint)> rotationCenter;
     std::function<void(double)> rotateBy;
+    std::function<void()> rotationCompleted;
+    std::function<void()> preparePaint;
     std::function<void(QPoint,QPoint)> plateMenu;
-    void cancelRotation(){pivot_.reset();}
+    void cancelRotation(){pivot_.reset();rotated_=false;}
     explicit PlateView(QGraphicsScene* scene,QWidget* parent):QGraphicsView(scene,parent){
         setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setProperty("studio_canvas_kind","plates");
         setMouseTracking(true);
     }
 protected:
+    void paintEvent(QPaintEvent* event)override{
+        if(preparePaint)preparePaint();
+        QGraphicsView::paintEvent(event);
+    }
     void drawForeground(QPainter* painter,const QRectF& rect)override{
         QGraphicsView::drawForeground(painter,rect);
         if(overlay)overlay(painter);
@@ -159,7 +178,14 @@ protected:
         QGraphicsView::mouseMoveEvent(e);
     }
     void mouseReleaseEvent(QMouseEvent* e)override{
-        if(e->button()==Qt::LeftButton&&pivot_){turnTo(e->pos());cancelRotation();hover(hitTest(e->pos()));e->accept();return;}
+        if(e->button()==Qt::LeftButton&&pivot_){
+            turnTo(e->pos());
+            const bool completed=rotated_;
+            cancelRotation();
+            hover(hitTest(e->pos()));
+            if(completed&&rotationCompleted)rotationCompleted();
+            e->accept();return;
+        }
         if(e->button()==Qt::RightButton&&pan_){
             pan_=false;unsetCursor();hover(hitTest(e->pos()));
             if(!moved_&&(e->pos()-press_).manhattanLength()<QApplication::startDragDistance()&&plateMenu)
@@ -175,14 +201,6 @@ protected:
     }
 };
 struct PlateStyle {bool fill=true,interior=false,errors=false,dimensions=false,names=true,submerged=true,boxes=false;std::array<bool,4> sections{true,true,true,true};};
-// Device caches accelerate interactive translation only. Exports and print
-// render the original paths at the destination resolution, including PDF vectors.
-class UncachedPlateRender {
-    QVector<QPair<QGraphicsItem*,QGraphicsItem::CacheMode>> saved_;
-public:
-    explicit UncachedPlateRender(const QVector<QGraphicsItem*>& items){for(auto* item:items){saved_.append({item,item->cacheMode()});item->setCacheMode(QGraphicsItem::NoCache);}}
-    ~UncachedPlateRender(){for(const auto& entry:saved_)entry.first->setCacheMode(entry.second);}
-};
 void paintPlateBackground(QPainter& painter,const QRectF& rect,double gridX,double gridY){
     painter.fillRect(rect,Qt::white);QPen pen(QColor(220,225,232));pen.setCosmetic(true);painter.setPen(pen);
     if(gridX>0&&rect.width()/gridX<500){double first=std::ceil(rect.left()/gridX)*gridX;for(int i=0;i<501;++i){double x=first+i*gridX;if(x>rect.right())break;painter.drawLine(QPointF(x,rect.top()),QPointF(x,rect.bottom()));}}
@@ -253,6 +271,7 @@ private:
 class PlateItem:public QGraphicsItem {
 public:
     quint64 paintCalls=0;
+    bool exactGeometry=false;
     fs::DevelopedPlate& plate;PlateStyle style;QPainterPath fill,under,screenFill,screenUnder;QVector<QLineF> boundary,inner,positive,negative;
     QColor underwaterColor;QVector<fs::PlateCurve> screenCurves;
     QVector<int> boundaryIndices;
@@ -297,14 +316,12 @@ public:
     QPainterPath shape()const override{return fill;}
     void paint(QPainter* painter,const QStyleOptionGraphicsItem*,QWidget*)override{
         ++paintCalls;painter->setRenderHint(QPainter::Antialiasing);painter->setPen(Qt::NoPen);
-        // NoCache is used for exact export/reference rendering. Screen contours
-        // retain identical winding while omitting cancelling internal edges.
-        const bool original=cacheMode()==NoCache;
-        if(style.fill){painter->fillPath(original?fill:screenFill,plate.color);if(style.submerged)painter->fillPath(original?under:screenUnder,underwaterColor);}
+        // Screen contours retain identical winding while omitting cancelling internal edges.
+        if(style.fill){painter->fillPath(exactGeometry?fill:screenFill,plate.color);if(style.submerged)painter->fillPath(exactGeometry?under:screenUnder,underwaterColor);}
         auto lines=[&](const QVector<QLineF>& ls,QColor c,double width){QPen pen(c);pen.setWidthF(width);pen.setCosmetic(true);painter->setPen(pen);painter->drawLines(ls);};
         if(style.interior)lines(inner,QColor(174,183,194),.7);
         lines(boundary,isSelected()?QColor(0,117,190):QColor(39,55,73),isSelected()?2:1);
-        if(style.errors){lines(positive,QColor(216,57,44),1.4);lines(negative,QColor(20,100,202),1.4);}
+        if(style.errors){lines(positive,plateLongerEdge,1.4);lines(negative,plateShorterEdge,1.4);}
         for(const auto& c:screenCurves)if(style.sections[c.kind-1]){QPen pen(c.color);pen.setCosmetic(true);painter->setPen(pen);painter->drawPolyline(c.points);}
         if(style.boxes){QPen pen(QColor(140,150,165),1,Qt::DashLine);pen.setCosmetic(true);painter->setPen(pen);painter->setBrush(Qt::NoBrush);painter->drawRect(boundingRect());}
     }
@@ -314,8 +331,29 @@ public:
         return QGraphicsItem::itemChange(change,value);
     }
 };
+
+// Print and exports draw the original paths at the destination resolution.
+class UncachedPlateRender {
+    QVector<QPair<PlateItem*,QGraphicsItem::CacheMode>> saved_;
+public:
+    explicit UncachedPlateRender(const QVector<QGraphicsItem*>& items){
+        for(auto* item:items){
+            auto* plate=static_cast<PlateItem*>(item);
+            saved_.append({plate,plate->cacheMode()});
+            plate->exactGeometry=true;
+            plate->setCacheMode(QGraphicsItem::NoCache);
+        }
+    }
+    ~UncachedPlateRender(){
+        for(const auto& [plate,mode]:saved_){
+            plate->exactGeometry=false;
+            plate->setCacheMode(mode);
+        }
+    }
+};
 }
 PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QDialog(parent),session_(session),hidden_(hidden){
+    if(!hidden_)rotationGuideSettings_=PreferencesStore::defaultFilename()+".views.ini";
     setStudioWindowIcon(this,"Face");
     setProperty("calculation_title_source",QStringLiteral("板材展开"));setWindowTitle(uiText("板材展开"));resize(1320,850);if(hidden)setAttribute(Qt::WA_DontShowOnScreen);
     auto* layout=new QVBoxLayout(this);auto* tools=new QHBoxLayout;layout->addLayout(tools);
@@ -328,7 +366,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     tools->addStretch();
     rotationPresets_=new QWidget(this);
     auto* presetLayout=new QHBoxLayout(rotationPresets_);presetLayout->setContentsMargins(0,0,0,0);
-    for(int angle:{-90,-5,-1,1,5,90}){
+    for(int angle:{-90,-5,-1,0,1,5,90}){
         auto* preset=new QPushButton(QString::number(angle)+QChar(0x00b0),rotationPresets_);
         preset->setFixedWidth(preset->fontMetrics().horizontalAdvance(QStringLiteral("-90°"))+20);
         preset->setAutoDefault(false);preset->setProperty("plate_angle",angle);
@@ -347,7 +385,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     sidebarSplit->setMinimumWidth(330);
     auto* layerPanel=new QFrame;
     layerPanel->setObjectName("PlateLayerSelection");
-    layerPanel->setStyleSheet("QFrame#PlateLayerSelection{background:#fafcfa;border:1px solid #a8c0b5;border-radius:6px;}"
+    setStudioStyle(layerPanel,"QFrame#PlateLayerSelection{background:#fafcfa;border:1px solid #a8c0b5;border-radius:6px;}"
         "QTreeWidget#PlateLayerTree{background:#fafcfa;border:0;}"
         "QTreeView#PlateLayerTree::item{min-height:24px;}"
         "QTreeView#PlateLayerTree::item:selected{background:#e0eee6;color:#234d42;}"
@@ -372,7 +410,8 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     auto* sidebar=new QWidget;auto* side=new QVBoxLayout(sidebar);
     side->setSizeConstraint(QLayout::SetMinimumSize);
     auto toggle=[&](QString text,QString field,bool checked){auto*c=new QCheckBox(text);c->setChecked(checked);c->setProperty("plate_display",field);side->addWidget(c);connect(c,&QCheckBox::toggled,this,[this]{updateItems();});return c;};
-    fill_=toggle(uiText("填色"),"fill",true);submerged_=toggle(uiText("水下着色"),"submerged",true);interior_=toggle(uiText("内部边"),"interior",false);errors_=toggle(uiText("边长误差：红色伸长，蓝色缩短"),"errors",false);
+    fill_=toggle(uiText("填色"),"fill",true);submerged_=toggle(uiText("水下着色"),"submerged",true);interior_=toggle(uiText("内部边"),"interior",false);errors_=toggle({},"errors",false);
+    bindUiText(errors_,"text","边长误差");
     names_=toggle(uiText("板片名称"),"names",true);dimensions_=toggle(uiText("角点坐标（当前布局）"),"dimensions",false);boxes_=toggle(uiText("包围框"),"boxes",false);
     const QStringList labels{uiText("横剖线"),uiText("纵剖线"),uiText("水线"),uiText("斜剖线")};for(int i=0;i<4;++i)sections_[i]=toggle(labels[i],"section"+QString::number(i+1),true);
     auto* gridForm=new QFormLayout;side->addLayout(gridForm);
@@ -413,7 +452,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     metrics_->setItemDelegate(new StudioWidgetCellDelegate(metrics_));metrics_->setAlternatingRowColors(false);metrics_->setShowGrid(false);
     metrics_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);metrics_->horizontalHeader()->setStretchLastSection(false);
     metrics_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);metrics_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    metrics_->setStyleSheet("QTableWidget#PlateMetrics{background:#ffffff;border:1px solid #d8e2dc;border-radius:6px;color:#24463d} QTableWidget#PlateMetrics::item{border:0;border-bottom:1px solid #edf1ee;padding:5px 7px;} QTableWidget#PlateMetrics QHeaderView::section{background:#eef3f0;border:0;padding:6px;color:#365e50;}");
+    setStudioStyle(metrics_,"QTableWidget#PlateMetrics{background:#ffffff;border:1px solid #d8e2dc;border-radius:6px;color:#24463d} QTableWidget#PlateMetrics::item{border:0;border-bottom:1px solid #edf1ee;padding:5px 7px;} QTableWidget#PlateMetrics QHeaderView::section{background:#eef3f0;border:0;padding:6px;color:#365e50;}");
     metrics_->hide();side->addWidget(metrics_);
     diagnosticNote_=new StudioMessage(StudioMessageRole::Warning);diagnosticNote_->hide();side->addWidget(diagnosticNote_);
     plateNote_=new StudioMessage(StudioMessageRole::Explanation,uiText("展开误差不等于材料成形余量。"));side->addWidget(plateNote_);
@@ -423,6 +462,43 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     scene_=new PlateScene(this);view_=new PlateView(scene_,this);view_->setTransformationAnchor(QGraphicsView::NoAnchor);view_->setRenderHints(QPainter::Antialiasing|QPainter::TextAntialiasing);splitter->addWidget(view_);splitter->setSizes({400,900});
     status_=new StudioMessage(StudioMessageRole::Feedback);status_->enableMathNotation();status_->setObjectName("PlateStatus");layout->addWidget(status_);
     auto* sheetView=static_cast<PlateView*>(view_);
+    sheetView->preparePaint=[this]{
+        const auto camera=view_->viewportTransform();
+        const auto viewport=view_->viewport()->size();
+        for(auto* item:items_){
+            auto* plate=static_cast<PlateItem*>(item);
+            if(!plate->isVisible()||plate->exactGeometry)continue;
+            const auto bounds=plate->deviceTransform(camera).mapRect(plate->boundingRect()).toAlignedRect();
+            // Qt scrolls partial item pixmaps for plates larger than the
+            // viewport. At fractional DPI their exposed strips can leave gaps.
+            const bool fits=bounds.width()+2<=viewport.width()&&bounds.height()+2<=viewport.height();
+            const auto mode=fits?QGraphicsItem::DeviceCoordinateCache:QGraphicsItem::NoCache;
+            if(plate->cacheMode()!=mode)plate->setCacheMode(mode);
+        }
+    };
+    auto* errorLegend=new QFrame(view_->viewport());
+    errorLegend->setObjectName("PlateEdgeErrorLegend");
+    errorLegend->setAttribute(Qt::WA_TransparentForMouseEvents);
+    setStudioStyle(errorLegend,"QFrame#PlateEdgeErrorLegend { background:#ffffff; border:1px solid #d8e2dc; border-radius:5px; }");
+    auto* legendRow=new QHBoxLayout(errorLegend);
+    legendRow->setContentsMargins(8,4,8,4);
+    legendRow->setSpacing(6);
+    legendRow->setSizeConstraint(QLayout::SetFixedSize);
+    for(const auto& [color,caption]:{std::pair{plateLongerEdge,"展开后变长"},std::pair{plateShorterEdge,"展开后变短"}}){
+        if(legendRow->count())legendRow->addSpacing(6);
+        auto* swatch=new QLabel(errorLegend);
+        swatch->setFixedSize(24,3);
+        QPixmap line(24,3);
+        line.fill(color);
+        swatch->setPixmap(line);
+        legendRow->addWidget(swatch,0,Qt::AlignVCenter);
+        auto* label=new QLabel(errorLegend);
+        bindUiText(label,"text",caption);
+        legendRow->addWidget(label);
+    }
+    errorLegend->move(10,10);
+    errorLegend->setVisible(errors_->isChecked());
+    connect(errors_,&QCheckBox::toggled,errorLegend,&QWidget::setVisible);
     const auto openPlateMenu=[this](int row,QPoint global){
         if(!data_||session_.busy())return;
         if(row<0)row=currentPlate();
@@ -462,6 +538,7 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         placePlate(row);
         rotationPresets_->show();
     };
+    sheetView->rotationCompleted=[this]{finishRotationGuide(true);};
     sheetView->hitTest=[this](QPoint pos){return edgeAt(pos);};
     sheetView->hover=[this](PlateEdgeHit hit){
         if(hovered_.sameStroke(hit))return;
@@ -738,6 +815,35 @@ void PlatesDialog::refreshState(){
         if(widget->property("plate_display").isValid())widget->setEnabled(idle&&result);
     }
     fontSize_->setEnabled(idle&&result);
+    refreshRotationGuide(idle&&visible);
+}
+void PlatesDialog::refreshRotationGuide(bool canRotate){
+    if(rotationGuideSettings_.isEmpty())return;
+    if(!canRotate||!isVisible()){
+        delete rotationGuide_.data();
+        return;
+    }
+    if(rotationGuide_||rotationGuideQueued_)return;
+    rotationGuideQueued_=true;
+    QTimer::singleShot(0,this,[this]{
+        rotationGuideQueued_=false;
+        if(!isVisible()||session_.busy()||!data_||
+           std::none_of(data_->plates.cbegin(),data_->plates.cend(),[](const auto& plate){return plate.visible;}))return;
+        QSettings settings(rotationGuideSettings_,QSettings::IniFormat);
+        if(settings.contains(plateRotationGuideKey)){
+            rotationGuideSettings_.clear();
+            return;
+        }
+        rotationGuide_=showRotationSpotlight(this,view_->viewport(),RotationSpotlightTarget::Plate,
+                                             [this]{finishRotationGuide(false);});
+    });
+}
+void PlatesDialog::finishRotationGuide(bool completed){
+    if(!rotationSpotlightActive(rotationGuide_))return;
+    QSettings settings(rotationGuideSettings_,QSettings::IniFormat);
+    if(!settings.contains(plateRotationGuideKey))
+        settings.setValue(plateRotationGuideKey,completed?"completed":"skipped");
+    finishRotationSpotlight(rotationGuide_);
 }
 void PlatesDialog::showFailure(const QString& text){requestLayers_.clear();failure_=text;status_->setMessage(uiText(text),StudioMessageRole::Warning);refreshState();}
 void PlatesDialog::receive(const QJsonObject& object){
@@ -824,11 +930,13 @@ void PlatesDialog::changeEvent(QEvent* event){
 }
 void PlatesDialog::hideEvent(QHideEvent* event){
     QDialog::hideEvent(event);
+    delete rotationGuide_.data();
     if(onDiagnosticFaces)onDiagnosticFaces({},0,{});
 }
 void PlatesDialog::showEvent(QShowEvent* event){
     QDialog::showEvent(event);
     refreshDiagnosticFaces();
+    refreshState();
 }
 void PlatesDialog::refreshDiagnosticFaces(){
     view_->viewport()->update();
@@ -919,7 +1027,7 @@ void PlatesDialog::select(int row){
         const double value=row==3?100*m["signed_area_error"].toDouble()/m["reference_area"].toDouble():
             m[keys[row]].toDouble()*(row>=2&&row<=5?multiplier:1);
         const QStringList cells{labels[row],tableNumber::display(value),units[row]};
-        for(int col=0;col<3;++col){auto* item=new QTableWidgetItem(cells[col]);item->setTextAlignment(col==1?Qt::AlignRight|Qt::AlignVCenter:Qt::AlignLeft|Qt::AlignVCenter);if(col==1)item->setToolTip(QString::number(value,'g',17));metrics_->setItem(row,col,item);}
+        for(int col=0;col<3;++col){auto* item=new QTableWidgetItem(cells[col]);item->setTextAlignment(col==1?Qt::AlignRight|Qt::AlignVCenter:Qt::AlignLeft|Qt::AlignVCenter);if(col==1){item->setToolTip(QString::number(value,'g',17));item->setData(spreadsheet::ValueRole,value);}metrics_->setItem(row,col,item);}
         metrics_->setRowHeight(row,44);
     }
     const int scrollHeight=metrics_->style()->pixelMetric(QStyle::PM_ScrollBarExtent,nullptr,metrics_);
@@ -1171,6 +1279,69 @@ QJsonObject PlatesDialog::measureDrag(){
         if(!wheel)mouse(QEvent::MouseButtonRelease,anchor,Qt::RightButton,Qt::NoButton);
         cameras.append(QJsonObject{{"kind",wheel?"wheel":"pan"},{"frames_ms",frames}});
     }
+    // Reproduce the reported sequence with native-DPI frames and several
+    // small drags. Full-size single snapshots skip the pixmap's scroll history.
+    fit();
+    const bool showedNames=names_->isChecked(), showedErrors=errors_->isChecked();
+    names_->setChecked(false);
+    errors_->setChecked(true);
+    const QPoint anchor=viewport->rect().center();
+    const qreal ratio=viewport->devicePixelRatioF();
+    auto capture=[&]{
+        QImage frame(QSize(qCeil(viewport->width()*ratio),qCeil(viewport->height()*ratio)),QImage::Format_RGB32);
+        frame.setDevicePixelRatio(ratio);
+        QPainter painter(&frame);
+        viewport->render(&painter,QPoint(),QRegion(),QWidget::DrawWindowBackground);
+        return frame;
+    };
+    const auto panMouse=[&](QEvent::Type type,QPoint pos,Qt::MouseButton button,Qt::MouseButtons buttons){
+        QMouseEvent event(type,pos,viewport->mapToGlobal(pos),button,buttons,Qt::NoModifier);
+        QApplication::sendEvent(viewport,&event);
+    };
+    qint64 panWhitePixels=0, panScannedPixels=0;
+    int zoomPanFrames=0, clippedFrames=0;
+    const auto measureWhiteGaps=[&](const QImage& frame){
+        QVector<QPoint> candidates;
+        QVector<int> run(frame.width());
+        const auto white=qRgb(255,255,255);
+        for(int y=0;y<=frame.height();++y){
+            const auto* row=y<frame.height()?reinterpret_cast<const QRgb*>(frame.constScanLine(y)):nullptr;
+            for(int x=1;x+1<frame.width();++x){
+                if(row&&row[x]==white&&row[x-1]!=white&&row[x+1]!=white){++run[x];continue;}
+                if(run[x]>=8)
+                    for(int at=y-run[x];at<y;++at)candidates.append(QPoint(x,at));
+                run[x]=0;
+            }
+        }
+        panScannedPixels+=candidates.size();
+        if(candidates.isEmpty())return;
+        const UncachedPlateRender exact(items_);
+        const auto reference=capture();
+        for(const QPoint p:candidates)if(reference.pixel(p)!=qRgb(255,255,255))++panWhitePixels;
+    };
+    for(int steps:{3,6,10}){
+        fit();
+        for(int step=0;step<steps;++step){
+            QWheelEvent wheel(anchor,viewport->mapToGlobal(anchor),QPoint{},QPoint(0,120),Qt::NoButton,
+                              Qt::NoModifier,Qt::NoScrollPhase,false);
+            QApplication::sendEvent(viewport,&wheel);
+        }
+        capture();
+        panMouse(QEvent::MouseButtonPress,anchor,Qt::RightButton,Qt::RightButton);
+        for(const QPoint delta:{QPoint(16,5),QPoint(33,12),QPoint(39,1),QPoint(51,-4),
+                                 QPoint(37,2),QPoint(23,5),QPoint(-10,-4),QPoint(-37,-13)}){
+            panMouse(QEvent::MouseMove,anchor+delta,Qt::NoButton,Qt::RightButton);
+            const auto frame=capture();
+            ++zoomPanFrames;
+            const auto bounds=view_->viewportTransform().mapRect(item->sceneBoundingRect());
+            if(bounds.width()>viewport->width()*1.2||bounds.height()>viewport->height()*1.2)
+                ++clippedFrames;
+            measureWhiteGaps(frame);
+        }
+        panMouse(QEvent::MouseButtonRelease,anchor+QPoint(-37,-13),Qt::RightButton,Qt::NoButton);
+    }
+    errors_->setChecked(showedErrors);
+    names_->setChecked(showedNames);
     fit();
     QTemporaryDir images;const auto a=images.filePath("cached.png"),b=images.filePath("uncached.png");
     const auto firstError=exportFile(a,"png");
@@ -1188,6 +1359,8 @@ QJsonObject PlatesDialog::measureDrag(){
     QString secondError;{UncachedPlateRender reference(items_);secondError=exportFile(b,"png");}
     const bool rasterEqual=firstError.isEmpty()&&secondError.isEmpty()&&QImage(a)==QImage(b);
     return {{"canvas_navigation",navigation},{"screen_interior_pixels",interiorPixels},{"screen_missing_pixels",missingPixels},{"png_cache_and_camera_independent",rasterEqual},{"first_render_ms",first},{"modes",modes},{"faces",item->plate.faces.size()},{"viewport_width",viewport->width()},{"viewport_height",viewport->height()},
+        {"zoom_pan_frames",zoomPanFrames},{"zoom_pan_clipped_frames",clippedFrames},{"zoom_pan_white_pixels",panWhitePixels},
+        {"zoom_pan_white_candidates",panScannedPixels},{"device_pixel_ratio",ratio},
         {"camera_modes",cameras},{"before_layout",before["layout"]},{"after_layout",result()["layout"]},{"data_restored",result()==before},{"dxf_restored",data_->dxf({true,true,true,true})==dxf},{"text_restored",data_->text()==text}};
 }
 struct PlatesDialog::PdfSheet {
@@ -1241,7 +1414,7 @@ struct PlatesDialog::PdfSheet {
             if(part.style.fill){ink(part.fill,part.color);if(part.style.submerged)ink(part.under,part.waterColor);}
             if(part.style.interior)lines(part.inner,QColor(174,183,194),.7);
             lines(part.boundary,QColor(39,55,73),1);
-            if(part.style.errors){lines(part.positive,QColor(216,57,44),1.4);lines(part.negative,QColor(20,100,202),1.4);}
+            if(part.style.errors){lines(part.positive,plateLongerEdge,1.4);lines(part.negative,plateShorterEdge,1.4);}
             for(const auto& curve:part.curves)if(part.style.sections[curve.kind-1]){QPainterPath path;path.addPolygon(curve.points);ink(path,curve.color,1);}
             if(part.style.boxes){QPainterPath path;path.addRect(part.bounds);ink(path,QColor(140,150,165),1,true);}
         }

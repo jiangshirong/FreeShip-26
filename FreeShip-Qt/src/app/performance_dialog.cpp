@@ -5,6 +5,11 @@
 #include "preferences_store.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "performance_dialog.h"
+#include "developer_mode.h"
+#include "length_presentation.h"
+#include "modeling_length_unit.h"
+#include "core/calculation_units.h"
+#include "spreadsheet_transfer.h"
 #include "table_number.h"
 #include "core/development_calculation_samples.h"
 #include "core/principal_dimensions.h"
@@ -20,9 +25,11 @@
 #include "maneuver_report.h"
 #include "core/water_viscosity.h"
 #include <QInputDialog>
+#include <QDialogButtonBox>
 #include "grid_preview_panel.h"
 #include <QApplication>
 #include <QCheckBox>
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
@@ -405,20 +412,25 @@ public:
     QVariant data(const QModelIndex& i,int role)const override{
         if(!i.isValid()||i.row()>=rowCount()||i.column()>=headers_.size())return {};
         if(role==Qt::TextAlignmentRole)return int(Qt::AlignRight|Qt::AlignVCenter);
-        if(role!=Qt::DisplayRole&&role!=Qt::ToolTipRole)return {};
+        if(role!=Qt::DisplayRole&&role!=Qt::ToolTipRole&&role!=spreadsheet::ValueRole)return {};
         if(!sharedCurves_.isEmpty()){
             const auto point=sharedCurves_[i.column()==0?0:i.column()-1][i.row()].toArray();
             const auto value=point[i.column()==0?0:1];
+            if(role==spreadsheet::ValueRole)return value.toVariant();
             if(value.isNull())return QStringLiteral("—");
             return value.isDouble()?(role==Qt::ToolTipRole?full(value.toDouble()):tableNumber::display(value.toDouble())):value.toVariant();
         }
         const auto row=points_[i.row()].toArray();
         if(i.column()>=row.size())return {};
         const auto value=row[i.column()];
+        if(role==spreadsheet::ValueRole)return value.toVariant();
         if(value.isNull())return QStringLiteral("—");
         return value.isDouble()?(role==Qt::ToolTipRole?full(value.toDouble()):tableNumber::display(value.toDouble())):value.toVariant();
     }
-    QVariant headerData(int section,Qt::Orientation orientation,int role)const override{if(role!=Qt::DisplayRole)return {};if(orientation==Qt::Vertical){
+    QVariant headerData(int section,Qt::Orientation orientation,int role)const override{
+        if(role==spreadsheet::ValueRole&&orientation==Qt::Vertical&&section<rowHeaders_.size())
+            return rowHeaders_.at(section).toVariant();
+        if(role!=Qt::DisplayRole)return {};if(orientation==Qt::Vertical){
             if(section>=rowHeaders_.size())return section+1;
             const auto value=rowHeaders_[section];
             return value.isDouble()?tableNumber::display(value.toDouble()):value.toVariant();
@@ -435,6 +447,8 @@ PerformanceDialog::PerformanceDialog(ModelSession& session,const QJsonObject& sc
     if(method_=="acceleration")CalculationPlot::prepareRenderer();
     setAttribute(Qt::WA_DontShowOnScreen,hidden);setProperty("calculation_title_source",schema["title"].toString());setWindowTitle(uiText(schema["title"].toString()));resize(1280,820);setMinimumSize(740,480);
     auto* outer=new QVBoxLayout(this);auto* toolbar=new QHBoxLayout;outer->addLayout(toolbar);toolbar->addStretch();
+    if(const auto model=session_.model())lengthUnit_=modelingLengthUnit(model->units).symbol;
+    else lengthUnit_=QStringLiteral("m");
     tabs_=new QTabWidget;tabs_->setObjectName("PerformancePages");tabs_->setProperty("calculation_pages",true);outer->addWidget(tabs_,1);
     const auto addPage=[this](QWidget* page,const char* key,const char* caption){
         page->setProperty("calculation_page",key);
@@ -454,8 +468,12 @@ PerformanceDialog::PerformanceDialog(ModelSession& session,const QJsonObject& sc
     auto button=[&](const QString& title,const QString& operation){auto* b=new QPushButton(title);b->setProperty("performance_action",operation);return b;};
     run_=button(uiText("计算"),"calculate");run_->setIcon(studioIcon("Calculate"));run_->setDefault(true);
     if(qApp->property("freeship_development").toBool()&&!fs::developmentCalculation::sample(method_).isEmpty()){
-        sampleButton_=button(uiText("载入测试参数"),"load_development_sample");
+        auto& mode=DeveloperMode::toggle();
+        sampleButton_=button({},"load_development_sample");
+        bindUiText(sampleButton_,"text","载入测试参数");
         toolbar->addWidget(sampleButton_);
+        sampleButton_->setVisible(mode.isChecked());
+        connect(&mode,&QAction::toggled,sampleButton_,&QWidget::setVisible);
         connect(sampleButton_,&QPushButton::clicked,this,&PerformanceDialog::loadDevelopmentSample);
     }
     cancel_=button(uiText("取消计算"),"cancel");cancel_->setIcon(studioIcon("Cancel"));toolbar->addWidget(run_);toolbar->addWidget(cancel_);
@@ -506,7 +524,7 @@ PerformanceDialog::PerformanceDialog(ModelSession& session,const QJsonObject& sc
         tabs_->setTabEnabled(tabs_->indexOf(page),false);
     status_=new StudioMessage(StudioMessageRole::Feedback);status_->enableMathNotation();status_->setObjectName("PerformanceStatus");outer->addWidget(status_);
     int exportPosition=0;toolbar->setSpacing(8);
-    for(const auto& entry:QList<QPair<QString,QString>>{{"csv","表格数据"},{"txt","纯文本报告"},{"json","结构化数据"},{"pdf","打印版报告"}}){
+    for(const auto& entry:QList<QPair<QString,QString>>{{"xlsx","Excel 工作簿"},{"csv","表格数据"},{"txt","纯文本报告"},{"json","结构化数据"},{"pdf","打印版报告"}}){
         const auto& format=entry.first;
         auto* control=new QPushButton(this);control->setProperty("performance_export",format);
         const auto refreshFormat=[control,entry]{setStudioFormatButton(control,entry.first,QString(uiText("导出 "))+entry.first.toUpper()+" · "+uiText(entry.second));};
@@ -528,6 +546,8 @@ void PerformanceDialog::convertViscosityFromTemperature(){
     QInputDialog dialog(this);dialog.setAttribute(Qt::WA_DontShowOnScreen,hidden_);
     dialog.setWindowTitle(uiText("水温换算"));dialog.setLabelText(uiText("水温（°C，0–30）"));
     dialog.setInputMode(QInputDialog::DoubleInput);dialog.setDoubleRange(0,30);dialog.setDoubleDecimals(2);dialog.setDoubleValue(15);
+    dialog.setOkButtonText(uiText("确定"));
+    if(auto* buttons=dialog.findChild<QDialogButtonBox*>())buttons->setStandardButtons(QDialogButtonBox::Ok);
     if(runStudioDialog(dialog)!=QDialog::Accepted)return;
     const auto key=method_=="maneuver"?"Edit11":"WaterViscosity";
     if(auto* field=qobject_cast<QDoubleSpinBox*>(fields_.value(key))){
@@ -536,9 +556,9 @@ void PerformanceDialog::convertViscosityFromTemperature(){
     }
 }
 void PerformanceDialog::loadDevelopmentSample(){
-    if(session_.busy()||preparingResult_||choicesPending_)return;
+    if(!DeveloperMode::toggle().isChecked()||session_.busy()||preparingResult_||choicesPending_)return;
     const auto model=session_.model();
-    auto values=fs::developmentCalculation::sampleForUnits(method_,model&&model->units=="imperial");
+    auto values=fs::developmentCalculation::sampleForUnits(method_,model&&fs::calculationInputUnits(method_,model->units)=="imperial");
     for(auto it=values.begin();it!=values.end();){
         if(!fields_.contains(it.key()))it=values.erase(it);
         else ++it;
@@ -548,12 +568,17 @@ void PerformanceDialog::loadDevelopmentSample(){
         showFailure(uiText("无法载入计算参数。"));
 }
 namespace {
-QString parameterCaption(const QString& method,const QJsonObject& field,const QJsonObject& values){
-    const auto title=methodHelp::parameterLabel(method,field,values);
+QString parameterUnit(const QJsonObject& field){
     const auto unit=notation::unit(field["unit"].toString());
-    if(!unit.isEmpty())return title+" ("+unit+")";
-    const auto [label,legacyUnit]=notation::splitLabelUnit(title);
-    return legacyUnit.isEmpty()?title:label+" ("+legacyUnit+")";
+    if(!unit.isEmpty())return unit;
+    return notation::splitLabelUnit(field["label"].toString()).second;
+}
+QString parameterCaption(const QString& method,const QJsonObject& field,const QJsonObject& values,const QString& displayUnit){
+    const auto title=methodHelp::parameterLabel(method,field,values);
+    const auto [label,embeddedUnit]=notation::splitLabelUnit(title);
+    auto unit=parameterUnit(field);
+    if(unit.isEmpty())unit=embeddedUnit;
+    return unit.isEmpty()?title:label+" ("+lengthPresentation::symbol(unit,displayUnit)+")";
 }
 }
 void PerformanceDialog::setParameters(const QJsonObject& schema){
@@ -575,8 +600,11 @@ void PerformanceDialog::setParameters(const QJsonObject& schema){
             auto* n=new QDoubleSpinBox;n->setDecimals(std::max(0,std::min(12,f["decimals"].toInt())));
             n->setRange(f["minimum"].toDouble(),f["maximum"].toDouble());n->setValue(f["value"].toDouble());
             n->setProperty("performance_exact_value",f["value"].toDouble());n->setKeyboardTracking(false);widget=n;
+            n->setProperty("performance_unit",parameterUnit(f));
+            lengthPresentation::rescaleEditor(*n,lengthPresentation::scale(parameterUnit(f),lengthUnit_),f["value"].toDouble());
             connect(n,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this,n,key,precise=f["double_precision"].toBool()](double value){
                 const double previous=n->property("performance_exact_value").toDouble();
+                value/=lengthPresentation::editorScale(*n);
                 n->setProperty("performance_exact_value",precise?value:double(float(value)));
                 if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
                 if(method_=="acceleration"&&key=="Edit18")refreshAccelerationStopControls();
@@ -592,13 +620,15 @@ void PerformanceDialog::setParameters(const QJsonObject& schema){
                 if(key=="Estimate2Box"&&fields_.contains("A11Box"))refreshChoices();
             });
         }
-        else {auto* n=new QComboBox;n->setSizeAdjustPolicy(QComboBox::AdjustToContents);for(auto c:f["choices"].toArray())n->addItem(uiText(c.toString()));n->setCurrentIndex(f["value"].toInt());widget=n;connect(n,qOverload<int>(&QComboBox::currentIndexChanged),this,[this,key]{if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);if((method_=="propeller5"&&(key=="ComboBox"||key=="BSeriesReynoldsMode"))||key=="DesignSolver"||(method_=="oortmerssen"&&(key=="ComboBox"||key=="OortSolver"))||(method_=="hollenbach"&&(key=="HolSolver"||key=="HolCondition"))||(method_=="fung"&&key=="FungSolver"))refreshChoices();});}
+        else {const auto choices=f["choices"].toArray();
+            auto* n=choices.size()<=5?static_cast<QComboBox*>(new StudioOptionButtons):new QComboBox;
+            n->setSizeAdjustPolicy(QComboBox::AdjustToContents);for(auto c:choices)n->addItem(uiText(c.toString()));n->setCurrentIndex(f["value"].toInt());widget=n;connect(n,qOverload<int>(&QComboBox::currentIndexChanged),this,[this,key]{if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);if((method_=="propeller5"&&(key=="ComboBox"||key=="BSeriesReynoldsMode"))||key=="DesignSolver"||(method_=="oortmerssen"&&(key=="ComboBox"||key=="OortSolver"))||(method_=="hollenbach"&&(key=="HolSolver"||key=="HolCondition"))||(method_=="fung"&&key=="FungSolver"))refreshChoices();});}
         fields_[key]=widget;widget->setProperty("performance_field",key);
         widget->setProperty("calculation_parameter_section",extra?"additional":"general");
         widget->setProperty("calculation_parameter_page","general");widget->setProperty("calculation_declared_visible",f["visible"].toBool(true));
         if(preview_){if(auto* n=qobject_cast<QDoubleSpinBox*>(widget))connect(n,qOverload<double>(&QDoubleSpinBox::valueChanged),preview_,[this]{preview_->invalidate();});else if(auto* c=qobject_cast<QComboBox*>(widget))connect(c,qOverload<int>(&QComboBox::currentIndexChanged),preview_,[this]{preview_->invalidate();});}
         widget->setEnabled(f["enabled"].toBool(true));
-        const auto title=parameterCaption(method_,f,values);
+        const auto title=parameterCaption(method_,f,values,lengthUnit_);
         auto* label=new QLabel(notation::html(title));label->setTextFormat(Qt::RichText);label->setProperty("performance_label",key);label->setWordWrap(true);label->setMinimumWidth(100);label->setBuddy(widget);auto* rows=groups[groupKey];const int row=rows->rowCount();
         if(method_=="wind")if(auto* number=qobject_cast<QDoubleSpinBox*>(widget))connect(number,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this]{refreshWindLabels();});
         auto* caption=calculationInput::caption(label,widget,key,true);
@@ -635,7 +665,7 @@ void PerformanceDialog::refreshWindLabels(){
     const auto values=inputs()["values"].toObject();
     for(auto* label:findChildren<QLabel*>()){
         const auto key=label->property("performance_label").toString();if(key!="Edit9")continue;
-        const auto title=parameterCaption(method_,QJsonObject{{"key",key}},values);
+        const auto title=parameterCaption(method_,QJsonObject{{"key",key}},values,lengthUnit_);
         label->setText(notation::html(title));
     }
 }
@@ -667,7 +697,7 @@ void PerformanceDialog::refreshParameterLanguage(){
     }
     for(const auto& entry:schema_["fields"].toArray()){
         const auto field=entry.toObject();const auto key=field["key"].toString();
-        if(auto* label=labels.value(key))label->setText(notation::html(parameterCaption(method_,field,values)));
+        if(auto* label=labels.value(key))label->setText(notation::html(parameterCaption(method_,field,values,lengthUnit_)));
         if(auto* combo=qobject_cast<QComboBox*>(fields_.value(key))){
             const QSignalBlocker blocked(combo);const auto choices=field["choices"].toArray();
             for(int i=0;i<combo->count()&&i<choices.size();++i)combo->setItemText(i,uiText(choices.at(i).toString()));
@@ -731,10 +761,14 @@ bool PerformanceDialog::refreshInputValidity(){
         if(auto* field=qobject_cast<QDoubleSpinBox*>(widget)){
             bool parsed=false;
             auto value=calculationInput::number(*field,parsed);
+            const double scale=lengthPresentation::editorScale(*field);
             const double exact=field->property("performance_exact_value").toDouble();
-            if(value==field->value()&&std::abs(value-exact)<=.5*std::pow(10.,-field->decimals())+1e-10)value=exact;
-            numbers[it.key()]=value;
-            editors[it.key()]={field->minimum(),field->maximum(),field->decimals(),parsed};
+            const double precision=.5*std::pow(10.,-field->decimals())/scale;
+            const bool unchanged=value==field->value()&&std::abs(value/scale-exact)<=precision+1e-10;
+            numbers[it.key()]=unchanged?exact:value/scale;
+            const auto unit=field->property("performance_unit").toString();
+            const auto displayedUnit=scale==1.?QString{}:lengthPresentation::symbol(unit,lengthUnit_);
+            editors[it.key()]={field->minimum()/scale,field->maximum()/scale,field->decimals(),parsed,scale,displayedUnit};
             if(visible&&editable&&!parsed)errors[it.key()]=uiText("请输入范围内的数值。");
         }else if(auto* choice=qobject_cast<QComboBox*>(widget)){
             numbers[it.key()]=choice->currentIndex();
@@ -742,7 +776,8 @@ bool PerformanceDialog::refreshInputValidity(){
         }else if(auto* option=qobject_cast<QCheckBox*>(widget))numbers[it.key()]=option->isChecked();
     }
     const auto model=session_.model();
-    checkPerformanceInputs(method_,numbers,editors,errors,hints,pending,model&&model->units=="imperial");
+    const bool imperialInputs=model&&fs::calculationInputUnits(method_,model->units)=="imperial";
+    checkPerformanceInputs(method_,numbers,editors,errors,hints,pending,imperialInputs);
     if(method_=="acceleration"&&numbers.value("Edit18")==1&&numbers.value("StopAtSpeed")!=0){
         const double target=numbers.value("TargetSpeed");
         const auto maximum=developmentSample_?std::optional<double>{fs::developmentCalculation::accelerationMaximumKn}:
@@ -769,6 +804,26 @@ bool PerformanceDialog::refreshInputValidity(){
     const bool valid=calculationInput::update(fields_,errors,hints,pending);
     return layersValid&&valid&&!choicesPending_;
 }
+void PerformanceDialog::refreshLengthUnit(){
+    const auto model=session_.model();
+    if(!model)return;
+    const auto unit=modelingLengthUnit(model->units).symbol;
+    if(lengthUnit_==unit)return;
+    lengthUnit_=unit;
+    for(const auto& item:schema_["fields"].toArray()){
+        const auto field=item.toObject();
+        auto* editor=qobject_cast<QDoubleSpinBox*>(fields_.value(field["key"].toString()));
+        if(!editor)continue;
+        editor->interpretText();
+        lengthPresentation::rescaleEditor(*editor,lengthPresentation::scale(parameterUnit(field),lengthUnit_),
+                                          editor->property("performance_exact_value").toDouble());
+    }
+    refreshParameterLanguage();
+    if(!result_.isEmpty()){
+        const int scroll=text_->verticalScrollBar()->value();
+        text_->setReport(reportText(true));text_->verticalScrollBar()->setValue(scroll);
+    }
+}
 void PerformanceDialog::refreshState(){
     const bool busy=session_.busy()||preparingResult_;
     if(layerChoice_){layerChoice_->setModel(session_.model());layerChoice_->setEnabled(!busy);}
@@ -789,7 +844,7 @@ void PerformanceDialog::syncPrincipalDimensions(const QJsonObject& principal){
     principalSource_=principal;
     const auto key=fs::principalLengthInput(method_);
     if(!key.isEmpty()&&principal.contains("length_between_perpendiculars_m"))
-        if(auto* field=qobject_cast<QDoubleSpinBox*>(fields_.value(key)))field->setValue(principal["length_between_perpendiculars_m"].toDouble());
+        if(auto* field=qobject_cast<QDoubleSpinBox*>(fields_.value(key)))field->setValue(principal["length_between_perpendiculars_m"].toDouble()*lengthPresentation::editorScale(*field));
     refreshState();
 }
 void PerformanceDialog::receive(const QJsonObject& result,bool defaults){
@@ -926,9 +981,10 @@ QString PerformanceDialog::reportText(bool html)const{
         if(f.contains("used_in_calculation")&&!f["used_in_calculation"].toBool())continue;
         if(f["kind"]=="boolean")value=f["value"].toBool()?uiText("是"):uiText("否");
         else if(f["kind"]=="choice"){const auto index=f["value"].toInt();const auto choices=f["choices"].toArray();value=index>=0&&index<choices.size()?uiText(choices[index].toString()):uiText("未选择");}
-        else value=reportValue(f["value"]);
         const auto name=notation::splitLabelUnit(methodHelp::parameterLabel(method_,f,parameterValues));
-        parameters.rows.append({name.first,value,notation::unit(f["unit"].toString().isEmpty()?name.second:f["unit"].toString())});
+        const auto unit=parameterUnit(f);
+        if(f["kind"]!="choice"&&f["kind"]!="boolean")value=reportValue(lengthPresentation::value(f["value"],unit,lengthUnit_));
+        parameters.rows.append({name.first,value,unit.isEmpty()?name.second:lengthPresentation::symbol(unit,lengthUnit_)});
     }
     text+=report::render(parameters,html);
     text+=report::heading(uiText("结果"),html);
@@ -1005,6 +1061,27 @@ QString PerformanceDialog::reportText(bool html)const{
 }
 QString PerformanceDialog::exportReport(const QString& path,const QString& format)const{
     if(result_.isEmpty())return uiText("尚无完整计算结果。");
+    if(format=="xlsx"){
+        spreadsheet::Rows conditions{{uiText("参数"),uiText("数值"),uiText("单位")}};
+        QJsonObject values;
+        const auto fields=result_["parameters"].toObject()["fields"].toArray();
+        for(const auto& entry:fields){const auto field=entry.toObject();values[field["key"].toString()]=field["value"];}
+        for(const auto& entry:fields){
+            const auto field=entry.toObject();
+            if(field.contains("used_in_calculation")&&!field["used_in_calculation"].toBool())continue;
+            const auto [label,suffix]=notation::splitLabelUnit(methodHelp::parameterLabel(method_,field,values));
+            const auto value=field["value"];
+            const auto unit=parameterUnit(field);
+            QVariant display=lengthPresentation::value(value,unit,lengthUnit_).toVariant();
+            if(field["kind"]=="choice"){
+                const auto choices=field["choices"].toArray();const int index=value.toInt(-1);
+                display=index>=0&&index<choices.size()?uiText(choices[index].toString()):value.toVariant();
+            }else if(!value.isDouble()&&!value.isString())display=reportValue(value);
+            conditions.append({label,display,unit.isEmpty()?suffix:lengthPresentation::symbol(unit,lengthUnit_)});
+        }
+        return spreadsheet::writeWorkbook(path,{{uiText("结果表"),spreadsheet::tableRows(*table_,false,true)},
+                                                  {uiText("计算条件"),std::move(conditions)}});
+    }
     QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly))return uiText("无法写入报告：")+file.errorString();
     if(format=="pdf"){QPdfWriter writer(&file);writer.setPageSize(QPageSize(QPageSize::A4));writer.setPageOrientation(QPageLayout::Landscape);writer.setResolution(120);QTextDocument doc;QFont font("Microsoft YaHei UI",9);doc.setDefaultFont(font);report::setHtml(&doc,reportText(true));doc.print(&writer);}
     else{QByteArray bytes;if(format=="csv")bytes=csv();else if(format=="json")bytes=QJsonDocument(result_).toJson();else if(format=="txt")bytes=reportText(false).toUtf8();else return uiText("未知报告格式。");if(file.write(bytes)!=bytes.size())return uiText("报告写入未完成。");}
@@ -1012,7 +1089,7 @@ QString PerformanceDialog::exportReport(const QString& path,const QString& forma
 }
 QString PerformanceDialog::saveParameters(const QString& path)const{
     if(session_.busy())return uiText("请等待当前操作结束。");
-    auto data=inputs();data.remove("layer_ids");data.remove("solver_directory");data.remove("report_language");data.remove("development_sample");data["format"]="FreeShipPerformanceParameters";data["version"]=1;data["units"]=session_.model()->units;
+    auto data=inputs();data.remove("layer_ids");data.remove("solver_directory");data.remove("report_language");data.remove("development_sample");data["format"]="FreeShipPerformanceParameters";data["version"]=1;data["units"]=fs::calculationInputUnits(method_,session_.model()->units);
     if(method_=="acceleration")data["engine_inertia_convention"]=QJsonObject{{"unit","kg*m^2"},{"basis","per_propeller_shaft"}};
     QSaveFile f(path);const auto bytes=QJsonDocument(data).toJson();if(!f.open(QIODevice::WriteOnly)||f.write(bytes)!=bytes.size()||!f.commit())return uiText("无法保存参数文件。");return {};
 }
@@ -1020,7 +1097,7 @@ QString PerformanceDialog::loadParameters(const QString& path){
     if(session_.busy())return uiText("请等待当前操作结束。");
     QFile f(path);if(!f.open(QIODevice::ReadOnly)||f.size()>1024*1024)return uiText("无法读取参数文件。");
     QJsonParseError parse;auto data=QJsonDocument::fromJson(f.readAll(),&parse).object();
-    if(parse.error!=QJsonParseError::NoError||data["format"]!="FreeShipPerformanceParameters"||data["version"]!=1||data["calculator"]!=method_||data["units"]!=session_.model()->units||!data["values"].isObject())return uiText("参数文件的方法、版本或单位与当前计算不一致。");
+    if(parse.error!=QJsonParseError::NoError||data["format"]!="FreeShipPerformanceParameters"||data["version"]!=1||data["calculator"]!=method_||data["units"]!=fs::calculationInputUnits(method_,session_.model()->units)||!data["values"].isObject())return uiText("参数文件的方法、版本或单位与当前计算不一致。");
     if(method_=="acceleration"&&data.contains("engine_inertia_convention")){
         const auto convention=data["engine_inertia_convention"].toObject();
         if(convention["unit"]!="kg*m^2"||convention["basis"]!="per_propeller_shaft")return uiText("惯性矩单位或轴系基准不一致，请先核对设备资料并换算。");

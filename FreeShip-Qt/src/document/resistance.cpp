@@ -213,7 +213,7 @@ public:
             if(!s["source_unit"].toString().isEmpty())field(s["source_unit"].toString().toLower()).caption=s["unit"].toString();}
         if(method=="oortmerssen"||method=="hollenbach"||method=="fung")
             field("viscositybox").maximum=100; // Old widget cap 1 excludes ordinary cold water.
-        if(method=="delft"&&g.imperial&&req["development_sample"]==true)
+        if(method=="delft"&&g.imperial)
             field("viscositybox").maximum/=foot*foot;
         if(method=="fung"&&req["values"].toObject().value("FungSolver").toInt()==0&&g.imperial){
             for(const auto* key:{"lwlbox","drafttotalbox","zbulbbox"})field(key).maximum/=.3048;
@@ -328,7 +328,7 @@ QJsonObject ResistanceBase::parameters()const{
         if(method!="delft"){if(key=="EndSpeedBox")r["label"]="设计航速";if(key=="StepSpeedBox")r["label"]="最大航速";if(key=="DraftBox")r["label"]="纵倾差";}
         if(key.compare("Losbox",Qt::CaseInsensitive)==0)r["unit"]="m";
         if(key=="ViscosityBox")r["unit"]=unit.contains("ft")?"10⁻⁶ ft²/s":"10⁻⁶ m²/s";
-        if(key=="ViscosityBox"&&method=="delft"&&request["development_sample"]==true)
+        if(key=="ViscosityBox"&&method=="delft")
             r["maximum"]=f.maximum;
         if(key=="A11Box"&&(nativeResistance()||
             (!fields.value("estimate2box").checked&&fields.value("kebox").value!=0))){
@@ -510,23 +510,70 @@ std::unique_ptr<ResistanceBase> create(const Fbm &source,const QJsonObject &requ
 #include "resistance_factory.inc"
     bad("Unknown resistance method");
 }
+
+// Match the native dialogs' input units so switching solvers keeps the same
+// particulars. Other fields, including propeller diameter and appendage data,
+// retain their established solver units.
+struct LegacyInputUnit { double toMetric=1.; const char* symbol=""; };
+LegacyInputUnit legacyInputUnit(const QString& method,const QString& key){
+    constexpr double foot=.3048,area=foot*foot,volume=area*foot;
+    if(key=="LwlBox"||key=="BwlBox"||key=="DraftBox"||key=="DraftTotalBox"||
+       key.compare("Losbox",Qt::CaseInsensitive)==0||(method=="fung"&&key=="ZBulbBox"))return {foot,"ft"};
+    if(key=="WettedSurfacebox"||key.compare("WlAreabox",Qt::CaseInsensitive)==0||
+       (method=="fung"&&key=="BABox"))return {area,"ft²"};
+    if(key=="DisplacementBox")return {volume,"ft³"};
+    if(key=="DensityBox")return {.45359237/(1000.*volume),"lb/ft³"};
+    if(key=="ViscosityBox")return {area,"10⁻⁶ ft²/s"};
+    if(method=="delft"){
+        if(key=="KeelChordLengthbox"||key=="RudderChordLengthbox")return {foot,"ft"};
+        if(key=="KeelAreaBox"||key=="RudderAreaBox")return {area,"ft²"};
+    }
+    return {};
+}
+QJsonObject legacyImperialParameters(QJsonObject schema,const QString& method){
+    QJsonArray fields;
+    const auto original=schema["fields"].toArray();
+    for(const auto& entry:original){
+        auto field=entry.toObject();
+        const auto unit=legacyInputUnit(method,field["key"].toString());
+        if(unit.toMetric!=1.){
+            for(const auto* key:{"value","minimum","maximum"})
+                if(field[key].isDouble())field[key]=field[key].toDouble()/unit.toMetric;
+            field["unit"]=QString::fromUtf8(unit.symbol);
+        }
+        fields.append(field);
+    }
+    schema["fields"]=fields;
+    return schema;
+}
 }
 bool nativeResistance(const QString &method){return tables().contains(method)&&tables()[method].toObject().contains("schema");}
-QJsonObject resistance(const Fbm &source,const QJsonObject &request,const QString &output,const QJsonObject &bindings,std::shared_ptr<Hydrostatics> prepared){
+QJsonObject resistance(const Fbm &source,const QJsonObject &request,const QString &output,const QJsonObject &bindings,
+                       std::shared_ptr<Hydrostatics> prepared,bool convertImperialInputs){
     report_language::Scope locale(request);
-    if(request["calculator"]=="delft"){
-        auto job=create(source,request,output,bindings);
-        job->setPreparedHydro(prepared);
-        return job->run();
-    }
+    const auto method=request["calculator"].toString();
     static const auto fields=QJsonDocument::fromJson(AnalysisFields).object();
-    const auto spec=fields[request["calculator"].toString()].toObject();
-    const auto stored=shouldFillCalculationInputs(request)&&!spec.isEmpty()&&source.version()>=spec["version"].toInt()
-        ?source.blockBytes(spec["block"].toString()):QByteArray{};
-    return fillCalculationInputs(request,stored,[&](const QJsonObject& input){
+    auto inputRequest=request;
+    if(convertImperialInputs){
+        auto values=request["values"].toObject();
+        for(auto it=values.begin();it!=values.end();++it)
+            if(it.value().isDouble())it.value()=it.value().toDouble()*legacyInputUnit(method,it.key()).toMetric;
+        inputRequest["values"]=values;
+    }
+    const auto run=[&](const QJsonObject& input){
         auto job=create(source,input,output,bindings);
         job->setPreparedHydro(prepared);
         return job->run();
-    });
+    };
+    const auto spec=fields[method].toObject();
+    const auto stored=method!="delft"&&shouldFillCalculationInputs(inputRequest)&&!spec.isEmpty()&&source.version()>=spec["version"].toInt()
+        ?source.blockBytes(spec["block"].toString()):QByteArray{};
+    auto result=method=="delft"?run(inputRequest):fillCalculationInputs(inputRequest,stored,run);
+    if(convertImperialInputs){
+        if(request["method"]=="performance_defaults")return legacyImperialParameters(result,method);
+        result["parameters"]=legacyImperialParameters(result["parameters"].toObject(),method);
+        result["requested"]=request;
+    }
+    return result;
 }
 }

@@ -1,4 +1,5 @@
 #include "studio_motion.h"
+#include "app/studio_theme.h"
 #include <QAbstractAnimation>
 #include <QAbstractItemView>
 #include <QAction>
@@ -174,8 +175,8 @@ protected:
                 if(opacity<=.0001)return;p.setOpacity(opacity*(isEnabled()?1:.35));
                 p.setPen(border);p.setBrush(fill);p.drawRoundedRect(QRectF(rect()).adjusted(.5,.5,-.5,-.5),2,2);
             };
-            paint(QColor("#e7f2fc"),QColor("#abd5f5"),hoverProgress_);
-            paint(QColor("#cce8ff"),QColor("#8dcaff"),clamp(checked_.value()));
+            paint(studioColor(0xe7f2fc),studioColor(0xabd5f5),hoverProgress_);
+            paint(studioColor(0xcce8ff),studioColor(0x8dcaff),clamp(checked_.value()));
         }
         // Paint only the native label. Painting the whole tool button here can
         // cover the interpolated surface with the stylesheet's final checked
@@ -191,7 +192,7 @@ protected:
                 .72+.28*std::cos(6.283185307179586*badge_.currentValue().toDouble()):1.;
             label.setRenderHint(QPainter::Antialiasing);
             label.setOpacity(opacity);
-            label.setPen(Qt::NoPen);label.setBrush(QColor("#25806b"));
+            label.setPen(Qt::NoPen);label.setBrush(studioColor(0x25806b));
             label.drawEllipse(badgeRect());
         }
     }
@@ -366,7 +367,7 @@ public:
     }
 protected:
     void paintEvent(QPaintEvent*)override{
-        if(!initialized_)return;QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);p.setBrush(QColor("#007e74"));
+        if(!initialized_)return;QPainter p(this);p.setRenderHint(QPainter::Antialiasing);p.setPen(Qt::NoPen);p.setBrush(studioColor(0x007e74));
         p.drawRoundedRect(QRectF(positionValue_+12,bar_?bar_->tabRect(bar_->currentIndex()).bottom()-9:height()-11,std::max(10,width_-24),2.5),1.25,1.25);
     }
 private:

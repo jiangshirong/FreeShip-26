@@ -11,6 +11,7 @@ using ShellTriangle = std::array<ShellPoint,3>;
 struct ShellContourProfile {
     double envelopeMs=0,unionMs=0,differenceMs=0;
     size_t triangles=0,bands=0,vertices=0;
+    bool fullyCovered=false;
 };
 // Closed section polygons, bounded by the outer skin and (for an open boat)
 // the explicitly chosen sheer chord. Measure thickness against real 3D faces only.

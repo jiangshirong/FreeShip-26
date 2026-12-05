@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "studio_flow_layout.h"
+#include "app/studio_theme.h"
 #include "studio_block_button.h"
 #include "draft_history.h"
 #include "studio_ui.h"
@@ -76,7 +77,7 @@ public:
         :QWidget(parent),limit_(limit),minimum_(minimum),maximum_(maximum),history_(history){
         QSizePolicy policy(QSizePolicy::Expanding,QSizePolicy::Fixed);
         policy.setHeightForWidth(true);setSizePolicy(policy);
-        setStyleSheet(
+        setStudioStyle(this,
             "QToolButton#HydroValueBlock {"
             " background:#e5efea; border:1px solid #bfd4cb; border-radius:4px; color:#225e55; padding:0 5px; }"
             "QToolButton#HydroValueBlock:hover, QToolButton#HydroValueBlock:focus {"
@@ -230,7 +231,7 @@ private:
         rangeCount_=new QSpinBox;rangeCount_->setRange(2,limit_);
         rangeCount_->setProperty("hydro_list_action","range_count");
         rangeStep_=label();rangeStep_->setProperty("hydro_list_action","range_step");
-        rangeError_=label();rangeError_->setStyleSheet("color:#a02d1e;");
+        rangeError_=label();setStudioStyle(rangeError_,"color:#a02d1e;");
         rangeStartLabel_->setBuddy(rangeStart_);rangeEndLabel_->setBuddy(rangeEnd_);
         rangeCountLabel_->setBuddy(rangeCount_);
         form->addRow(rangeStartLabel_,rangeStart_);form->addRow(rangeEndLabel_,rangeEnd_);

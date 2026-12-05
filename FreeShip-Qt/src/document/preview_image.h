@@ -2,6 +2,8 @@
 #pragma once
 #include "fbm_codec.h"
 namespace fs::document {
+// Reads only the settings prefix. Returns empty for missing or invalid preview data.
+QByteArray previewJpegFromFbmPrefix(const QByteArray& prefix);
 // Refresh only an enabled, supported thumbnail. Never promote an old format,
 // enable a user's disabled preview, or rewrite opaque extensions.
 Fbm withPreviewImage(const Fbm& source, const QByteArray& jpeg);

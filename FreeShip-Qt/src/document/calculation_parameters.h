@@ -2,6 +2,7 @@
 #pragma once
 #include "fbm_codec.h"
 #include "core/loading_cases.h"
+#include "core/calculation_units.h"
 #include "calculation_parameters_format.h"
 #include "geometry_input.h"
 #include <QJsonArray>
@@ -36,7 +37,7 @@ inline QJsonObject restoreCalculationRequest(const Fbm& source,QJsonObject reque
     const auto method=request["calculator"].toString();const auto entry=source.calculationParameters()["calculators"].toObject()[method].toObject();
     if(request.contains("values")&&!request["values"].isObject())throw std::invalid_argument("Calculation parameters must be an object");
     const auto patch=request.value("values").toObject();
-    if(!entry.isEmpty()&&entry["units"]==calculationParameterUnits(source)){
+    if(!entry.isEmpty()&&entry["units"]==fs::calculationInputUnits(method,calculationParameterUnits(source))){
         auto values=entry["values"].toObject();
         for(auto it=patch.begin();it!=patch.end();++it)values[it.key()]=it.value();request["values"]=values;
     }
@@ -81,7 +82,7 @@ inline QJsonObject completeCalculationEntry(const Fbm& source,const QJsonObject&
     }
     const auto units=calculationParameterUnits(source);
     if(request.contains("snapshot_units")&&request["snapshot_units"]!=units)throw std::invalid_argument("Calculation snapshot unit mismatch");
-    return {{"units",units},{"values",values}};
+    return {{"units",fs::calculationInputUnits(method,units)},{"values",values}};
 }
 inline QJsonObject extractStabilityParameters(QJsonObject& root,const QString& method,QJsonObject values){
     if(method=="hydro_cross"){

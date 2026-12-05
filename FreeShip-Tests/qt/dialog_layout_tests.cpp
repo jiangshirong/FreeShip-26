@@ -164,18 +164,13 @@ int main(int argc,char** argv) {
             check("project."+size+".preview-toggle-command",project.changes()==QJsonObject{{"save_preview",!m.savePreview}});
             preview->setChecked(m.savePreview);
             check("project."+size+".preview-restored-no-op",project.changes().isEmpty());
-            QJsonObject hydroPatch{{"coefficient_basis",0}};
             auto* basis=qobject_cast<QComboBox*>(project.fieldEditor("coefficient_basis"));
             if(!basis)throw std::runtime_error("Coefficient basis editor unavailable");
             basis->setCurrentIndex(0);
-            for(auto* key:{"hydro_displacement","hydro_lateral_area","hydro_sectional_areas","hydro_metacentric_height","hydro_lcf"}){
-                auto* box=qobject_cast<QCheckBox*>(project.fieldEditor(key));
-                if(!box)throw std::runtime_error("Hydrostatic feature editor unavailable");
-                box->setChecked(false);hydroPatch[key]=false;
-            }
-            check("project."+size+".hydro-options-single-patch",project.changes()==hydroPatch);
+            for(auto* key:{"hydro_displacement","hydro_lateral_area","hydro_sectional_areas","hydro_metacentric_height","hydro_lcf"})
+                check("project."+size+".view-menu-owns-"+key,!project.fieldEditor(key));
+            check("project."+size+".coefficient-basis-patch",project.changes()==QJsonObject{{"coefficient_basis",0}});
             basis->setCurrentIndex(1);
-            for(auto* key:{"hydro_displacement","hydro_lateral_area","hydro_sectional_areas","hydro_metacentric_height","hydro_lcf"})qobject_cast<QCheckBox*>(project.fieldEditor(key))->setChecked(true);
             check("project."+size+".hydro-options-restored-no-op",project.changes().isEmpty());
             auto* auxiliary=qobject_cast<QCheckBox*>(project.fieldEditor("generate_auxiliary_reports"));
             if(auxiliary){

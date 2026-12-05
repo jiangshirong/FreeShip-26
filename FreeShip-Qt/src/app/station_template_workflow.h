@@ -2,6 +2,8 @@
 // Hidden production-route probe for the companion isolated test suite.
 #pragma once
 #include "studio_ui.h"
+#include "spreadsheet_transfer.h"
+#include "studio_sliding_choice.h"
 #include "pdf_preview_probe.h"
 #include "section_dialog.h"
 #include <QAbstractButton>
@@ -256,6 +258,16 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
             {"vertical_scroll",table->verticalScrollBar()->maximum()>0},
             {"horizontal_scroll",table->horizontalScrollBar()->maximum()>0}};
     };
+    if(cmd["exercise_length_unit"].toBool()){
+        auto* unit=dialog->findChild<QComboBox*>("ComparisonLengthUnit");
+        if(!unit||unit->findData(QStringLiteral("mm"))<0)throw std::runtime_error("Comparison millimetres unavailable");
+        const auto before=unit->currentIndex();
+        unit->setCurrentIndex(unit->findData(QStringLiteral("mm")));
+        evidence["mm_hull_table"]=tableEvidence(stations);
+        evidence["mm_reference_table"]=tableEvidence(referenceStations);
+        evidence["mm_preserved_selection"]=stations->currentRow()==row&&referenceStations->currentRow()==referenceRow&&drawn();
+        unit->setCurrentIndex(before);
+    }
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     evidence["hull_table"]=tableEvidence(stations);
     evidence["reference_table"]=tableEvidence(referenceStations);
@@ -367,6 +379,19 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
     QJsonObject evidence;
     auto* list=dialog->findChild<QTableWidget*>("FrameStations");
     if(!list)throw std::runtime_error("Missing section station table");
+    if(cmd["exercise_length_unit"].toBool()){
+        auto* unit=dialog->findChild<QComboBox*>("FrameStationLengthUnit");
+        if(!unit||unit->findData(QStringLiteral("mm"))<0)throw std::runtime_error("Station export millimetres unavailable");
+        const auto before=unit->currentIndex();
+        const auto row=list->currentRow();
+        const auto checked=list->item(row,0)->checkState();
+        const auto original=list->item(row,1)->data(spreadsheet::ValueRole).toDouble();
+        unit->setCurrentIndex(unit->findData(QStringLiteral("mm")));
+        evidence["millimetres"]=QJsonObject{
+            {"header",list->horizontalHeaderItem(1)->text()},
+            {"native",original},{"display",list->item(row,1)->data(spreadsheet::ValueRole).toDouble()},
+            {"preserved_selection",list->currentRow()==row&&list->item(row,0)->checkState()==checked}};
+    }
     if(cmd["uncheck_all"].toBool()){
         for(int row=0;row<list->rowCount();++row)list->item(row,0)->setCheckState(Qt::Unchecked);
     }
@@ -716,28 +741,18 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             evidence["pages_read_only"]=pages->frameShape()==QFrame::NoFrame&&pages->focusPolicy()==Qt::NoFocus;
             if(cmd["edge"].toBool()){
                 layout->setCurrentIndex(1);
-                layout->showPopup();
-                auto* view=layout->view();
-                QElapsedTimer opening;opening.start();
-                while(!view->isVisible() && opening.elapsed()<500){
-                    QEventLoop turn;QTimer::singleShot(10,&turn,&QEventLoop::quit);turn.exec();
+                if(auto* row=dynamic_cast<StudioOptionButtons*>(layout)){
+                    auto* button=row->option(0);
+                    const auto pos=button->rect().center();
+                    QHelpEvent hover(QEvent::ToolTip,pos,button->mapToGlobal(pos));
+                    QApplication::sendEvent(button,&hover);
+                    evidence["edge_hover_observation"]=QJsonObject{
+                        {"button_visible",button->isVisible()},{"tooltip_visible",QToolTip::isVisible()},
+                        {"text",QToolTip::text()},{"selected",layout->currentIndex()}};
+                    evidence["edge_button_hover"]=button->isVisible()&&QToolTip::isVisible()&&
+                        QToolTip::text()==layout->itemData(0,Qt::ToolTipRole).toString()&&layout->currentIndex()==1;
+                    QToolTip::hideText();
                 }
-                auto* viewport=view->viewport();
-                const bool popupOpened=view->isVisible();
-                const auto hover=[&](int row){
-                    const auto index=layout->model()->index(row,0);
-                    const auto pos=view->visualRect(index).center();
-                    QMouseEvent move(QEvent::MouseMove,pos,viewport->mapToGlobal(pos),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
-                    QApplication::sendEvent(viewport,&move);
-                };
-                hover(0);
-                evidence["edge_hover_observation"]=QJsonObject{
-                    {"popup_opened",popupOpened},{"popup_visible",view->isVisible()},{"tooltip_visible",QToolTip::isVisible()},
-                    {"text",QToolTip::text()},{"selected",layout->currentIndex()},
-                    {"row_at_hover",view->indexAt(view->visualRect(layout->model()->index(0,0)).center()).row()}};
-                evidence["edge_popup_hover"]=view->isVisible()&&QToolTip::isVisible()&&
-                    QToolTip::text()==layout->itemData(0,Qt::ToolTipRole).toString()&&layout->currentIndex()==1;
-                layout->hidePopup();
             }
             layout->setCurrentIndex(tiledIndex);
             evidence["initial_a4_enabled"]=confirm->isEnabled();
@@ -764,7 +779,7 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
                 layout->setCurrentIndex(i);
                 layouts.append(layout->currentText());
                 initialAllowed.append(confirm->isEnabled());
-                if(i==0) evidence["edge_tooltip"]=layout->toolTip();
+                if(i==0) evidence["edge_tooltip"]=layout->itemData(i,Qt::ToolTipRole).toString();
             }
             evidence["pdf_layouts"]=layouts;
             evidence["initial_allowed"]=initialAllowed;
@@ -791,7 +806,7 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             }
             accepted=exportPdf&&confirm->isEnabled();
             if(accepted) confirm->click();
-            else buttons->button(QDialogButtonBox::Cancel)->click();
+            else settings->close();
         });
         pdfButton->click();
         if(!handled || (exportPdf&&!accepted))throw std::runtime_error("Station PDF settings unavailable");

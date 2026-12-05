@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <QIODevice>
 #include "core/model_snapshot.h"
 #include "core/loading_cases.h"
 #include <QCryptographicHash>

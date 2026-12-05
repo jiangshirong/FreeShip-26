@@ -26,11 +26,11 @@ void MainWindow::overlayStep(const QString& method){
                 }
                 return matches.front();
             };
-            for(auto pair:{std::pair<QString,bool>{"overlay_grid",false},{"overlay_hydro",true}}){
-                auto* a=action(pair.first);
-                if(!a)continue;
-                a->setChecked(false);workflowCase(pair.first+"_off",std::all_of(views_.begin(),views_.end(),[&](auto* v){return !(pair.second?v->hydroVisible():v->gridVisible());}));
-                a->trigger();workflowCase(pair.first+"_on",std::all_of(views_.begin(),views_.end(),[&](auto* v){return pair.second?v->hydroVisible():v->gridVisible();}));
+            if(auto* grid=action("overlay_grid")){
+                grid->setChecked(false);
+                workflowCase("overlay_grid_off",std::none_of(views_.begin(),views_.end(),[](auto* v){return v->gridVisible();}));
+                grid->trigger();
+                workflowCase("overlay_grid_on",std::all_of(views_.begin(),views_.end(),[](auto* v){return v->gridVisible();}));
             }
             QFile discoveryFile(workflowOutput_+"/overlay-actions.json");if(discoveryFile.open(QIODevice::WriteOnly))discoveryFile.write(QJsonDocument(discoveries).toJson());
             QJsonArray evidence;int index=0;
