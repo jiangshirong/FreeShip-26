@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "station_comparison_dialog.h"
 #include "length_presentation.h"
+#include "modeling_length_unit.h"
 #include "spreadsheet_transfer.h"
 #include "core/station_pairing.h"
 #include "core/station_templates.h"
@@ -368,14 +369,6 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
         sourceBar->addWidget(sources_);
         sourceBar->addStretch(1);
     }
-    auto* lengthLabel=new QLabel;bindUiText(lengthLabel,"text","长度单位");
-    sourceBar->addWidget(lengthLabel);
-    lengthUnit_=lengthPresentation::selector(this,lengthPresentation::nativeUnit(model->units=="imperial"),"ComparisonLengthUnit");
-    lengthLabel->setBuddy(lengthUnit_);sourceBar->addWidget(lengthUnit_);
-    connect(lengthUnit_,&QComboBox::currentIndexChanged,this,[this]{
-        refreshStations();
-        if(referenceStations_)refreshReferenceStations();
-    });
     QTabWidget* tabs=nullptr;
     if(compareModels){
         tabs=new QTabWidget;tabs->setObjectName("ModelComparisonTabs");layout->addWidget(tabs,1);
@@ -400,7 +393,7 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
             table->setSelectionBehavior(QAbstractItemView::SelectRows);
             table->setSelectionMode(QAbstractItemView::SingleSelection);
             table->verticalHeader()->hide();
-            setStationHeaders(*table,lengthUnit_->currentData().toString());
+            setStationHeaders(*table,modelingLengthUnit(model->units).symbol);
             table->resizeColumnsToContents();
             const auto adjustWidth=[table,title]{
                 const auto* scrollbar=table->verticalScrollBar();
@@ -447,6 +440,11 @@ void StationComparisonDialog::setStations(const fs::ModelSnapshot& model){
     stationItems_.clear();
     for(const auto& s:model.sections)if(s.kind==1)stationItems_.append({s.index,s.distance});
 }
+void StationComparisonDialog::refreshLengthUnit(){
+    if(!document_)return;
+    refreshStations();
+    if(referenceStations_)refreshReferenceStations();
+}
 void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSnapshot> model,QString path,QString stateFile){
     if(station_){
         if(const auto current=station_->currentData(Qt::UserRole+1);current.isValid())preferredX_=current;
@@ -455,7 +453,6 @@ void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSna
     if(preparing_)preparing_->store(true);
     if(comparing_)comparing_->store(true);
     requestedModel_=model;
-    lengthUnit_->setEnabled(false);
     document_.reset();
     if(hullStations_)hullStations_->setEnabled(false);
     if(browse_)browse_->setEnabled(false);
@@ -477,7 +474,6 @@ void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSna
         currentFbm_=std::move(result.fbm);
         document_=std::move(result.document);
         setStations(*model);
-        lengthUnit_->setEnabled(true);
         if(parameters_){
             browse_->setEnabled(true);refreshStations();
             if(loadedSources_.isEmpty())loadModelSources();
@@ -566,7 +562,7 @@ void StationComparisonDialog::updateParameterModels(){
 }
 void StationComparisonDialog::refreshStations(){
     const auto native=lengthPresentation::nativeUnit(requestedModel_->units=="imperial");
-    const auto unit=lengthUnit_->currentData().toString();
+    const auto unit=modelingLengthUnit(requestedModel_->units).symbol;
     const double factor=lengthPresentation::millimetresPerUnit(native);
     if(hullStations_){
         const auto* current=selectedStation(*hullStations_);
@@ -615,7 +611,7 @@ void StationComparisonDialog::refreshReferenceStations(){
     referenceStations_->setRowCount(0);
     const bool imperial=activeSource_>0?models_.at(activeSource_-1).snapshot->units=="imperial"
                                         :requestedModel_->units=="imperial";
-    const auto unit=lengthUnit_->currentData().toString();
+    const auto unit=modelingLengthUnit(requestedModel_->units).symbol;
     setStationHeaders(*referenceStations_,unit);
     if(activeSource_>0){
         if(referenceDocument_){

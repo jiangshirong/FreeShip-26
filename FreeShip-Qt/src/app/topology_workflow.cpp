@@ -138,6 +138,7 @@ void MainWindow::topologyStep(const QString& method){
             dialogAction(delete_,true);break;
         case 11:
             workflowCase("delete_action_removes_selected_face",std::none_of(model->faces.begin(),model->faces.end(),[this](const auto& face){return face.id==editingLayer_;}));
+            workflowCase("single_face_delete_keeps_boundary",model->points.size()==editingChanged_->points.size()&&model->edges.size()==editingChanged_->edges.size());
             captureWorkflow("deleted-face");undo_->trigger();break;
         case 12:
             workflowCase("undo_restores_deleted_face_identity",std::any_of(model->faces.begin(),model->faces.end(),[this](const auto& face){return face.id==editingLayer_;}));
@@ -155,6 +156,66 @@ void MainWindow::topologyStep(const QString& method){
         case 16:
             captureWorkflow("complete-reopened");workflowCase("complete_roundtrip_scene_exact",read(session_.scenePath())==workflowMovedDigest_);
             workflowCase("complete_roundtrip_counts",model->points.size()==editingChanged_->points.size()&&model->faces.size()==editingChanged_->faces.size());
+            workflowPoint_=model->faces.back().id;
+            if(!session_.manageLayers("create",{{"changes",QJsonObject{}}}))
+                throw std::runtime_error("Cannot create the layer for the deletion test");
+            break;
+        case 17:
+            editingLayer_=model->layers.back().id;
+            if(!session_.editTopology("assign_layer",{{"ids",QJsonArray{double(workflowPoint_)}},{"layer_id",double(editingLayer_)}}))
+                throw std::runtime_error("Cannot assign the test face to the new layer");
+            break;
+        case 18: {
+            editingChanged_=model;
+            const auto& face=model->faces.back();
+            if(face.id!=workflowPoint_||face.layer!=editingLayer_||face.points.size()!=3)throw std::runtime_error("Unexpected layer deletion fixture");
+            auto* view=views_[2];
+            view->setControlNetVisible(true);
+            view->fit();
+            view->setSelectionKind(HullEntity::Layer);
+            const QPointF at=(view->project(model->point(face.points[0])->position)+view->project(model->point(face.points[1])->position)+
+                              view->project(model->point(face.points[2])->position))/3;
+            for(const auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
+                QMouseEvent event(type,at,view->mapToGlobal(at),Qt::LeftButton,
+                                  type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                QApplication::sendEvent(view,&event);
+            }
+            workflowCase("layer_view_click_selects_face",delete_->shortcut()==QKeySequence(Qt::Key_Delete)&&
+                         entitySelection_==QSet<fs::EntityId>{workflowPoint_});
+            captureWorkflow("layer-delete-before");
+            dialogAction(delete_,true);
+            break;
+        }
+        case 19: {
+            const auto& removed=editingChanged_->faces.back();
+            const bool cleared=model->points.size()+3==editingChanged_->points.size()&&
+                model->edges.size()+3==editingChanged_->edges.size()&&model->faces.size()+1==editingChanged_->faces.size()&&
+                std::none_of(removed.points.begin(),removed.points.end(),[&](auto id){return model->point(id);});
+            workflowCase("layer_delete_removes_face_edges_and_points",cleared);
+            workflowCase("layer_delete_updates_all_view_snapshots",std::all_of(views_.begin(),views_.end(),[&](auto* view){return view->snapshot()==model;}));
+            captureWorkflow("layer-delete-geometry");
+            if(!cleared){finishWorkflow(QStringLiteral("Selected layer geometry remained after Delete"));break;}
+            openLayers();
+            for(auto* button:layerDialog_->findChildren<QToolButton*>())
+                if(button->property("layer_action")=="delete"&&button->property("layer_id").toLongLong()==editingLayer_&&button->isEnabled()){
+                    button->click();return;
+                }
+            throw std::runtime_error("Empty layer delete button is unavailable");
+        }
+        case 20:
+            layerDialog_->close();
+            workflowCase("remove_empty_layer_does_not_restore_geometry",model->layers.size()+1==editingChanged_->layers.size()&&
+                         model->points.size()+3==editingChanged_->points.size()&&model->edges.size()+3==editingChanged_->edges.size());
+            captureWorkflow("layer-delete-empty");
+            undo_->trigger();break;
+        case 21:
+            workflowCase("undo_empty_layer_removal_keeps_geometry_deleted",model->layers.size()==editingChanged_->layers.size()&&
+                         model->faces.size()+1==editingChanged_->faces.size());
+            undo_->trigger();break;
+        case 22:
+            workflowCase("undo_layer_geometry_restores_points_edges_and_faces",model->points.size()==editingChanged_->points.size()&&
+                         model->edges.size()==editingChanged_->edges.size()&&model->faces.size()==editingChanged_->faces.size());
+            captureWorkflow("layer-delete-undone");
             finishWorkflow();break;
         default:throw std::runtime_error("Unexpected topology workflow stage");
         }

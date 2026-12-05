@@ -249,12 +249,18 @@ float interpolate(const std::vector<float>&x,const std::vector<float>&y,float p)
 void Calculation::wind(const QString &work){
     if(d(2)<=0||d(3)<=0||d(8)>d(2))bad("总长、船宽必须为正，形心位置不能超过总长。");
     std::vector<float> angle,cx,cy,cm;
+    QJsonArray coefficients;
     if(d(9)<12){
         QString input="Merchant ship\r\n";const int width[]={8,8,10,10,10,10,10,8},decimals[]={4,4,3,3,3,3,3,0};
         for(int i=0;i<8;++i)input+=fixed(d(i+2),width[i],decimals[i]);input+="\r\n*** End of file ***\r\n";
         write(work+"/INO",input.toLatin1());solverRun("Ishercof.exe",work,"OUT");auto ls=lines(read(work+"/OUT"));
         if(ls.size()<54)bad("Ishercof 输出不足 19 个角度。");report=ls.join('\n');
-        for(int i=0;i<19;++i){auto row=numbers(ls[35+i],7);if(row[0]!=i*10)bad("Ishercof 输出角度不完整。");angle.push_back(row[0]);cx.push_back(row[1]);cy.push_back(row[3]);cm.push_back(row[5]);}
+        for(int i=0;i<19;++i){
+            const auto row=numbers(ls[35+i],7);
+            if(row[0]!=i*10)bad("Ishercof 输出角度不完整。");
+            angle.push_back(row[0]);cx.push_back(row[1]);cy.push_back(row[3]);cm.push_back(row[5]);
+            coefficients.append(QJsonArray{row[0],row[1],row[2],row[3],row[4],row[5],row[6]});
+        }
     }else{
         // Type 13 keeps the value assigned by the Plus solver. See docs/migration/INERTIA-WIND-REVIEW.md.
         static const float coeff[4][9]={{.42,.05,.0097,.042,1.18,-.13,-.104,.0894,.00845},{.91,.047,-.0144,.0063,1.08,.14,.025,.1,.0158},{.13,.025,.0204,.028,1.053,.023,0,.0646,-.00686},{.38,.014,.0878,.0554,1.767,.0167,0,.081,.0115}};
@@ -270,6 +276,7 @@ void Calculation::wind(const QString &work){
     // OIIMF table this remains a compatibility assumption, not verified physics.
     const double scale=.5*1.2*speed*speed*d(6)/1000;
     scalars={{"relative_wind_m_s",speed},{"relative_wind_angle_deg",signedAngle},{"longitudinal_force_kN",interpolate(angle,cx,float(angleAbs))*scale},{"lateral_force_kN",interpolate(angle,cy,float(angleAbs))*scale*sign},{"yaw_moment_kNm",interpolate(angle,cm,float(angleAbs))*scale*d(2)*sign}};
+    if(!coefficients.isEmpty())scalars["wind_coefficients_with_standard_errors"]=coefficients;
     const auto appendWindValue=[&](const char* label,const char* unit,double value){
         report+="\n"+report_language::text(QString::fromUtf8(label),"wind.results")+" ("+
             QString::fromUtf8(unit)+"): "+QString::number(value,'g',10);
@@ -359,6 +366,7 @@ void Calculation::acceleration(const QString &work){
     if(final.empty()||points[0].isEmpty())bad("没有有效的加速／制动时间历程。");
     const QString names[]={"距离","航速","桨转速 × 0.1","推力","转矩"},units[]={"n mile","kn","0.1 × r/min","kN","kN·m"};for(int i=0;i<5;++i)curve(names[i],"时间 (s)",units[i],points[i]);
     scalars={{"time_s",final[0]},{"distance_m",final[1]},{"speed_m_s",final[2]},{"shaft_rpm",std::abs(final[3])}};
+    if(d(18)!=1)scalars["initial_speed_kn"]=r[15];
     if(targetEnabled){scalars["target_speed_kn"]=targetKn;scalars["target_reached"]=reached;scalars["solver_stopped_at_target"]=solverStoppedAtTarget;scalars["endpoint_interpolated"]=true;}
     report=report_language::text("任务 %1\n时间 (s)：%2\n距离 (m)：%3\n末速 (m/s)：%4\n末转速 (r/min)：%5\n",{}).arg(int(d(18))).arg(final[0]).arg(final[1]).arg(final[2]).arg(std::abs(final[3]));
     if(targetEnabled)report+=report_language::text("已达到目标航速：%1 kn",{}).arg(targetKn,0,'f',3)+'\n';

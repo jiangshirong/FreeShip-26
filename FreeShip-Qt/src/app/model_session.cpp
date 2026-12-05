@@ -18,6 +18,7 @@
 #include <QLocale>
 #include <QThread>
 #include <QThreadPool>
+#include <QtEndian>
 #include <future>
 #include <algorithm>
 #include <cmath>
@@ -194,6 +195,20 @@ PreparedSnapshot prepareSnapshot(const QJsonObject& response,const QJsonObject& 
     auto nextScene=drawingJob.valid()?drawingJob.get():readDrawing();
     if(!deferred&&native["scene_sha256"].toString().toLatin1()!=nextScene->digest)
         error("型线图与当前模型版本不一致。");
+    if(!deferred){
+        const auto encoded=QByteArray::fromBase64(native["bodyplan_views"].toString().toLatin1());
+        QByteArray views;
+        const auto count=nextScene->primitives.size();
+        if(encoded.size()>=4&&qFromBigEndian<quint32>(encoded.constData())==count){
+            views=qUncompress(encoded);
+            if(views.size()!=count)views.clear();
+        }
+        if(views!=nextScene->bodyplanViews){
+            auto drawing=std::make_shared<Scene>(*nextScene);
+            drawing->bodyplanViews=std::move(views);
+            nextScene=std::move(drawing);
+        }
+    }
     if (nextModel->documentId != pendingDocument_ || nextModel->documentId != response.value("document_id").toString() ||
         nextModel->revision != revision(response)) error("收到的图形与当前模型版本不一致。");
     if (method_ != "load" && method_ != "new" && method_ != "import_model" && model_ && nextModel->revision < model_->revision)

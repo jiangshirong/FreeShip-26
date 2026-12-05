@@ -60,6 +60,7 @@
 #include <QTextDocument>
 #include <QRegularExpression>
 #include "report_browser.h"
+#include "report_page.h"
 #include "calculation_method_help.h"
 #include <QTimer>
 #include <QProcess>
@@ -69,6 +70,7 @@
 #include <algorithm>
 #include <cmath>
 #include <tuple>
+#include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -142,7 +144,7 @@ QPair<QString,QString> legacyMeasurement(const QString& text){
     if(!match.hasMatch()||notation::unitLatex(unit).isEmpty())return {};
     return {match.captured(1),notation::unit(unit)};
 }
-void separatePipeRowUnits(report::Table& table){
+void separatePipeRowUnits(report::DataTable& table){
     if(table.headers.size()<3)return;
     static const QRegularExpression number(R"(^[+−-]?\d)");
     if(std::any_of(table.rows.begin(),table.rows.end(),[](const auto& row){return number.match(row.first()).hasMatch();}))return;
@@ -154,7 +156,7 @@ void separatePipeRowUnits(report::Table& table){
         for(qsizetype column=1;column<row.size();++column){
             const auto item=legacyMeasurement(row[column]);
             if(item.second!=first.second)break;
-            values.append(tableNumber::scalar(item.first));
+            values.append(item.first);
         }
         if(values.size()!=row.size()-1)continue;
         row={row.first()};
@@ -167,14 +169,56 @@ void separatePipeRowUnits(report::Table& table){
         table.headers.append(uiText("单位"));
     }
 }
-QString legacyResult(const QString& source,bool html,const QJsonArray& warnings){
+QJsonValue legacyRawNumber(QString value){
+    if(!legacyNumberToken(value))return {};
+    value.replace(QChar(0x2212),'-').replace(',','.').replace('D','E').replace('d','e');
+    bool valid=false;
+    const double number=value.toDouble(&valid);
+    return valid&&std::isfinite(number)?QJsonValue(number):QJsonValue{};
+}
+void appendLegacyNumbers(report::DataTable& table,QStringList row){
+    QList<QJsonValue> raw;
+    for(int column=0;column<row.size();++column){
+        if(table.leftColumns.contains(column)){raw.append(QJsonValue{});continue;}
+        const auto [number,unit]=legacyMeasurement(row[column]);
+        raw.append(unit.isEmpty()?legacyRawNumber(row[column]):QJsonValue{});
+        row[column]=unit.isEmpty()?tableNumber::scalar(row[column]):tableNumber::scalar(number)+" "+unit;
+    }
+    table.append(std::move(row),raw);
+}
+QStringList holtropColumns(const QString& line){
+    auto caption=line.simplified().toUpper();
+    caption.replace("V(KTS)","V(KN)");
+    if(caption=="V(KN) V(M/S) FN SLRATIO CF CR CA RF")
+        return {"V (kn)","V (m/s)","$F_n$","SLRATIO","$C_F$","$C_R$","$C_A$","$R_F$ (N)"};
+    if(caption=="V(KN) RF*K1 RAPP RW RB RTR RA RAIR"){
+        const QStringList labels{
+            uiText("形状"),uiText("附体"),uiText("兴波"),uiText("球鼻艏"),
+            uiText("艉封板"),uiText("相关修正"),uiText("空气阻力")};
+        const QStringList symbols{"R_F K_1","R_{APP}","R_W","R_B","R_{TR}","R_A","R_{AIR}"};
+        QStringList columns{"V (kn)"};
+        for(qsizetype i=0;i<labels.size();++i)columns.append(labels[i]+" $"+symbols[i]+"$ (N)");
+        return columns;
+    }
+    if(caption=="V(KN) RT(N) PE(KW) W T REQ.THR(N) ETAH ETAR"||
+       caption=="V(KN) RT(N) PE(KW) W T REQ.THR(N) ETAH ETARR")
+        return {"V (kn)","$R_T$ (N)","$P_E$ (kW)","w","t","REQ.THR (N)","$\\eta_H$","$\\eta_R$"};
+    return {};
+}
+report::Content legacyResult(const QString& source,const QJsonArray& warnings){
     const QStringList labels{uiText("结果量"),uiText("数值"),uiText("单位")};
-    report::Table fields{{},labels,{}, {0,2}};
-    QString text;QStringList notes,rangeNotices,previousColumns;
+    report::DataTable fields{{},labels,{}, {0,2}};
+    report::Content content;
+    QStringList notes,rangeNotices,previousColumns;
     const auto flush=[&]{
-        text+=report::render(fields,html);fields.rows.clear();
-        text+=report::metadata(notes.join('\n'),html);notes.clear();
-        text+=report::message(rangeNotices.join('\n'),html,StudioMessageRole::Warning);rangeNotices.clear();
+        if(!fields.rows.isEmpty()){
+            content.append(std::move(fields));
+            fields=report::DataTable{{},labels,{}, {0,2}};
+        }
+        if(!notes.isEmpty())content.append(report::Text{report::Text::Paragraph,notes.join('\n')});
+        if(!rangeNotices.isEmpty())content.append(report::Text{report::Text::Notice,rangeNotices.join('\n'),StudioMessageRole::Warning});
+        notes.clear();
+        rangeNotices.clear();
     };
     const auto lines=source.split('\n');
     static const QRegularExpression field(R"(^([^=：:。；;]{1,120})\s*[=：:]\s*(\S.*)$)");
@@ -197,18 +241,40 @@ QString legacyResult(const QString& source,bool html,const QJsonArray& warnings)
             rangeNotices.append(uiText(line));continue;
         }
         if(!rangeNotices.isEmpty())flush();
+        const auto resistanceHeadings=holtropColumns(line);
+        if(!resistanceHeadings.isEmpty()){
+            int next=i+1;
+            while(next<lines.size()&&lines[next].trimmed().isEmpty())++next;
+            report::DataTable table{{},resistanceHeadings,{}, {}};
+            for(;next<lines.size();++next){
+                auto cells=numericCells(lines[next]);
+                if(cells.size()!=table.headers.size())break;
+                appendLegacyNumbers(table,std::move(cells));
+            }
+            if(!table.rows.isEmpty()){
+                if(!notes.isEmpty()){
+                    const auto previous=notes.last().simplified();
+                    if((previous.startsWith("形状 ")&&previous.endsWith("空气阻力"))||
+                       (previous.startsWith("Form ",Qt::CaseInsensitive)&&previous.endsWith("Air Drag",Qt::CaseInsensitive)))
+                        notes.removeLast();
+                }
+                flush();
+                content.append(std::move(table));
+                i=next-1;
+                continue;
+            }
+        }
         const auto headers=pipeCells(line);
         // Some legacy reports print standalone candidate rows below the
         // main table, with the same column order and no repeated header.
         if(headers.size()>1&&std::all_of(headers.cbegin(),headers.cend(),legacyNumberToken)){
             flush();
-            report::Table table{{},{},{},{}};
+            report::DataTable table{{},{},{},{}};
             if(previousColumns.size()==headers.size())table.headers=previousColumns;
             else for(int column=0;column<headers.size();++column)table.headers.append(QString::number(column+1));
             auto row=headers;
-            for(auto& cell:row)cell=tableNumber::scalar(cell);
-            table.rows.append(row);
-            text+=report::render(table,html);
+            appendLegacyNumbers(table,std::move(row));
+            content.append(std::move(table));
             continue;
         }
         if(headers.size()>1&&i+1<lines.size()){
@@ -232,7 +298,7 @@ QString legacyResult(const QString& source,bool html,const QJsonArray& warnings)
                     while(next<lines.size()&&divider.match(lines[next]).hasMatch())++next;
                 }
             }
-            report::Table table{{},translatedHeaders,{}, {}};
+            report::DataTable table{{},translatedHeaders,{}, {}};
             for(;next<lines.size();++next){
                 const auto cells=pipeCells(lines[next]);if(cells.size()!=headers.size()||divider.match(lines[next]).hasMatch())break;
                 QStringList row;
@@ -241,40 +307,46 @@ QString legacyResult(const QString& source,bool html,const QJsonArray& warnings)
             }
             if(!table.rows.isEmpty()){
                 separatePipeRowUnits(table);
-                for(auto& row:table.rows)for(int column=0;column<row.size();++column){
-                    if(table.leftColumns.contains(column))continue;
-                    const auto [number,unit]=legacyMeasurement(row[column]);
-                    row[column]=unit.isEmpty()?tableNumber::scalar(row[column]):tableNumber::scalar(number)+" "+unit;
-                }
+                const auto rows=std::exchange(table.rows,{});
+                for(auto row:rows)appendLegacyNumbers(table,std::move(row));
                 previousColumns=table.headers;
-                flush();text+=report::render(table,html);i=next-1;continue;
+                flush();
+                content.append(std::move(table));
+                i=next-1;continue;
             }
         }
         auto numbers=numericCells(line);
-        if(!numbers.isEmpty()&&i+1<lines.size()&&numericCells(lines[i+1]).size()==numbers.size()){
-            for(auto& cell:numbers)cell=tableNumber::scalar(cell);
-            report::Table table{{},{},{numbers},{}};
+        if(!numbers.isEmpty()){
+            report::DataTable table{{},{},{},{}};
             if(!notes.isEmpty()){
                 auto columns=notes.last().split(wideSpace);
                 if(columns.size()!=numbers.size())columns=notes.last().split(" / ");
-                if(columns.size()==numbers.size()){for(auto& title:columns)title=uiText(title);table.headers=columns;notes.removeLast();}
+                for(auto& title:columns)title=uiText(title);
+                if(columns.size()==numbers.size()){
+                    table.headers=std::move(columns);
+                    notes.removeLast();
+                }
             }
             if(table.headers.isEmpty())for(int column=0;column<numbers.size();++column)
                 table.headers.append(QString::number(column+1));
+            appendLegacyNumbers(table,std::move(numbers));
             int next=i+1;
             for(;next<lines.size();++next){
-                auto cells=numericCells(lines[next]);if(cells.size()!=numbers.size())break;
-                for(auto& cell:cells)cell=tableNumber::scalar(cell);
-                table.rows.append(cells);
+                auto cells=numericCells(lines[next]);
+                if(cells.size()!=table.headers.size())break;
+                appendLegacyNumbers(table,std::move(cells));
             }
-            flush();text+=report::render(table,html);i=next-1;continue;
+            previousColumns=table.headers;
+            flush();
+            content.append(std::move(table));
+            i=next-1;continue;
         }
         static const QString holtropNote="注：系数 Wt、t 和 EtaR 按 Holtrop 方法的公式计算 -";
         if(line.startsWith(holtropNote)){
             if(!fields.rows.isEmpty())flush();
             notes.append(uiText(holtropNote)+line.mid(holtropNote.size()));continue;
         }
-        QList<QStringList> parsed;
+        QList<QPair<QStringList,QJsonValue>> parsed;
         static const QRegularExpression entrySeparator("[；;]");
         const auto parts=line.split(entrySeparator);
         for(const auto& part:parts){
@@ -304,27 +376,32 @@ QString legacyResult(const QString& source,bool html,const QJsonArray& warnings)
                 value=tableNumber::scalar(note.captured(1))+" "+uiText(note.captured(2));
             const auto alternatives=value.split('=');
             if(alternatives.size()>1){
-                QList<QStringList> conversions;
+                QList<QPair<QStringList,QJsonValue>> conversions;
                 for(const auto& alternative:alternatives){
                     const auto [number,unit]=legacyMeasurement(alternative);
                     if(unit.isEmpty()){conversions.clear();break;}
-                    conversions.append({label.first,tableNumber::scalar(number),unit});
+                    conversions.append({{label.first,tableNumber::scalar(number),unit},legacyRawNumber(number)});
                 }
                 if(!conversions.isEmpty()){parsed.append(conversions);continue;}
             }
             const auto [number,unit]=legacyMeasurement(value);
+            QJsonValue raw;
             if(!unit.isEmpty()){
                 label.second=unit;
+                raw=legacyRawNumber(number);
                 value=tableNumber::scalar(number);
             }else{
                 static const QRegularExpression identifier(QStringLiteral(R"(模型名称|船名|文件|设计者|版本|日期|\b(?:name|file|designer|version|date)\b)"),QRegularExpression::CaseInsensitiveOption);
-                if(!identifier.match(labelSource).hasMatch())value=tableNumber::scalar(value);
+                if(!identifier.match(labelSource).hasMatch()){
+                    raw=legacyRawNumber(value);
+                    value=tableNumber::scalar(value);
+                }
             }
-            parsed.append({label.first,value,label.second});
+            parsed.append({{label.first,value,label.second},raw});
         }
         if(!parsed.isEmpty()){
             if(!notes.isEmpty())flush();
-            fields.rows.append(parsed);
+            for(auto& [row,raw]:parsed)fields.append(std::move(row),{QJsonValue{},raw});
         }else{
             if(!fields.rows.isEmpty())flush();
             const auto series=QRegularExpression(QStringLiteral("^螺旋桨 ([A-Z]+) (I\\.Titov 系列|V\\.Mishkevich 系列|M\\.Zavadovsky 系列|V\\.Turbal 系列|KSRI-BIHS 系列)$")).match(line);
@@ -336,7 +413,7 @@ QString legacyResult(const QString& source,bool html,const QJsonArray& warnings)
             else notes.append(uiText(line));
         }
     }
-    flush();return text;
+    flush();return content;
 }
 bool sharedAxis(const QJsonArray& series){
     QVector<QJsonArray> shared;bool aligned=!series.isEmpty();
@@ -516,9 +593,9 @@ PerformanceDialog::PerformanceDialog(ModelSession& session,const QJsonObject& sc
     auto font=table_->font();
     font.setPointSizeF(std::max(13.0,font.pointSizeF()));
     table_->setFont(font);
-    configureStudioDataTable(table_,true,-1,addedMassTable);
+    configureStudioResultTable(table_,true,-1,addedMassTable);
     plot_=new CalculationPlot;addPage(plot_,"curve","曲线");
-    text_=new report::Browser;text_->setObjectName("PerformanceReport");addPage(text_,"report","报告");
+    text_=new report::Page("PerformanceReportTable");text_->setObjectName("PerformanceReport");addPage(text_,"report","报告");
     help_=new report::Browser;help_->setObjectName("PerformanceHelp");addPage(help_,"help","方法说明");
     for(auto* page:{resultPage_,plot_,static_cast<QWidget*>(text_)})
         tabs_->setTabEnabled(tabs_->indexOf(page),false);
@@ -622,7 +699,7 @@ void PerformanceDialog::setParameters(const QJsonObject& schema){
         }
         else {const auto choices=f["choices"].toArray();
             auto* n=choices.size()<=5?static_cast<QComboBox*>(new StudioOptionButtons):new QComboBox;
-            n->setSizeAdjustPolicy(QComboBox::AdjustToContents);for(auto c:choices)n->addItem(uiText(c.toString()));n->setCurrentIndex(f["value"].toInt());widget=n;connect(n,qOverload<int>(&QComboBox::currentIndexChanged),this,[this,key]{if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);if((method_=="propeller5"&&(key=="ComboBox"||key=="BSeriesReynoldsMode"))||key=="DesignSolver"||(method_=="oortmerssen"&&(key=="ComboBox"||key=="OortSolver"))||(method_=="hollenbach"&&(key=="HolSolver"||key=="HolCondition"))||(method_=="fung"&&key=="FungSolver"))refreshChoices();});}
+            n->setSizeAdjustPolicy(QComboBox::AdjustToContents);for(auto c:choices)n->addItem(uiText(c.toString()));n->setCurrentIndex(f["value"].toInt());widget=n;connect(n,qOverload<int>(&QComboBox::currentIndexChanged),this,[this,key]{if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);if((method_=="addmass"&&key=="demihull_mode")||(method_=="propeller5"&&(key=="ComboBox"||key=="BSeriesReynoldsMode"))||key=="DesignSolver"||(method_=="oortmerssen"&&(key=="ComboBox"||key=="OortSolver"))||(method_=="hollenbach"&&(key=="HolSolver"||key=="HolCondition"))||(method_=="fung"&&key=="FungSolver"))refreshChoices();});}
         fields_[key]=widget;widget->setProperty("performance_field",key);
         widget->setProperty("calculation_parameter_section",extra?"additional":"general");
         widget->setProperty("calculation_parameter_page","general");widget->setProperty("calculation_declared_visible",f["visible"].toBool(true));
@@ -820,8 +897,7 @@ void PerformanceDialog::refreshLengthUnit(){
     }
     refreshParameterLanguage();
     if(!result_.isEmpty()){
-        const int scroll=text_->verticalScrollBar()->value();
-        text_->setReport(reportText(true));text_->verticalScrollBar()->setValue(scroll);
+        text_->setContent(reportContent());
     }
 }
 void PerformanceDialog::refreshState(){
@@ -884,8 +960,7 @@ void PerformanceDialog::refreshResultLanguage(){
     static_cast<PerformanceTable*>(table_->model())->refreshHeaders(series_->currentData(),tables);
     refreshStudioDataTable(table_);
     static_cast<CalculationPlot*>(plot_)->refreshLanguage(result_["series"].toArray());
-    const auto scroll=text_->verticalScrollBar()->value();
-    text_->setReport(reportText(true));text_->verticalScrollBar()->setValue(scroll);
+    text_->setContent(reportContent());
     if(!completionMessage_.isEmpty()&&status_->text()==completionMessage_){
         completionMessage_=performanceFeedbackText(result_[tables?"tables":"series"].toArray().size(),method_=="addmass",result_["elapsed_ms"].toDouble());
         status_->setMessage(completionMessage_,StudioMessageRole::Feedback);
@@ -918,7 +993,7 @@ void PerformanceDialog::applyResult(const QJsonObject& result,bool defaults,std:
             series_->parentWidget()->setVisible(series_->count()>1);
         }
         timings["before_table_ms"]=timing.nsecsElapsed()/1e6;renderSeries();timings["after_table_ms"]=timing.nsecsElapsed()/1e6;
-        const auto html=reportText(true);text_->setReport(html);
+        text_->setContent(reportContent());
         const bool hasPlot=std::any_of(state->data->curves.cbegin(),state->data->curves.cend(),
                                       [](const auto& curve){return curve.finitePoints>0;});
         const bool hasRows=result.contains("tables")
@@ -969,12 +1044,15 @@ QByteArray PerformanceDialog::csv()const{
     for(auto v:result_["series"].toArray()){auto s=v.toObject();for(auto p:s["points"].toArray()){auto xy=p.toArray();lines<<QStringList{quote(uiMetadataText(s,"name")),quote(uiMetadataText(s,"x_title")),quote(uiMetadataText(s,"y_title")),full(xy[0].toDouble()),full(xy[1].toDouble())}.join(',');}}
     return QByteArray("\xEF\xBB\xBF")+(lines.join("\r\n")+"\r\n").toUtf8();
 }
-QString PerformanceDialog::reportText(bool html)const{
+report::Content PerformanceDialog::reportContent()const{
     QString title="FreeShip 26 — "+windowTitle();
     if(result_["development_sample"]==true)title+=" · "+QString(uiText("测试计算"));
-    QString text=report::heading(title,html,true);
-    text+=report::metadata(QString(uiText("模型版本："))+QString::number(result_["revision"].toDouble(),'f',0),html);
-    report::Table parameters{uiText("本次计算参数"),{uiText("参数"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
+    using report::Text;
+    report::Content content{
+        Text{Text::Title,title},
+        Text{Text::Paragraph,QString(uiText("模型版本："))+QString::number(result_["revision"].toDouble(),'f',0)}
+    };
+    report::DataTable parameters{uiText("本次计算参数"),{uiText("参数"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
     QJsonObject parameterValues;for(const auto& item:result_["parameters"].toObject()["fields"].toArray()){const auto f=item.toObject();parameterValues[f["key"].toString()]=f["value"];}
     for(auto v:result_["parameters"].toObject()["fields"].toArray()){
         const auto f=v.toObject();QString value;
@@ -983,14 +1061,19 @@ QString PerformanceDialog::reportText(bool html)const{
         else if(f["kind"]=="choice"){const auto index=f["value"].toInt();const auto choices=f["choices"].toArray();value=index>=0&&index<choices.size()?uiText(choices[index].toString()):uiText("未选择");}
         const auto name=notation::splitLabelUnit(methodHelp::parameterLabel(method_,f,parameterValues));
         const auto unit=parameterUnit(f);
-        if(f["kind"]!="choice"&&f["kind"]!="boolean")value=reportValue(lengthPresentation::value(f["value"],unit,lengthUnit_));
-        parameters.rows.append({name.first,value,unit.isEmpty()?name.second:lengthPresentation::symbol(unit,lengthUnit_)});
+        QJsonValue raw;
+        if(f["kind"]!="choice"&&f["kind"]!="boolean"){
+            raw=lengthPresentation::value(f["value"],unit,lengthUnit_);
+            value=reportValue(raw);
+        }
+        parameters.append({name.first,value,unit.isEmpty()?name.second:lengthPresentation::symbol(unit,lengthUnit_)},
+                          {QJsonValue{},raw});
     }
-    text+=report::render(parameters,html);
-    text+=report::heading(uiText("结果"),html);
+    content.append(std::move(parameters));
+    content.append(Text{Text::Heading,uiText("结果")});
     const auto datasets=result_["tables"].toArray();
     if(method_=="wind"){
-        report::Table results{{},{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
+        report::DataTable results{{},{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
         const auto scalars=result_["scalars"].toObject();
         for(const auto& [key,label,unit]:{
                 std::tuple{"relative_wind_m_s","相对风速","m/s"},
@@ -999,66 +1082,82 @@ QString PerformanceDialog::reportText(bool html)const{
                 {"lateral_force_kN","横向力","kN"},
                 {"yaw_moment_kNm","艏摇力矩","kN·m"}}){
             const auto value=scalars.value(key);
-            if(value.isDouble())results.rows.append({uiText(label),reportValue(value),notation::unit(unit)});
+            if(value.isDouble())results.append({uiText(label),reportValue(value),notation::unit(unit)},{QJsonValue{},value});
         }
-        text+=report::render(results,html);
+        content.append(std::move(results));
+        const auto samples=scalars["wind_coefficients_with_standard_errors"].toArray();
+        if(!samples.isEmpty()){
+            report::DataTable table{uiText("气动力系数与标准误差"),
+                {uiText("相对风角 (°)"),"Cx",uiText("Cx 标准误差"),"Cy",uiText("Cy 标准误差"),"Cmz",uiText("Cmz 标准误差")},
+                {},{0}};
+            for(const auto& sample:samples){
+                QStringList row;
+                QList<QJsonValue> raw;
+                for(const auto& component:sample.toArray()){row.append(reportValue(component));raw.append(component);}
+                table.append(std::move(row),raw);
+            }
+            content.append(std::move(table));
+        }
     }
     else if(method_=="acceleration"){
-        report::Table results{uiText("加速与制动结果"),{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
+        report::DataTable results{uiText("加速与制动结果"),{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
         const auto scalars=result_["scalars"].toObject();
         for(const auto& [key,label,unit]:{
                 std::tuple{"time_s","时间","s"},
                 {"distance_m","距离","m"},
+                {"initial_speed_kn","开始制动时的航速","kn"},
                 {"speed_m_s","最终航速","m/s"},
                 {"shaft_rpm","最终桨轴转速","r/min"},
                 {"engine_inertia_kg_m2","主机等效惯性矩","kg·m²"}}){
             const auto value=scalars.value(key);
-            if(value.isDouble())results.rows.append({uiText(label),reportValue(value),notation::unit(unit)});
+            if(value.isDouble())results.append({uiText(label),reportValue(value),notation::unit(unit)},{QJsonValue{},value});
         }
-        text+=report::render(results,html);
+        content.append(std::move(results));
         if(scalars["target_reached"].toBool()&&scalars["target_speed_kn"].isDouble())
-            text+=report::metadata(QString(uiText("已达到目标航速：%1 kn")).arg(scalars["target_speed_kn"].toDouble(),0,'f',3),html);
+            content.append(Text{Text::Paragraph,QString(uiText("已达到目标航速：%1 kn")).arg(scalars["target_speed_kn"].toDouble(),0,'f',3)});
     }
-    else if(method_=="maneuver")text+=report::maneuverResult(result_["text"].toString(),html);
-    else if(datasets.isEmpty())text+=legacyResult(result_["text"].toString(),html,result_["warnings"].toArray());
+    else if(method_=="maneuver")content.append(report::maneuverResult(result_["text"].toString()));
+    else if(datasets.isEmpty())content.append(legacyResult(result_["text"].toString(),result_["warnings"].toArray()));
     else{
         for(const auto& entry:datasets){
-            const auto dataset=entry.toObject();report::Table table{uiMetadataText(dataset,"name"),{uiText("分量")},{},{0}};
+            const auto dataset=entry.toObject();report::DataTable table{uiMetadataText(dataset,"name"),{uiText("分量")},{},{0}};
             for(const auto& col:dataset["columns"].toArray())table.headers.append(col.isString()?uiText(col.toString()):reportValue(col));
             const auto values=dataset["values"].toArray(),labels=dataset["rows"].toArray();
             bool hasUnits=false;
             for(int i=0;i<values.size();++i){
                 const auto [label,unit]=notation::splitLabelUnit(labels.at(i).isString()?uiText(labels.at(i).toString()):reportValue(labels.at(i)));
                 QStringList row{label};
-                for(const auto& cell:values[i].toArray())row.append(reportValue(cell));
+                QList<QJsonValue> raw{labels.at(i)};
+                for(const auto& cell:values[i].toArray()){row.append(reportValue(cell));raw.append(cell);}
                 if(!unit.isEmpty()){
                     while(row.size()<table.headers.size())row.append(QString());
                     row.append(unit);
                     hasUnits=true;
                 }
-                table.rows.append(row);
+                table.append(std::move(row),raw);
             }
             if(hasUnits){
                 table.leftColumns.append(int(table.headers.size()));
                 table.headers.append(uiText("单位"));
             }
-            text+=report::render(table,html);
+            content.append(std::move(table));
         }
         if(method_=="addmass"){
-            report::Table details{{},{uiText("结果量"),uiText("数值")},
+            report::DataTable details{{},{uiText("结果量"),uiText("数值")},
                 {{uiText("实际面元数量"),reportValue(result_["panel_count"])},{uiText("缩放除数"),reportValue(result_["scale_divisor"])}},{0}};
-            text+=report::render(details,html);
+            content.append(std::move(details));
         }
     }
     const auto warnings=result_["warnings"].toArray();
     if(!warnings.isEmpty()){
-        text+=report::heading(uiText("提示","warnings"),html);
+        content.append(Text{Text::Heading,uiText("提示","warnings")});
         QStringList entries;for(const auto& warning:warnings)entries.append(uiText(warning.toString()));
-        text+=report::message(entries.join("\n"),html,StudioMessageRole::Warning);
+        content.append(Text{Text::Notice,entries.join("\n"),StudioMessageRole::Warning});
     }
-    text+=methodHelp::limits(method_,result_,html);
-    return text;
+    content.append(methodHelp::limits(method_,result_));
+    return content;
 }
+QString PerformanceDialog::reportText(bool html)const{return report::render(reportContent(),html);}
 QString PerformanceDialog::exportReport(const QString& path,const QString& format)const{
     if(result_.isEmpty())return uiText("尚无完整计算结果。");
     if(format=="xlsx"){

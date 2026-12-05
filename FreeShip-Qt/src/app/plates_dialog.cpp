@@ -6,6 +6,7 @@
 #include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
+#include "core/paper_tiles.h"
 #include "plate_assembly.h"
 #include "table_number.h"
 #include "text_style.h"
@@ -1364,7 +1365,7 @@ QJsonObject PlatesDialog::measureDrag(){
         {"camera_modes",cameras},{"before_layout",before["layout"]},{"after_layout",result()["layout"]},{"data_restored",result()==before},{"dxf_restored",data_->dxf({true,true,true,true})==dxf},{"text_restored",data_->text()==text}};
 }
 struct PlatesDialog::PdfSheet {
-    struct Ink { QPainterPath path; QColor color; double width=0; bool dashed=false; };
+    struct Ink { QPainterPath path; QColor color; double width=0; bool dashed=false,outline=false; };
     QVector<Ink> inks;
     struct Part {
         QTransform transform;
@@ -1382,11 +1383,12 @@ struct PlatesDialog::PdfSheet {
     QRect page,physicalPaper;
     QFont font;
     QString unit;
-    double dpiScale=1,unitsToPixels=1,gridX=0,gridY=0;
+    double pixelsPerMm=1,unitsToPixels=1,gridX=0,gridY=0;
 
     static void configure(QPdfWriter& pdf) {
         pdf.setPageSize(QPageSize(QPageSize::A4));
         pdf.setPageOrientation(QPageLayout::Landscape);
+        pdf.setPageMargins(QMarginsF(0,0,0,0),QPageLayout::Millimeter);
         pdf.setResolution(144);
     }
     double scale(double numerator,double denominator) const {
@@ -1394,10 +1396,9 @@ struct PlatesDialog::PdfSheet {
             unitsToPixels*numerator/denominator;
     }
     QPair<int,int> tiles(double k) const {
-        const double cols=qMax(1.,std::ceil(bounds.width()*k/target.width()-1e-12));
-        const double rows=qMax(1.,std::ceil(bounds.height()*k/target.height()-1e-12));
-        if(!std::isfinite(cols*rows)||cols*rows>500)return {};
-        return {int(cols),int(rows)};
+        const fs::paper::Tiles layout(fs::paper::a4InkMm,bounds.size()*(k/pixelsPerMm));
+        if(layout.count()>fs::paper::maximumPages)return {};
+        return {layout.columns,layout.rows};
     }
     QString caption(double numerator,double denominator) const {
         return denominator==0?uiText(" · 适合单页"):QStringLiteral(" · %1:%2").arg(numerator,0,'g',15).arg(denominator,0,'g',15);
@@ -1405,15 +1406,15 @@ struct PlatesDialog::PdfSheet {
     QVector<Ink> prepareInk() const {
         QVector<Ink> result;
         for(const auto& part:parts){
-            const auto ink=[&](const QPainterPath& path,QColor color,double width=0,bool dashed=false){
-                if(!path.isEmpty())result.push_back({part.transform.map(path),color,width,dashed});
+            const auto ink=[&](const QPainterPath& path,QColor color,double width=0,bool dashed=false,bool outline=false){
+                if(!path.isEmpty())result.push_back({part.transform.map(path),color,width,dashed,outline});
             };
-            const auto lines=[&](const QVector<QLineF>& edges,QColor color,double width){
-                QPainterPath path;for(const auto& edge:edges){path.moveTo(edge.p1());path.lineTo(edge.p2());}ink(path,color,width);
+            const auto lines=[&](const QVector<QLineF>& edges,QColor color,double width,bool outline=false){
+                QPainterPath path;for(const auto& edge:edges){path.moveTo(edge.p1());path.lineTo(edge.p2());}ink(path,color,width,false,outline);
             };
             if(part.style.fill){ink(part.fill,part.color);if(part.style.submerged)ink(part.under,part.waterColor);}
             if(part.style.interior)lines(part.inner,QColor(174,183,194),.7);
-            lines(part.boundary,QColor(39,55,73),1);
+            lines(part.boundary,QColor(39,55,73),1,true);
             if(part.style.errors){lines(part.positive,plateLongerEdge,1.4);lines(part.negative,plateShorterEdge,1.4);}
             for(const auto& curve:part.curves)if(part.style.sections[curve.kind-1]){QPainterPath path;path.addPolygon(curve.points);ink(path,curve.color,1);}
             if(part.style.boxes){QPainterPath path;path.addRect(part.bounds);ink(path,QColor(140,150,165),1,true);}
@@ -1422,31 +1423,41 @@ struct PlatesDialog::PdfSheet {
     }
     void paint(QPainter& p,int col,int row,double k,QPair<int,int> grid,const QString& caption) {
         const auto [columns,rows]=grid;
+        const fs::paper::Tiles layout{fs::paper::a4InkMm,bounds.size()*(k/pixelsPerMm)};
+        const auto offset=layout.offset(col,row)*pixelsPerMm;
         p.setFont(font);p.setPen(Qt::black);
-        p.drawText(QRectF(0,0,page.width(),target.top()),Qt::AlignLeft|Qt::AlignVCenter,
+        p.drawText(QRectF(target.left(),2*pixelsPerMm,target.width(),10*pixelsPerMm),Qt::AlignLeft|Qt::AlignVCenter,
             QString(uiText("FreeShip 26 板材展开 · %1 · %2 / %3%4")).arg(unit).arg(row*columns+col+1).arg(rows*columns).arg(caption));
         p.save();p.setClipRect(target,Qt::IntersectClip);
-        p.translate(target.left()-col*target.width(),target.top()-row*target.height());p.scale(k,k);
+        p.translate(target.topLeft()-offset);p.scale(k,k);
         p.translate(-bounds.topLeft());
-        paintPlateBackground(p,QRectF(bounds.left()+col*target.width()/k,bounds.top()+row*target.height()/k,
-            target.width()/k,target.height()/k),gridX,gridY);
+        paintPlateBackground(p,QRectF(bounds.topLeft()+offset/k,
+            target.size()/k),gridX,gridY);
         p.restore();p.save();p.setClipRect(target,Qt::IntersectClip);
-        const QPointF pageOrigin=target.topLeft()-QPointF(col*target.width(),row*target.height())-bounds.topLeft()*k;
+        const QPointF pageOrigin=target.topLeft()-offset-bounds.topLeft()*k;
         QTransform toPaper(k,0,0,k,pageOrigin.x(),pageOrigin.y());
         const QRectF visible=toPaper.inverted().mapRect(target.adjusted(-2,-2,2,2));
+        QPainterPath protectedOutline;
         for(const Ink& ink:inks){
             const auto rect=ink.path.controlPointRect();
             if(rect.right()<visible.left()||rect.left()>visible.right()||rect.bottom()<visible.top()||rect.top()>visible.bottom())continue;
             const auto path=toPaper.map(ink.path);
+            if(ink.outline&&(col||row))protectedOutline.addPath(path);
             if(!ink.width){p.fillPath(path,ink.color);continue;}
             QPen pen(ink.color,ink.width,ink.dashed?Qt::DashLine:Qt::SolidLine,Qt::FlatCap);
             p.strokePath(path,pen);
         }
         for(const auto& label:labels){
             p.setFont(label.font);p.setPen(label.color);
-            const QPointF origin=target.topLeft()-QPointF(col*target.width(),row*target.height());
+            const QPointF origin=target.topLeft()-offset;
             p.drawText(origin+(label.anchor-bounds.topLeft())*k+QPointF(0,p.fontMetrics().ascent()),label.text);
         }
+        p.restore();
+        p.save();p.scale(pixelsPerMm,pixelsPerMm);
+        fs::paper::ruler(p,{(297.-100.)/2,15});
+        QPainterPathStroker clearance;clearance.setWidth(2.);
+        fs::paper::trimAndAlign(p,layout,col,row,{297,210},
+            clearance.createStroke(QTransform::fromScale(1/pixelsPerMm,1/pixelsPerMm).map(protectedOutline)));
         p.restore();
     }
     QString write(const QString& path,double numerator,double denominator) {
@@ -1484,18 +1495,12 @@ std::shared_ptr<PlatesDialog::PdfSheet> PlatesDialog::pdfSheet(bool prepare) {
     QBuffer buffer;QPdfWriter device(&buffer);PdfSheet::configure(device);
     sheet->page=device.pageLayout().paintRectPixels(device.logicalDpiX());
     sheet->physicalPaper=device.pageLayout().fullRectPixels(device.logicalDpiX());
-    sheet->dpiScale=device.logicalDpiX()/96.;
+    sheet->pixelsPerMm=device.logicalDpiX()/25.4;
     sheet->unitsToPixels=(data_->units==0?1000.:304.8)*device.logicalDpiX()/25.4;
     sheet->unit=data_->lengthUnit();
     sheet->font=studioTextFont(QFont("Microsoft YaHei UI",10));
     if(sheet->font.pointSizeF()>0)sheet->font.setPixelSize(qRound(sheet->font.pointSizeF()*device.logicalDpiY()/72.));
-    QImage metrics(1,1,QImage::Format_ARGB32_Premultiplied);
-    metrics.setDotsPerMeterX(qRound(device.logicalDpiX()/0.0254));metrics.setDotsPerMeterY(qRound(device.logicalDpiY()/0.0254));
-    QPainter mp(&metrics);mp.setFont(sheet->font);
-    const double head=mp.fontMetrics().height()+16*sheet->dpiScale;
-    sheet->target={0,head,double(sheet->page.width()),
-        qMax(1.,sheet->page.height()-head-12*sheet->dpiScale)};
-    mp.end();
+    sheet->target=QTransform::fromScale(sheet->pixelsPerMm,sheet->pixelsPerMm).mapRect(fs::paper::a4InkMm);
     auto* plateScene=static_cast<PlateScene*>(scene_);
     sheet->gridX=plateScene->gridX;sheet->gridY=plateScene->gridY;
     // Store model geometry only. Stroke it in paper coordinates, so even a
@@ -1552,14 +1557,17 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
         fields.showFitRatio(fit,sheet->unitsToPixels/k);
         options.confirm()->setEnabled(ready&&grid.first>0);
         pages.setText(grid.first?options.locale().toString(grid.first*grid.second):uiText("超过 500 页"));
+        options.setPageCount(grid.first*grid.second);
         if(!ready||!grid.first){options.preview.clearPage();return;}
         const auto caption=sheet->caption(numerator,denominator);
-        options.preview.showPage(sheet->physicalPaper.size(),k,0,[sheet,grid,caption](QPainter& p,QSizeF,double factor){
+        const int page=options.pageNumber.value()-1;
+        options.preview.showPage(sheet->physicalPaper.size(),k,0,[sheet,grid,caption,page](QPainter& p,QSizeF,double factor){
             p.translate(sheet->page.topLeft()-sheet->physicalPaper.topLeft());
-            sheet->paint(p,0,0,factor,grid,caption);
+            sheet->paint(p,page%grid.first,page/grid.first,factor,grid,caption);
         });
     };
     connect(&options.fit,&QCheckBox::toggled,&options,refresh);
+    connect(&options.pageNumber,&QSpinBox::valueChanged,&options,refresh);
     connect(&fields.numerator,&QDoubleSpinBox::valueChanged,&options,refresh);
     connect(&fields.denominator,&QDoubleSpinBox::valueChanged,&options,refresh);
     bindUiRefresh(&options,refresh);

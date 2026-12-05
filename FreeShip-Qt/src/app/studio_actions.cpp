@@ -373,11 +373,20 @@ void MainWindow::buildStudioShell() {
     checkModel->setProperty("studio_opens_dialog",true);
     checksMenu->addAction(checkModel);modelingActions_.append(checkModel);
     connect(checkModel,&QAction::triggered,this,&MainWindow::modelCheckDialog);
-    auto* tools=group("工具","Tools",toolsMenu_);
+    QMenu* lightToolsMenu=nullptr;
+    auto* lightTools=group("轻工具","LightTools",lightToolsMenu);
+    auto* heavyTools=group("重工具","HeavyTools",toolsMenu_);
+    bindUiText(undo_,"text","撤销");
+    bindUiText(redo_,"text","重做");
+    undo_->setIcon(studioIcon("Undo"));
+    redo_->setIcon(studioIcon("Redo"));
+    undo_->setProperty("operation","undo");
+    redo_->setProperty("operation","redo");
+    lightToolsMenu->addActions({undo_,redo_});
     addFlow_=action({},"Flowlines","create_flowline");
     bindUiText(addFlow_,"text","添加流线");
     addFlow_->setCheckable(true);
-    toolsMenu_->addAction(addFlow_);
+    lightToolsMenu->addAction(addFlow_);
     connect(addFlow_,&QAction::triggered,this,[this](bool checked){
         if(checked)beginFlowline();
         else addFlow_->setChecked(true);
@@ -393,7 +402,7 @@ void MainWindow::buildStudioShell() {
     stationEditorAction_->setProperty("studio_opens_dialog",true);
     toolsMenu_->addActions({stationEditorAction_,compareModels_,platesAction_});
     connect(stationEditorAction_,&QAction::triggered,this,&MainWindow::openStationEditor);
-    buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,checksMenu);
+    buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,checksMenu,lightToolsMenu);
     visibilityMenu->addActions({markers,normals,curvature,decreaseCurvature_,increaseCurvature_});
     auto* paletteMenu=visibilityMenu->addMenu(QString{});
     bindUiText(paletteMenu,"title","点线配色审阅");
@@ -496,7 +505,7 @@ void MainWindow::buildStudioShell() {
         int activeTab = 0;
         while(showShortcutGuide(this,languageShortcut_,[this]{switchUiLanguage();},&activeTab)){}
     });
-    bar->addGroup({menu,points,edges,faces,visibility,checks,tools,calculations},QColor(237,244,248));
+    bar->addGroup({menu,points,edges,faces,visibility,checks,lightTools,heavyTools,calculations},QColor(237,244,248));
     bar->addGroup({project_,sections,lines,recent},QColor(248,243,232));
     bar->addGroup({net,viewActions_[1],viewActions_[0],viewActions_[2],viewActions_[3]},QColor(229,239,223));
     auto* tutorial=action(uiText("教程"),"Tutorial","tutorial");tutorial->setProperty("studio_opens_dialog",true);
@@ -591,6 +600,7 @@ HullView* MainWindow::selectionModeView()const{
 void MainWindow::setSelectionKind(HullEntity kind) {
     endFlowline();endPointPlacement();
     selectionKind_=kind;entitySelection_.clear();
+    delete_->setData(false);
     if(kind!=HullEntity::Point)selectPoints({});
     for(auto* view:views_)view->setSelectedEntities(kind,{});
     tabs_->setCurrentIndex(0);
@@ -603,6 +613,7 @@ void MainWindow::selectEntities(HullEntity kind,QSet<fs::EntityId> selected) {
     for(auto* view:views_){
         view->setSelectedEntities(kind,selected);entitySelection_.unite(view->selectedEntities());
     }
+    delete_->setData(false);
     if(stationCanvas_&&stationEditor_->isVisible())stationCanvas_->setSelectedEntities(kind,entitySelection_);
     updateState();
     QStringList identity;auto ids=entitySelection_.values();std::sort(ids.begin(),ids.end());for(auto id:ids)identity.append(QString::number(id));
@@ -637,6 +648,7 @@ void MainWindow::deleteSelection() {
     const auto selected=kind==HullEntity::Point?selection_:entitySelection_;
     if(!session_.ready()||session_.busy()||selected.isEmpty())return;
     const auto model=session_.model();
+    const bool pruneLayerBoundary=kind==HullEntity::Face&&delete_->data().toBool();
     const bool auxiliary=kind==HullEntity::Curve||kind==HullEntity::Flowline;
     StudioQuestion question(uiText("删除所选对象"),auxiliary?uiText("删除所选曲线？船体控制网会保留。"):uiText("删除所选对象及依赖它们的边、面？"),this);
     setStudioWindowIcon(&question,"DeleteSelected");
@@ -646,7 +658,11 @@ void MainWindow::deleteSelection() {
     if(runStudioDialog(question)!=QDialog::Accepted)return;
     if(!session_.ready()||session_.busy()||session_.model()!=model){showError(uiText("船模已更改，请重新打开此窗口。"));return;}
     if(auxiliary)session_.editAuxiliary("delete",{{"kind",kind==HullEntity::Curve?"curve":"flow"},{"ids",ids(selected)}});
-    else session_.editTopology("delete",{{"kind",kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face"},{"ids",ids(selected)}});
+    else {
+        QJsonObject request{{"kind",kind==HullEntity::Point?"point":kind==HullEntity::Edge?"edge":"face"},{"ids",ids(selected)}};
+        if(pruneLayerBoundary)request["prune_orphaned_boundary"]=true;
+        session_.editTopology("delete",request);
+    }
 }
 void MainWindow::beginFlowline(){
     if(!session_.ready()||session_.busy())return;

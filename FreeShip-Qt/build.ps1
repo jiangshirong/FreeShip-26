@@ -6,7 +6,7 @@ param(
     [string]$TestRoot
 )
 $ErrorActionPreference = 'Stop'
-$windowsReleaseVersion = '0.1.28'
+$windowsReleaseVersion = '0.1.29'
 $qtSourceRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 if (!$WorkspaceRoot) { $WorkspaceRoot = Split-Path $qtSourceRoot -Parent }
 $WorkspaceRoot = [IO.Path]::GetFullPath($WorkspaceRoot)

@@ -7,7 +7,7 @@
 #include <QPainterPath>
 #include <cmath>
 
-QStringList studioSupplementIconKeys(){return {"History","Tools","Wireframe","InspectControlFaces","InspectLineTypes","GaussianCurvature","Developability","Zebra",
+QStringList studioSupplementIconKeys(){return {"History","LightTools","HeavyTools","Undo","Redo","Wireframe","InspectControlFaces","InspectLineTypes","GaussianCurvature","Developability","Zebra",
     "BackgroundImage","CropFrame","PickColor","Blend","Tolerance","Coordinates","CoordinateX","CoordinateY","CoordinateZ","CoordinateOff","Resistance","Propeller","Person","Copy",
     "MessageQuestion","MessageInformation","MessageWarning","MessageCritical","MessageSuccess",
     "LayerVisible","LayerHidden","PlatePiece","ResultsTable","AdjacentFaces","EdgeCrease","FaceVertices","PointType",
@@ -165,11 +165,33 @@ public:
         }else if(key_=="History"){
             QPainterPath path;path.moveTo(4,8);path.cubicTo(6,2,15,1,19,7);path.cubicTo(25,16,14,25,7,19);p->drawPath(path);
             p->drawPolyline(QPolygonF{{3,3},{3,9},{9,9}});line(12,7,12,12);line(12,12,16,14);
-        }else if(key_=="Tools"){
-            p->drawRoundedRect(QRectF(2.5,7.5,19,12.5),2,2);
-            p->drawPolyline(QPolygonF{{8.5,7.5},{8.5,4},{15.5,4},{15.5,7.5}});
-            line(2.5,12.5,9.5,12.5);line(14.5,12.5,21.5,12.5);
-            p->drawRoundedRect(QRectF(9.5,11,5,4.5),.75,.75);
+        }else if(key_=="LightTools"){
+            QPainterPath wrench;
+            wrench.moveTo(17,3);
+            wrench.cubicTo(12.7,2.8,10.2,6.3,11,10);
+            wrench.lineTo(3.8,17.2);
+            wrench.cubicTo(1.6,19.4,4.6,22.4,6.8,20.2);
+            wrench.lineTo(14,13);
+            wrench.cubicTo(17.7,13.8,21.2,11.3,21,7);
+            wrench.lineTo(17.2,9);
+            wrench.lineTo(15,6.8);
+            wrench.closeSubpath();
+            p->drawPath(wrench);
+        }else if(key_=="HeavyTools"){
+            p->drawPolyline(QPolygonF{{3,21},{7,21},{7,3},{20,8},{3,8}});
+            line(4,8,4,21);line(3,21,21,21);line(17.5,8,17.5,14);
+            QPainterPath hook;
+            hook.moveTo(17.5,14);
+            hook.cubicTo(21.8,14.5,19.8,19.5,16.5,18);
+            hook.quadTo(15.4,17.5,15.4,16.5);
+            p->drawPath(hook);
+        }else if(key_=="Undo"||key_=="Redo"){
+            if(key_=="Redo"){p->translate(24,0);p->scale(-1,1);}
+            p->drawPolyline(QPolygonF{{8,4},{3,9},{8,14}});
+            QPainterPath arrow;
+            arrow.moveTo(3,9);arrow.lineTo(14,9);
+            arrow.cubicTo(23,9,23,20,14,20);
+            arrow.lineTo(9,20);p->drawPath(arrow);
         }else if(key_=="Wireframe"){
             p->drawPolygon(QPolygonF{{12,2.5},{21,7.5},{21,17},{12,22},{3,17},{3,7.5}});
             p->drawPolyline(QPolygonF{{3,7.5},{12,12.5},{21,7.5}});line(12,12.5,12,22);

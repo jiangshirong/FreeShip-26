@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "station_sheets.h"
 #include "station_pdf_units.h"
+#include "paper_tiles.h"
+#include <QDir>
+#include <QFileInfo>
 #include <QFontMetricsF>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPdfWriter>
 #include <QSaveFile>
 #include <QTemporaryFile>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <algorithm>
 #include <cmath>
@@ -14,9 +18,9 @@
 
 namespace fs::frames {
 namespace {
-constexpr double overlap=10.;
+constexpr double overlap=paper::overlapMm;
 constexpr double edgeHeader=12.;
-const QRectF ink(10,20,277,168); // A4 landscape, physical millimetres
+const QRectF ink=paper::a4InkMm;
 const QColor shellInk(105,105,105);
 QPen templatePen(double width,bool dashed) {
     QPen pen(Qt::black,width,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin);
@@ -42,9 +46,7 @@ QRectF drawingArea(const Station& sheet,double divisor) {
 const QRectF a4Paper(0,0,297,210);
 QRectF wholeDrawingRect(QSizeF paper){return {10,20,paper.width()-20,paper.height()-42};}
 int tileCount(double size,double span,double lap) {
-    const double count=1+std::ceil(std::max(0.,size-span)/(span-lap));
-    if(!std::isfinite(count) || count>maximumPdfPages) return maximumPdfPages+1;
-    return int(count);
+    return paper::tileCount(size,span,lap);
 }
 QRectF tiledArea(const Station& sheet,double divisor,bool edge) {
     auto bounds=drawingArea(sheet,divisor);
@@ -397,21 +399,31 @@ double pdfDivisor(const QList<Station>& stations,PdfScale scale,PdfLayout layout
 QSizeF firstPdfPaper(const Station& station,PdfLayout layout,double divisor,bool fit) {
     return layout==PdfLayout::WholeStation&&!fit?wholePage(station,divisor):a4Paper.size();
 }
-bool firstPdfIsGuide(const Station& station,PdfLayout layout,double divisor) {
-    if(layout==PdfLayout::WholeStation)return false;
-    const auto tiles=tilesFor(station,divisor,layout==PdfLayout::A4EdgeToEdge);
-    return tiles.rows!=1||tiles.cols!=1;
-}
-void paintFirstPdfPage(QPainter& p,const Station& station,const SheetLabels& labels,
-                       PdfLayout layout,double divisor,QSizeF paper,const QString& caption,bool guide) {
+void paintPdfPage(QPainter& p,const Station& station,const SheetLabels& labels,
+                  PdfLayout layout,double divisor,QSizeF paper,const QString& caption,const PdfPage& page) {
     const bool edge=layout==PdfLayout::A4EdgeToEdge;
     const auto tiles=layout==PdfLayout::WholeStation?Tiles{1,1}:tilesFor(station,divisor,edge);
     p.save();
     // The sheet painters normally receive a device-coordinate PDF painter.
     p.scale(25.4/p.device()->logicalDpiX(),25.4/p.device()->logicalDpiY());
-    if(guide)drawAssemblyGuide(p,station,tiles,divisor,labels,edge);
-    else drawSheet(p,station,labels,paper,layout,0,0,tiles,1,divisor,caption);
+    if(page.guide)drawAssemblyGuide(p,station,tiles,divisor,labels,edge);
+    else drawSheet(p,station,labels,paper,layout,page.row,page.column,tiles,1,divisor,caption);
     p.restore();
+}
+QList<PdfPage> pdfPages(const QList<Station>& stations,PdfLayout layout,double divisor) {
+    QList<PdfPage> pages;
+    QSet<QPair<int,int>> layouts;
+    for(int station=0;station<stations.size();++station){
+        const auto tiles=layout==PdfLayout::WholeStation?Tiles{1,1}:
+            tilesFor(stations.at(station),divisor,layout==PdfLayout::A4EdgeToEdge);
+        const int sheets=tiles.rows*tiles.cols;
+        const bool guide=firstAssemblyGuide(tiles,layouts);
+        if(pages.size()+sheets+int(guide)>maximumPdfPages)return {};
+        if(guide)pages.append({station,0,0,sheets,true});
+        for(int row=0;row<tiles.rows;++row)
+            for(int col=0;col<tiles.cols;++col)pages.append({station,row,col,sheets,false});
+    }
+    return pages;
 }
 int pdfPageCount(const QList<Station>& stations,PdfScale scale,PdfLayout layout) {
     const double divisor=pdfDivisor(stations,scale,layout);
@@ -573,6 +585,34 @@ void writeDxf(const QString& path,const QList<Station>& stations,double thicknes
     s<<"0\nENDSEC\n0\nEOF\n";s.flush();
     checkCancelled(cancelled);
     if(s.status()!=QTextStream::Ok || !file.commit()) throw std::runtime_error("DXF 写入失败。");
+}
+QString writeSeparateDxf(const QString& folder,const QString& name,const QList<Station>& stations,
+                        double thickness,const std::atomic_bool& cancelled) {
+    ensureSheets(stations);
+    const QDir destination(folder);
+    QTemporaryDir staging(destination.filePath(QStringLiteral(".freeship-dxf-XXXXXX")));
+    if(!staging.isValid())throw std::runtime_error("无法创建 DXF 输出目录。");
+    QSet<QString> names;
+    for(const auto& station:stations){
+        checkCancelled(cancelled);
+        const QString filename=station.number==0?QStringLiteral("Centre-spine.dxf"):
+            QStringLiteral("ST-%1_X-%2mm.dxf").arg(station.number).arg(QString::number(station.x,'g',16));
+        if(names.contains(filename))throw std::runtime_error("所选站位的 DXF 文件名重复。");
+        names.insert(filename);
+        writeDxf(staging.filePath(filename),{station},thickness,cancelled);
+    }
+    checkCancelled(cancelled);
+    const auto prefix=name.isEmpty()?QStringLiteral("Stations-DXF"):name+QStringLiteral("-DXF");
+    for(int suffix=1;suffix<=10000;++suffix){
+        const auto target=destination.filePath(suffix==1?prefix:prefix+QStringLiteral("-%1").arg(suffix));
+        if(QFileInfo::exists(target))continue;
+        if(QDir().rename(staging.path(),target)){
+            staging.setAutoRemove(false);
+            return target;
+        }
+        if(!QFileInfo::exists(target))break;
+    }
+    throw std::runtime_error("无法保存 DXF 输出目录。");
 }
 }
 

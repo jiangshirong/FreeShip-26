@@ -305,7 +305,8 @@ class Builder {
     std::array<Vec3, 4> origins{};
     float diagonalWidth = 0, waterZ = 0;
     QStringList dxf;
-    QVector<Primitive> labels;
+    QVector<QPair<Primitive,int>> labels;
+    QByteArray views;
     QFontMetrics metrics;
     float labelScale = 1;
     int fillReused = 0, fillRebuilt = 0;
@@ -326,7 +327,7 @@ class Builder {
             return {o.x + p.x, o.y + p.y, 0};
         return {o.x + sign * p.y, o.y + p.z, 0};
     }
-    void primitive(const Path &points, quint32 col, int kind = 2) {
+    void primitive(const Path &points, quint32 col, int kind = 2, int view = 0) {
         if (points.size() < std::size_t(kind == 1 ? 3 : 2))
             return;
         Primitive p;
@@ -338,6 +339,7 @@ class Builder {
             p.points.append({v.x, v.y});
         }
         out.scene.primitives.append(std::move(p));
+        views.append(char(view==1||view==2?view:0));
     }
     void layout() {
         for (auto &f : mesh.faces)
@@ -407,7 +409,7 @@ class Builder {
               quint32 lineColor = 0xc0c0c0) {
         auto o = origins[view];
         Vec3 p{o.x + a.x, o.y + a.y, 0}, q{o.x + b.x, o.y + b.y, 0};
-        primitive({p, q}, lineColor);
+        primitive({p, q}, lineColor,2,view);
         if (text.isEmpty())
             return;
         auto label = [&](float x, float y, int offset) {
@@ -417,7 +419,7 @@ class Builder {
             l.text = text;
             l.pixels = 12;
             l.points.append({double(x) - offset / labelScale, double(y)});
-            labels.append(l);
+            labels.append({l,view});
         };
         int width = metrics.horizontalAdvance(text);
         if (center && p.x == q.x) {
@@ -532,9 +534,9 @@ class Builder {
             for (std::size_t i = 0; i < values.size(); ++i) {
                 auto &t = values[reverse ? values.size() - 1 - i : i];
                 auto col = t.shades[view == 0 ? 1 : view == 3 ? 2 : 0];
-                primitive({project(t.a, view), project(t.b, view), project(t.c, view)}, col, 1);
+                primitive({project(t.a, view), project(t.b, view), project(t.c, view)}, col,1,view);
                 if ((view == 1 || view == 2) && t.symmetric)
-                    primitive({project(t.a, view, 1), project(t.b, view, 1), project(t.c, view, 1)}, col, 1);
+                    primitive({project(t.a, view, 1), project(t.b, view, 1), project(t.c, view, 1)}, col,1,view);
             }
         };
         for (auto *values : {&below, &above})
@@ -576,7 +578,7 @@ class Builder {
                         if ((view == 1 && a.x <= d.creaseSplit && b.x < d.creaseSplit) ||
                             (view == 2 && a.x >= d.creaseSplit && b.x > d.creaseSplit))
                             for (int sign : {-1, 1})
-                                primitive({project(a, view, sign), project(b, view, sign)}, color("crease"));
+                                primitive({project(a, view, sign), project(b, view, sign)}, color("crease"),2,view);
                 }
             }
     }
@@ -602,7 +604,7 @@ class Builder {
                         for (int view : {1, 2})
                             if ((view == 1 && b.hi.x <= d.split) || (view == 2 && b.lo.x >= d.split))
                                 for (int sign : {-1, 1})
-                                    primitive(curvePath(spline, view, false, sign), col);
+                                    primitive(curvePath(spline, view, false, sign), col,2,view);
                     } else
                         primitive(curvePath(spline, c.input.kind == 2 ? 0 : 3, false), col);
                 }
@@ -782,7 +784,7 @@ class Builder {
                                 q.y *= sign;
                                 lineDXF(p, q, view, "diagonalgrid", "grid");
                             } else
-                                primitive({project(a, view, sign), project(b, view, sign)}, 0xc0c0c0);
+                                primitive({project(a, view, sign), project(b, view, sign)}, 0xc0c0c0,2,view);
                         }
                 }
     }
@@ -880,10 +882,12 @@ class Builder {
         displayCurves();
         diagonals(false);
         for (int pass = 0; pass < 2; ++pass)
-            for (auto &l : labels) {
+             for (auto &[l,view] : labels) {
                 bool numeric = !l.text.isEmpty() && (l.text.front().isDigit() || l.text.front() == '-');
-                if (numeric == bool(pass))
+                 if (numeric == bool(pass)){
                     out.scene.primitives.append(l);
+                     views.append(char(view==1||view==2?view:0));
+                 }
             }
         exportDXF();
         QJsonArray originArray;
@@ -895,6 +899,7 @@ class Builder {
                            {"surface_display", d.surfaceDisplay},
                            {"surface_display_ms", displayMs},
                            {"origins", originArray},
+                            {"bodyplan_views", QString::fromLatin1(qCompress(views).toBase64())},
                            {"section_ms", sectionMs},
                            {"section_index_ms",indexMs},
                            {"section_cache_prepare_ms",cachePrepareMs},

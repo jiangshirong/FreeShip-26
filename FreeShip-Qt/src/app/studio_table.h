@@ -17,4 +17,5 @@ QString studioSpreadsheetHeading(const QTableView* table,int column);
 // Form editors and tables with embedded buttons keep their existing layouts.
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont=false,int wrapColumn=-1);
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn,bool fitRowHeaders);
+void configureStudioResultTable(QTableView* table,bool matchHeaderFont=false,int wrapColumn=-1,bool fitRowHeaders=false);
 void refreshStudioDataTable(QTableView* table);

@@ -55,6 +55,7 @@ private:
     QFutureWatcher<RasterLayers> originalWatcher;
     Cancel originalCancelled;
     QSet<fs::EntityId> originalSelection;
+    static constexpr qsizetype denseSelection=64;
     RasterLayers preparedOriginal;
     bool originalWanted=false,originalDirty=true;
     QString originalPhase;
@@ -311,21 +312,24 @@ private:
     }
     void scheduleOriginal(){
         if(!originalWanted||!originalDirty||!reusable||running||queued||gestureCancelled||
-           originalCancelled||originalSelection.size()<64||!reusable->geometry)return;
+           originalCancelled||!reusable->geometry)return;
         originalPhase="scheduled";originalDelay.start();
     }
     void startOriginal(){
         if(!originalWanted||!originalDirty||!reusable||running||queued||gestureCancelled||originalCancelled||!reusable->geometry)return;
         auto jobs=prepareRaster(true);
         if(std::none_of(jobs.begin(),jobs.end(),[](const auto& job){return bool(job);}))return;
-        // Copy only shared, immutable baseline cubics, before the interactive
-        // worker can mutate the evaluator. Retain a single selection per window.
+        // Sparse edits reuse the resting gray hull across selections. Dense
+        // edits instead prepare the dashed original for this exact selection.
+        const bool prepareContext=originalSelection.size()<denseSelection;
         auto shell=std::make_shared<DragShellFrame>();
+        shell->fullContext=prepareContext;
         shell->edges.reserve(reusable->traces.size());
         for(const auto& trace:std::as_const(reusable->traces)){
-            const bool focus=originalSelection.contains(trace.a)||originalSelection.contains(trace.b);
+            const bool focus=!prepareContext&&(originalSelection.contains(trace.a)||originalSelection.contains(trace.b));
             shell->edges.append({trace.a,trace.b,trace.symmetric,{},{},!focus,
-                           focus?trace.restCubics:QVector<fs::presentation::Cubic>{},{}});
+                           focus?trace.restCubics:QVector<fs::presentation::Cubic>{},
+                           prepareContext?trace.restCubics:QVector<fs::presentation::Cubic>{}});
         }
         struct OriginalPool:QThreadPool{OriginalPool(){setMaxThreadCount(1);setThreadPriority(QThread::LowPriority);}};
         static OriginalPool pool;
@@ -390,7 +394,10 @@ public:
     QJsonObject preparation()const {return {{"phase",warmPhase},{"ms",warmMs},{"original_phase",originalPhase}};}
     void setOriginalSelection(QSet<fs::EntityId> ids){
         if(originalSelection==ids)return;
-        originalSelection=std::move(ids);invalidateOriginal(true);scheduleOriginal();
+        const bool selectionSpecific=originalSelection.size()>=denseSelection||ids.size()>=denseSelection;
+        originalSelection=std::move(ids);
+        if(selectionSpecific)invalidateOriginal(true);
+        scheduleOriginal();
     }
     void originalTargetChanged(){
         invalidateOriginal(false);scheduleOriginal();

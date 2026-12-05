@@ -600,10 +600,7 @@ void MainWindow::viewportStep(){
                         };
                         if(kind==HullEntity::Point){
                             click(0,0,Qt::NoModifier);
-                            if(tool!=HullTransform::Move){
-                                // Keep the move handle from claiming the next point.
-                                click(2,1,Qt::ControlModifier);
-                            }
+                            click(2,1,Qt::ControlModifier);
                         }else click(kind==HullEntity::Edge?0.:.5,.5,Qt::NoModifier);
                         const auto fieldWidths=[&]{
                             QJsonArray values;

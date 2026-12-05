@@ -5,6 +5,7 @@
 #include "studio_motion.h"
 #include "ui_language.h"
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -12,7 +13,10 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
 #include <QVariantAnimation>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -95,8 +99,12 @@ public:
         columns->setSpacing(20);
         auto* right=previewColumn_=new QVBoxLayout;columns->addLayout(right,1);
         auto* head=new QHBoxLayout;right->addLayout(head);
-        auto* heading=new QLabel(uiText("第一页预览"),this);
+        auto* heading=new QLabel(uiText("预览"),this);
         heading->setProperty("studio_content_role","section_heading");head->addWidget(heading);head->addStretch();
+        stationSummary.hide();head->addWidget(&stationSummary);
+        station.setObjectName("PdfPreviewStation");station.hide();head->addWidget(&station);
+        pageNumber.setObjectName("PdfPreviewPage");pageNumber.setKeyboardTracking(false);
+        pageNumber.setAccessibleName(uiText("页码"));pageNumber.hide();head->addWidget(&pageNumber);
         pageDetail=new QLabel(this);pageDetail->setTextFormat(Qt::PlainText);head->addWidget(pageDetail);
         right->addWidget(&preview,1);
         box->addWidget(&buttons);
@@ -114,11 +122,19 @@ public:
             .arg(locale().toString(millimetres.width(),'f',1),locale().toString(millimetres.height(),'f',1)):QString());
     }
     void addPreviewFooter(QWidget* widget){previewColumn_->addWidget(widget);}
+    void setPageCount(int count) {
+        const QSignalBlocker guard(&pageNumber);
+        pageNumber.setRange(1,std::max(1,count));pageNumber.setSuffix(QStringLiteral(" / ")+locale().toString(count));
+        pageNumber.setVisible(count>1);
+    }
     QPushButton* confirm() const {return buttons.button(QDialogButtonBox::Ok);}
     QFormLayout pageOptions,scaleOptions;
     PdfPagePreview preview;
     QCheckBox fit;
     QDialogButtonBox buttons;
+    QComboBox station;
+    QLabel stationSummary;
+    QSpinBox pageNumber;
 private:
     QVBoxLayout* previewColumn_;
     QFrame* divider;

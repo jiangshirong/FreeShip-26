@@ -393,20 +393,11 @@ static class Setup {
                         if(option.Id=="zh"||option.Id=="ru")CaptureReview(form,"installer-"+option.Id+"-progress.png");
                         form.SetRunning(false);applyLanguage();Application.DoEvents();
                         states.Add(new {id=InstallerLanguage.Id,title=form.Text,heading=form.SectionCaption,intro=intro,completed=completed,start=start.Text,
-                            language=language.AccessibleName,endonym=language.GetItemText(language.SelectedItem),
-                            location=path.AccessibleName,target=path.Text,browse=form.Browse.Text,shortcut=form.Shortcut.Text,
-                            launch=form.Launch.Text,reset=form.Reset.Text,visible=form.Visible,progress_state=progressState,
-                            ready_state=!form.ShowsProgress&&start.Visible&&language.Enabled,
+                            language=language.AccessibleName,location=path.AccessibleName,target=path.Text,visible=form.Visible,progress_state=progressState,ready_state=!form.ShowsProgress&&start.Visible&&language.Enabled,
                             status_install=T("正在安装程序……"),status_recover=T("恢复：还原旧版本"),failure=T("操作未完成，请查看安装日志：")+"C:\\测试模型\\日志.json"});
                         CaptureReview(form,"installer-"+option.Id+".png");
                     }
-                    var systemLanguages=new Dictionary<string,string>();
-                    foreach(var tag in new[]{"zh-CN","en-US","ru-RU","ja-JP","de-DE","fr-FR","es-ES",
-                        "pl-PL","uk-UA","nb-NO","et-EE","it-IT","nl-NL","tr-TR","el-GR","pt-BR",
-                        "ko-KR","vi-VN","id-ID","zh-TW","cs-CZ","fi-FI","zh-HK","zh-MO","zh-Hant",
-                        "no-NO","nn-NO","pt-PT","sv-SE"})
-                        systemLanguages[tag]=InstallerLanguage.LanguageForCulture(System.Globalization.CultureInfo.GetCultureInfo(tag));
-                    Save(ReportPath,new {ui_states=states,system_languages=systemLanguages,operations=Operations,test_identity=Test});form.Close();return 0;
+                    Save(ReportPath,new {ui_states=states,operations=Operations,test_identity=Test});form.Close();return 0;
                 }
                 Application.Run(form);
             }

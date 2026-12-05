@@ -38,6 +38,9 @@ private:
     bool useLoadingBook_=false;
     QMap<QString,QWidget*> loadingFields_;
     QMap<QString,QLabel*> loadingFieldLabels_;
+    QWidget* legacyStabilityPanel_=nullptr;
+    QMap<QString,QWidget*> legacyFields_;
+    QMap<QString,QLabel*> legacyFieldLabels_;
     QWidget* loadingSummary_=nullptr;QLabel* loadingSummaryTitle_=nullptr;QTableWidget* loadingValues_=nullptr;
     StudioMessage* loadingNotice_=nullptr;
     QString loadingError_;

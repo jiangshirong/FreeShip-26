@@ -4,9 +4,10 @@
 #include <QMap>
 #include <QJsonArray>
 #include <QThreadPool>
+#include "report_layout.h"
 struct CalculationChartState;
 class QLabel;class StudioMessage;class QPushButton;class QTableView;class QPlainTextEdit;class QTabWidget;class QComboBox;class QLineEdit;class QScrollArea;class QProcess;class QGridLayout;class QVBoxLayout;
-namespace report {class Browser;}
+namespace report {class Browser;class Page;}
 class GridPreviewPanel;
 class CalculationLayers;
 class PerformanceDialog final:public QDialog {
@@ -45,13 +46,14 @@ private:
     void convertViscosityFromTemperature();
     void loadDevelopmentSample();
     QByteArray csv()const;QString reportText(bool html)const;
+    report::Content reportContent()const;
     ModelSession& session_;QString method_,solverDirectory_;bool closing_=false,hidden_=false,choicesPending_=false;
     bool developmentSample_=false;
     QMap<QString,QWidget*> fields_;QJsonObject result_,schema_;
     QJsonObject principalSource_;
     StudioMessage* status_;QPushButton *run_,*cancel_;
     QPushButton* sampleButton_=nullptr;
-    QVector<QPushButton*> exports_;QTableView* table_;report::Browser* text_;QTabWidget* tabs_;
+    QVector<QPushButton*> exports_;QTableView* table_;report::Page* text_;QTabWidget* tabs_;
     QString lengthUnit_;
     QWidget* plot_;QComboBox *series_;QScrollArea* parameters_;
     QWidget *parameterPage_=nullptr,*resultPage_=nullptr;

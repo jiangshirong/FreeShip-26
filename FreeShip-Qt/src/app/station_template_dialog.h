@@ -20,6 +20,8 @@ public:
     StationTemplateDialog(std::shared_ptr<const fs::ModelSnapshot> model,QString inputPath,
                           QString fileBase,const QSet<int>& selected,QWidget* parent);
     ~StationTemplateDialog() override;
+    void refreshLengthUnit();
+    void updateProjectUnits(const fs::ModelSnapshot& model);
 private:
     struct StationTable {
         QWidget* panel=nullptr;
@@ -35,12 +37,14 @@ private:
     void updateStationStatuses();
     void refresh(bool animate=false);
     void configurePdf();
+    void saveSeparateDxf();
     void save(bool pdf,fs::frames::PdfLayout layout=fs::frames::PdfLayout::A4Tiles,
               fs::frames::PdfScale scale={});
     fs::frames::SheetLabels sheetLabels(fs::frames::PdfLayout layout) const;
-    void writeSelection(bool pdf,fs::frames::PdfLayout layout,fs::frames::PdfScale scale,const QString& path);
+    void writeSelection(bool pdf,fs::frames::PdfLayout layout,fs::frames::PdfScale scale,const QString& path,
+                        bool separate=false);
     std::shared_ptr<const fs::ModelSnapshot> model_;
-    QString inputPath_,fileBase_,error_;
+    QString inputPath_,fileBase_,error_,projectUnits_;
     QTableWidget* stations_;
     QComboBox *type_,*layer_;
     QDoubleSpinBox* thickness_;
@@ -50,7 +54,7 @@ private:
     QDoubleSpinBox* stock_;
     StationPreview* preview_;
     StationStatus* message_;
-    QPushButton *pdf_,*dxf_;
+    QPushButton *pdf_,*dxf_,*separateDxf_;
     fs::frames::PdfLayout pdfLayout_=fs::frames::PdfLayout::A4Tiles;
     fs::frames::PdfScale pdfScale_;
     QTimer* timer_;

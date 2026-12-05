@@ -537,4 +537,10 @@ QString studioSpreadsheetHeading(const QTableView* table,int column){
 }
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn){configureStudioDataTable(table,matchHeaderFont,wrapColumn,false);}
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn,bool fitRowHeaders){if(table&&!controller(table))new TableNavigation(table,matchHeaderFont,wrapColumn,fitRowHeaders);}
+void configureStudioResultTable(QTableView* table,bool matchHeaderFont,int wrapColumn,bool fitRowHeaders){
+    QPalette palette;
+    palette.setColor(QPalette::Text,Qt::black);
+    table->setPalette(palette);
+    configureStudioDataTable(table,matchHeaderFont,wrapColumn,fitRowHeaders);
+}
 void refreshStudioDataTable(QTableView* table){if(auto* navigation=controller(table))navigation->refresh();}

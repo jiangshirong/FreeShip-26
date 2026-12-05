@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Independent analytic surfaces, topology safety and both production renderers.
+#include "app/ui_language.h"
 #include "render/hull_view.h"
 #include "render/hull_gpu.h"
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QElapsedTimer>
@@ -238,8 +240,66 @@ int main(int argc,char** argv){
         const auto softwareFill=view.softwareImage();
         check("cpu-fill-keeps-water-and-layer-colors-without-legend",legend().isEmpty()&&fillColors(softwareFill));
         const auto viewportFill=view.image();
-        check("viewport-fill-keeps-water-and-layer-colors-without-legend",legend().isEmpty()&&fillColors(viewportFill));
+        check("export-fill-keeps-water-and-layer-colors-without-legend",legend().isEmpty()&&fillColors(viewportFill));
         check("settled-frame-supersampling",view.viewSettingsEvidence().value("shade_sample_dpr").toDouble()==2);
+        {
+            HullView fillView;
+            fillView.setAttribute(Qt::WA_DontShowOnScreen);
+            fillView.resize(800,480);
+            fillView.setAnimationsEnabled(false);
+            fillView.setStudioAppearance(true);
+            fillView.installDisplayModeButton([](const QString&){return QIcon{};});
+            fillView.setDisplayModeButtonCorner(Qt::TopLeftCorner);
+            fillView.setProjection(HullProjection::Plan);
+            fillView.setSnapshot(layers);
+            fillView.setControlNetVisible(false);
+            fillView.setGridVisible(false);
+            fillView.setHydroVisible(false);
+            fillView.show();
+            check("fill-legend-enters-fill-mode",fillView.selectDisplayMode("fill"));
+            const auto shown=[&]{
+                fillView.grab();
+                return fillView.viewSettingsEvidence().value("shade_legend").toArray();
+            };
+            const auto waterAndLayers=shown();
+            fillView.grab().save(out+"/fill-legend.png");
+            const auto colors=[](const QJsonArray& entries,int index){
+                return entries.at(index).toObject().value("colors").toArray();
+            };
+            check("fill-legend-shows-two-categories-for-multiple-layers",
+                  waterAndLayers.size()==2&&
+                  waterAndLayers.at(0).toObject().value("text")==uiText("水下部分")&&
+                  waterAndLayers.at(1).toObject().value("text")==uiText("非水下部分")&&
+                  colors(waterAndLayers,0)==QJsonArray{"#aa3399"}&&
+                  colors(waterAndLayers,1)==QJsonArray{"#00ff00","#0000ff"});
+            fillView.setProjection(HullProjection::Perspective);
+            check("fill-legend-keeps-categories-when-view-changes",shown()==waterAndLayers);
+            auto crossing=std::make_shared<fs::ModelSnapshot>(*layers);
+            crossing->triangles[0].vertices[0].z=3;
+            fillView.setSnapshot(crossing,{},false,{2,3});
+            const auto both=shown();
+            check("fill-legend-classifies-both-sides-of-the-waterline",
+                  both.size()==2&&colors(both,0)==QJsonArray{"#aa3399"}&&colors(both,1)==QJsonArray{"#ff0000"});
+            fillView.setSnapshot(layers);
+            fillView.setLayerVisibilityPreview({2,3});
+            const auto submerged=shown();
+            check("fill-legend-omits-layer-color-when-only-tinted-surface-remains",
+                  submerged.size()==1&&colors(submerged,0)==QJsonArray{"#aa3399"});
+            auto halfTint=std::make_shared<fs::ModelSnapshot>(*layers);
+            halfTint->underwaterColorAlpha=128;
+            fillView.setSnapshot(halfTint);
+            const auto mixed=shown();
+            check("fill-legend-reflects-water-color-opacity",mixed.size()==2&&colors(mixed,0)==QJsonArray{"#d4194c"});
+            auto noTint=std::make_shared<fs::ModelSnapshot>(*layers);
+            noTint->underwaterShadeOverride=false;
+            fillView.setSnapshot(noTint);
+            const auto regular=shown();
+            check("fill-legend-omits-tint-when-disabled",
+                  regular.size()==1&&colors(regular,0)==QJsonArray{"#ff0000","#00ff00","#0000ff"});
+            fillView.setLayerVisibilityPreview({1,2,3});
+            check("fill-legend-omits-all-entries-with-no-visible-surface",shown().isEmpty());
+            report["fill_legend"]=waterAndLayers;
+        }
         view.setLight(originalLight);
         const auto sheets=mesh({{0,0,1},{3,0,1},{3,3,1},{0,3,1},
                                 {0,0,0},{5,0,0},{5,3,0},{0,3,0}},{{0,1,2,3},{4,5,6,7}});
@@ -289,12 +349,12 @@ int main(int argc,char** argv){
         const QPointF start(350,280),stop(110,365);
         const auto projectedBefore=view.project({1,0,1});
         const auto mouse=[&](QEvent::Type type,QPointF at,Qt::MouseButton button,Qt::MouseButtons held){
-            QMouseEvent event(type,at,view.mapToGlobal(at),button,held,Qt::ControlModifier);
+            QMouseEvent event(type,at,view.mapToGlobal(at),button,held,Qt::NoModifier);
             QApplication::sendEvent(&view,&event);
         };
-        mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
-        mouse(QEvent::MouseMove,stop,Qt::NoButton,Qt::LeftButton);
-        mouse(QEvent::MouseButtonRelease,stop,Qt::LeftButton,Qt::NoButton);
+        mouse(QEvent::MouseButtonPress,start,Qt::MiddleButton,Qt::MiddleButton);
+        mouse(QEvent::MouseMove,stop,Qt::NoButton,Qt::MiddleButton);
+        mouse(QEvent::MouseButtonRelease,stop,Qt::MiddleButton,Qt::NoButton);
         view.image();
         check("negative-curvature-legend-survives-orbit",projectedBefore!=view.project({1,0,1})&&
               saddleColors.contains("#2452a0")&&legend()==saddleColors);

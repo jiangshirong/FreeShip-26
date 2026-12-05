@@ -28,6 +28,7 @@ public:
                             bool compareModels=false,QString stateFile={},QString currentName={});
     ~StationComparisonDialog() override;
     void updateCurrentHull(std::shared_ptr<const fs::ModelSnapshot> model,const QString& path,const QString& stateFile);
+    void refreshLengthUnit();
 private:
     void compareSelected();
     void changeSource(int row);
@@ -39,7 +40,6 @@ private:
     void rebuildSourceChips();
     void loadModelSources();
     void showStatus(const QString& text,bool error=false);
-    QComboBox* lengthUnit_=nullptr;
     QComboBox* station_=nullptr;
     QComboBox* sources_=nullptr;
     QTableWidget* hullStations_=nullptr;

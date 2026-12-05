@@ -18,6 +18,7 @@ int main(int argc,char**argv){
     for(auto value:request){auto r=value.toObject();QJsonObject result{{"name",r["name"]}};
         try{
             fs::exchange::Options o;auto options=r["options"].toObject();o.units=options["units"].toString("m");o.legacyAxes=options["legacy_axes"].toBool();o.controlNet=options["control_net"].toBool();o.symmetric=options["symmetric"].toBool();o.fullHull=options["full_hull"].toBool(true);o.includeHidden=options["include_hidden"].toBool();o.binaryStl=options["binary_stl"].toBool(true);
+            o.textCurveUnits=options["text_curve_units"].toString();
             o.reconstructObj=options["reconstruct_obj"].toBool();
             o.objToleranceMm=options["obj_tolerance_mm"].toDouble();
             o.inferObjCreases=options["obj_infer_creases"].toBool(true);
@@ -33,7 +34,7 @@ int main(int argc,char**argv){
                 const auto path=r["path"].toString(),guide=r["guide"].toString();
                 QSet<int> fixed;
                 for(auto index:r["fixed"].toArray())fixed.insert(index.toInt(-1));
-                auto preview=previewTextCurves(path,r["format"].toString(),o,readTextCurveSource(path),
+                auto preview=previewTextCurves(path,r["format"].toString(),o,readTextCurveSource(path,o.textCurveUnits),
                     guide.isEmpty()?TextCurveSource{}:readTextCurveSource(guide),fixed);
                 QJsonArray errors,verified,lines;
                 for(const auto& fit:preview.comparisons){

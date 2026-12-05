@@ -49,10 +49,18 @@ void ResistanceBase::calculateNativeHollenbach(){
     resultsmemo<<condition<<QString(reportText("LPP=%1 m；LWL=%2 m；LOS=%3 m；Fn 长度=%4 m")).arg(input.lpp,0,'g',12).arg(input.lwl,0,'g',12).arg(input.los,0,'g',12).arg(model.length,0,'g',12)
         <<QString(reportText("CB(LPP)=%1；尾吃水 TA=%2 m；首吃水 TF=%3 m；总湿表面积=%4 m²")).arg(model.cb,0,'g',12).arg(model.ta,0,'g',12).arg(model.tf,0,'g',12).arg(model.wettedArea,0,'g',12)
         <<QString(reportText("推进衔接：桨数=%1，Dp=%2 m，w=%3，t=%4，ηR=%5（后三项均由用户给定）。")).arg(mode==2?2:1).arg(input.diameter,0,'g',12).arg(n("HolWake"),0,'g',12).arg(n("HolDeduction"),0,'g',12).arg(n("HolEtaR"),0,'g',12)
-        <<"Vs (kn) | Fn | Rf (kN) | Rallow (kN) | Rr (kN) | Rt (kN) | Pe (kW) | Rmin (kN) | Rmax (kN)";
-    for(int i=0;i<9;++i){check();auto p=hollenbachPoint(model,i==8?last:i==7?design:first+(design-first)*i/7.);rows.append(encode(p));
-        QStringList cells;for(double value:{p.knots,p.fn,p.frictionKn,p.allowanceKn,p.residuaryKn,p.totalKn,p.powerKw})cells<<QString::number(value,'g',12);
-        cells<<(p.minimumValid?QString::number(p.minimumKn,'g',12):QString("—"))<<QString::number(p.maximumKn,'g',12);resultsmemo<<cells.join(" | ");
+        <<(QString("Vs (kn) | Vs (m/s) | Fn | Rf (kN) | Rallow (kN) | Rr (kN) | Rt (kN) | Pe (kW) | Rmin (kN) | Rmax (kN)")
+            +(margin>1?QString(reportText(" | 阻力含余量 (kN) | 有效功率含余量 (kW)")):QString{}));
+    for(int i=0;i<9;++i){check();auto p=hollenbachPoint(model,i==8?last:i==7?design:first+(design-first)*i/7.);
+        auto row=encode(p);
+        QStringList cells;for(double value:{p.knots,p.speed,p.fn,p.frictionKn,p.allowanceKn,p.residuaryKn,p.totalKn,p.powerKw})cells<<QString::number(value,'g',12);
+        cells<<(p.minimumValid?QString::number(p.minimumKn,'g',12):QString("—"))<<QString::number(p.maximumKn,'g',12);
+        if(margin>1){
+            row["total_with_margin_kn"]=p.totalKn*margin;
+            row["power_with_margin_kw"]=p.powerKw*margin;
+            cells<<QString::number(p.totalKn*margin,'g',12)<<QString::number(p.powerKw*margin,'g',12);
+        }
+        rows.append(row);resultsmemo<<cells.join(" | ");
         cacheData.append(QJsonArray{p.knots,p.totalKn,p.totalKn*margin,p.powerKw,p.powerKw*margin});}
     if(estimate)warning(reportText("湿表面积采用含附体的估计公式；有实测总面积时请优先使用实测值。"));
     else warning(reportText("实际面积应包含附体；从船模提取后，请检查模型是否包含舵及轴系，未计入的面积可单独补填。"));

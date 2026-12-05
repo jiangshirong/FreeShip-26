@@ -7,7 +7,7 @@
 #include <QRegularExpression>
 
 namespace report {
-inline QString maneuverResult(const QString& source,bool html) {
+inline Content maneuverResult(const QString& source) {
     struct Field {const char* name;const char* label;const char* unit;const char* symbol;};
     struct Section {const char* title;QList<Field> fields;};
     static const QList<Section> sections{
@@ -87,19 +87,24 @@ inline QString maneuverResult(const QString& source,bool html) {
         if(match.hasMatch())values.insert(line.left(equals).trimmed(),match.captured(1));
     }
 
-    QString result;
+    Content result;
     for(int i=0;i<sections.size();++i){
         const auto& section=sections[i];
-        Table table{uiText(section.title),{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
+        DataTable table{uiText(section.title),{uiText("计算结果"),uiText("数值"),uiText("单位")},{},{0,2},{55,28,17},780};
         for(const auto& field:section.fields){
             const auto value=values.constFind(QString::fromLatin1(field.name));
             if(value==values.cend())continue;
             QString label=uiText(field.label);
             if(*field.symbol)label+=" $"+QString::fromLatin1(field.symbol)+"$";
-            table.rows.append({label,tableNumber::scalar(*value),notation::unit(QString::fromUtf8(field.unit))});
+            auto numericValue=*value;
+            numericValue.replace('D','E').replace('d','e');
+            bool valid=false;
+            const double exact=numericValue.toDouble(&valid);
+            table.append({label,tableNumber::scalar(*value),notation::unit(QString::fromUtf8(field.unit))},
+                         {QJsonValue{},valid?QJsonValue(exact):QJsonValue{}});
         }
         if(i==3&&!stability.isEmpty())table.rows.append({uiText("开环航向稳定性"),stability,{}});
-        result+=render(table,html);
+        if(!table.rows.isEmpty())result.append(std::move(table));
     }
     return result;
 }

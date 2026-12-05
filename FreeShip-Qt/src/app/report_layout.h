@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QList>
+#include <QHash>
+#include <QJsonValue>
 #include <QStringList>
 #include <algorithm>
 #include "message_style.h"
@@ -20,6 +22,7 @@
 #include <QUrl>
 #include <QtMath>
 #include <numeric>
+#include <variant>
 
 namespace report {
 struct Table {
@@ -31,6 +34,31 @@ struct Table {
     int htmlWidth=0;
     QList<StudioHeaderGroup> groups{};
 };
+
+struct DataTable:Table {
+    DataTable(Table table):Table(std::move(table)){}
+    DataTable(QString title,QStringList headers,QList<QStringList> rows,QList<int> leftColumns,
+              QList<int> widthPercent={},int htmlWidth=0)
+        :Table{std::move(title),std::move(headers),std::move(rows),std::move(leftColumns),
+               std::move(widthPercent),htmlWidth}{}
+
+    QHash<QPair<qsizetype,qsizetype>,double> numbers{};
+
+    void append(QStringList display,const QList<QJsonValue>& raw={}){
+        for(qsizetype col=0;col<raw.size();++col)
+            if(raw[col].isDouble())numbers.insert({rows.size(),col},raw[col].toDouble());
+        rows.append(std::move(display));
+    }
+};
+
+struct Text {
+    enum Kind { Title, Heading, Paragraph, Notice };
+    Kind kind;
+    QString value;
+    StudioMessageRole role=StudioMessageRole::Explanation;
+    QString title{};
+};
+using Content=QList<std::variant<Text,DataTable>>;
 
 struct PdfTableLayout {
     QFont font;
@@ -258,5 +286,19 @@ inline QString render(const Table& table, bool html,const PdfTableLayout* pdf=nu
     result+=rules.join("--+--")+'\n';
     for(const auto& row:table.rows)append(row);
     return result+'\n';
+}
+inline QString render(const Content& content,bool html){
+    QString result;
+    for(const auto& block:content){
+        if(const auto* table=std::get_if<DataTable>(&block)){result+=render(*table,html);continue;}
+        const auto& text=std::get<Text>(block);
+        switch(text.kind){
+        case Text::Title:result+=heading(text.value,html,true);break;
+        case Text::Heading:result+=heading(text.value,html);break;
+        case Text::Paragraph:result+=metadata(text.value,html);break;
+        case Text::Notice:result+=message(text.value,html,text.role,text.title);break;
+        }
+    }
+    return result;
 }
 }

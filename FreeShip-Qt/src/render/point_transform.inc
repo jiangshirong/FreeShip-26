@@ -351,8 +351,9 @@ void HullView::refreshTransformEditor(){
     const bool directMove=!s.precise&&s.gesture==State::Gesture::Move&&s.moved&&!s.nudge.preview;
     const bool active=s.precise||directMove;
     const auto tool=active?s.dragTool:editor.lastDrag?editor.lastDrag->tool:s.transformTool;
+    const bool singlePointMove=tool==HullTransform::Move&&s.entities.isEmpty()&&s.selection.size()==1;
     fs::Vec3 center;
-    if(!s.studio||(!active&&!focused)||!showsTransformHandles()||
+    if(!s.studio||singlePointMove||(!active&&!focused)||!showsTransformHandles()||
        (!active&&(s.nudge.preview||!s.transformPivot(tool,center)))){
         if(editor.panel){editor.widthMotion->stop();editor.panel->hide();}
         return;

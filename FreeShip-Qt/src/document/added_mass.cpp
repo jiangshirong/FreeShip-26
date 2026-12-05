@@ -49,6 +49,10 @@ QJsonObject schema(const Fbm& source,const QJsonObject& request){
     field("drift","漂角","°",0,-90,90,6);field("velocity_knots","航速","kn",10,0,30,6);field("omega","转动角速度","1/s",0,-30,30,6);
     auto choice=[&](QString key,QString label,QJsonArray options){fields.append(QJsonObject{{"key",key},{"label",label},{"kind","choice"},{"group","计算工况"},{"choices",options},{"value",0},{"minimum",0},{"maximum",options.size()-1},{"decimals",0}});};
     choice("panel_type","面元类型",{"三角形","梯形"});choice("object_type","对象类型",{"一般物体或船舶","水下航行器","排水型海船","排水型河船"});
+    choice("demihull_mode","船体布置",{"对称单体","从双体提取片体"});
+    field("separation","片体中心间距","m",0,0,1e9,6);
+    const double density=settings.imperial?settings.density*.45359237/std::pow(.3048,3):settings.density*1000.;
+    field("water_density_kg_m3","本次水密度","kg/m³",density,.001,5000,6);
     if(request.contains("values")&&!request["values"].isObject())bad("计算参数必须为对象。");
     const auto patch=request["values"].toObject();QSet<QString> known;
     for(qsizetype i=0;i<fields.size();++i){auto f=fields[i].toObject();auto key=f["key"].toString();known.insert(key);
@@ -57,10 +61,21 @@ QJsonObject schema(const Fbm& source,const QJsonObject& request){
         double v=f["value"].toDouble();if(!std::isfinite(v)||v<f["minimum"].toDouble()||v>f["maximum"].toDouble()||(f["decimals"]==0&&std::trunc(v)!=v))bad("参数超出范围："+f["label"].toString());fields[i]=f;}
     for(auto it=patch.begin();it!=patch.end();++it)if(!known.contains(it.key()))bad("未知计算参数："+it.key());
     QJsonObject values;for(auto f:fields){auto v=f.toObject();values[v["key"].toString()]=v["value"];}
+    const bool demihull=values["demihull_mode"].toInt()==1;
+    for(qsizetype i=0;i<fields.size();++i){
+        auto f=fields.at(i).toObject();
+        if(f["key"]=="separation"){
+            f["enabled"]=demihull;
+            f["used_in_calculation"]=demihull;
+            fields[i]=f;
+        }
+    }
+    if(request["method"]=="performance"&&demihull&&values["separation"].toDouble()<=0)
+        bad("请填写正的片体中心间距。");
     if(values["stations"].toInt()%2!=1||values["waterlines"].toInt()%2!=1)bad("横剖站数和水线数必须为奇数。");
     if(values["depth"].toDouble()<values["draft"].toDouble())bad("水深不能小于吃水。");
     return {{"calculator","addmass"},{"title","附加质量计算"},{"fields",fields},{"persistable",false},
-        {"help","适用于单体对称船型。面元网格由当前控制网生成，长度以 m、质量以 kg 计。矩阵的缩放除数随结果列出。河船超出适用范围时，经验结果留空。"}};
+        {"help","可计算对称单体或从双体模型提取的单个片体。面元网格由当前控制网生成，长度以 m、质量以 kg 计。矩阵的缩放除数随结果列出。河船超出适用范围时，经验结果留空。"}};
 }
 }
 
@@ -146,7 +161,10 @@ QJsonObject addedMass(const Fbm& source,const QJsonObject& request,const QString
     fs::platform::adoptLegacyOutputs(work,{"OUTA"});
     const auto raw=read(work+"/OUTA");auto parsed=parseAddedMass(raw,values);QJsonArray warnings=parsed["warnings"].toArray(),tables=parsed["tables"].toArray();
     QJsonObject empirical{{"status","not_applicable"}};
-    const int type=values["object_type"].toInt();if(type==2||type==3){
+    const int type=values["object_type"].toInt();
+    if(values["demihull_mode"].toInt()==1){
+        warnings.append("矩阵对应提取出的单个片体。");
+    }else if(type==2||type==3){
         const double metres=settings.imperial?.3048:1.;if(request.contains("layer_ids")||!prepared||!prepared->updateCompatibleSource(source,bindings))prepared=std::make_shared<Hydrostatics>(source,bindings,request.value("layer_ids"));auto result=prepared->calculate({{"mode","single"},{"draft",values["draft"].toDouble()/metres},{"heel",0},{"trim",0}},output+"/cancel.flag");auto rows=result["rows"].toArray();
         if(!rows.isEmpty()&&rows[0].toObject()["status"]=="ok"){
             auto h=rows[0].toObject();const double denominator=h["lwl"].toDouble()*h["bwl"].toDouble()*(values["draft"].toDouble()/metres);

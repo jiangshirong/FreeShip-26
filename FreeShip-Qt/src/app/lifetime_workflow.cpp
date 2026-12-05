@@ -68,13 +68,15 @@ void MainWindow::auditObjectLifetime(){
         studioBar_->setStartupLayoutWidth(1920);
         const auto buttons=studioBar_->buttons();
         const auto toolsEntries=menuItems(toolsMenu_);
+        const auto* lightToolsAction=findChild<QAction*>("StudioLightTools");
+        auto* lightToolsMenu=lightToolsAction?lightToolsAction->menu():nullptr;
         const bool toolsOnToolbar=std::any_of(buttons.begin(),buttons.end(),[this](const auto* button){
             const auto* action=button->defaultAction();
             return studioBar_->isAncestorOf(button)&&action&&action->menu()==toolsMenu_;
         });
         workflowCase("transform-toolbar-removed",!findChild<QAction*>("StudioTransformTools")&&
                      !toolsEntries.contains("gizmo_rotate_midship"));
-        workflowCase("tools-menu-offers-lackenby",toolsOnToolbar&&toolsEntries.count("lackenby")==1);
+        workflowCase("tools-menu-offers-lackenby",menuItems(lightToolsMenu).count("lackenby")==1);
         const bool platesInTools=toolsOnToolbar&&toolsEntries.contains("develop_plates");
         workflowCase("plates-in-tools-menu",platesInTools);
         if(platesInTools)platesAction_->trigger();
@@ -110,7 +112,7 @@ void MainWindow::auditObjectLifetime(){
             if(kind==HullEntity::Point)selectPoints({});else selectEntities(kind,{});
         }
         setSelectionKind(HullEntity::Point);
-        for(auto* entry:toolsMenu_->actions())if(entry->property("operation")=="lackenby"){
+        for(auto* entry:lightToolsMenu?lightToolsMenu->actions():QList<QAction*>{})if(entry->property("operation")=="lackenby"){
             bool shown=false;
             QTimer close;close.setInterval(5);
             connect(&close,&QTimer::timeout,this,[&]{

@@ -205,7 +205,7 @@ private:
     void advancedStep(const QString& method);
     QSet<fs::EntityId> transformPoints()const;
     void advancedDialog(const QString& operation);
-    void buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks);
+    void buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks,QMenu* lightTools);
     void updateModelingActions();
     void modelingAction(const QString& operation);
     void selectGeneratedAppendage(const fs::ModelSnapshot& model);

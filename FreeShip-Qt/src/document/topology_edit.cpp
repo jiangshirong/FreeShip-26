@@ -165,6 +165,23 @@ public:
         if(!pointLive[p])return;for(int e:pointEdges[p])if(edgeLive[e])detachCurve(e);
         for(int f:pointFaces[p])if(faceLive[f])deleteFace(f);for(int e:pointEdges[p])if(edgeLive[e])deleteEdge(e);pointLive[p]=false;
     }
+    void deleteFaceGroup(const std::vector<int>& faces){
+        QSet<int> boundary,vertices;
+        for(int f:faces){
+            const auto& points=n.faces[f].points;
+            int previous=points.back();
+            for(int p:points){
+                boundary.insert(edge(previous,p));
+                vertices.insert(p);
+                previous=p;
+            }
+            deleteFace(f);
+        }
+        auto edges=boundary.values();
+        std::sort(edges.begin(),edges.end());
+        for(int e:edges)if(e>=0&&faceCount(e)==0)deleteEdge(e);
+        for(int p:vertices)if(edgeCount(p)==0&&pointFaceCount(p)==0)deletePoint(p);
+    }
     int splitAt(int e,FbmPosition coordinate){
         auto old=n.edges[e];auto a=n.points[old.a].value,b=n.points[old.b].value;auto p=at(coordinate);check(coordinate);
         auto distance=[&](const auto& q){float x=p.x-q.x,y=p.y-q.y,z=p.z-q.z;return std::sqrt(x*x+y*y+z*z);};
@@ -504,7 +521,11 @@ TopologyEdit editTopology(const Fbm& source,const QJsonObject& bindings,const QJ
         auto kind=r["kind"].toString();int k=kind=="point"?0:kind=="edge"?1:kind=="face"?2:-1;if(k<0)bad("Invalid selection kind");auto items=net.selection(k,r);
         for(int i:items){if(k==0){net.editable(i);for(int f:net.pointFaces[i])net.editableFace(f);for(int e:net.pointEdges[i]){net.editable(n.edges[e].a);net.editable(n.edges[e].b);}}
             else if(k==1){net.editable(n.edges[i].a);net.editable(n.edges[i].b);for(int f:net.edgeFaces[i])net.editableFace(f);}else net.editableFace(i);}
-        for(int i:items){if(k==0)net.deletePoint(i);else if(k==1)net.deleteEdge(i);else net.deleteFace(i);}net.changed=true;
+        const bool prune=r.contains("prune_orphaned_boundary")&&flag(r,"prune_orphaned_boundary");
+        if(prune){
+            if(k!=2)bad("Boundary cleanup requires faces");
+            net.deleteFaceGroup(items);
+        }else for(int i:items){if(k==0)net.deletePoint(i);else if(k==1)net.deleteEdge(i);else net.deleteFace(i);}net.changed=true;
     }else if(op=="connect_points"){
         auto points=net.selection(0,r);if(points.size()<2)bad("Select at least two ordered points");for(int p:points)net.editable(p);
         for(size_t i=1;i<points.size();++i){int a=points[i-1],b=points[i];if(net.edge(a,b)>=0)continue;if(coincident(n.points[a].value,n.points[b].value))bad("Cannot connect coincident points");

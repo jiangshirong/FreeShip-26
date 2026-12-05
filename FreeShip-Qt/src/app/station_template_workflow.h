@@ -179,7 +179,8 @@ inline QJsonObject observeModelComparison(QDialog* dialog,const QString& folder,
 }
 
 inline QJsonObject observeStationComparison(SectionDialog& editor,const QString& folder,const QJsonObject& cmd,
-                                           const std::function<bool()>& editCurrent={}) {
+                                           const std::function<bool()>& editCurrent,
+                                           const std::function<void(const QString&)>& setLengthUnit) {
     editor.findChild<QTabWidget*>()->setCurrentIndex(0);
     QAbstractButton* launch=nullptr;
     for(auto* button:editor.findChildren<QAbstractButton*>())
@@ -258,15 +259,13 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
             {"vertical_scroll",table->verticalScrollBar()->maximum()>0},
             {"horizontal_scroll",table->horizontalScrollBar()->maximum()>0}};
     };
+    evidence["unit_selector_absent"]=!dialog->findChild<QComboBox*>("ComparisonLengthUnit");
     if(cmd["exercise_length_unit"].toBool()){
-        auto* unit=dialog->findChild<QComboBox*>("ComparisonLengthUnit");
-        if(!unit||unit->findData(QStringLiteral("mm"))<0)throw std::runtime_error("Comparison millimetres unavailable");
-        const auto before=unit->currentIndex();
-        unit->setCurrentIndex(unit->findData(QStringLiteral("mm")));
+        setLengthUnit("mm");
         evidence["mm_hull_table"]=tableEvidence(stations);
         evidence["mm_reference_table"]=tableEvidence(referenceStations);
         evidence["mm_preserved_selection"]=stations->currentRow()==row&&referenceStations->currentRow()==referenceRow&&drawn();
-        unit->setCurrentIndex(before);
+        setLengthUnit("m");
     }
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     evidence["hull_table"]=tableEvidence(stations);
@@ -351,7 +350,8 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
     return evidence;
 }
 
-inline QJsonObject observeStationExport(SectionDialog& editor,const QString& folder,const QJsonObject& cmd) {
+inline QJsonObject observeStationExport(SectionDialog& editor,const QString& folder,const QJsonObject& cmd,
+                                       const std::function<void(const QString&)>& setLengthUnit) {
     const bool savedNativeOption=QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,true);
     const auto restoreOption=qScopeGuard([savedNativeOption]{QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,savedNativeOption);});
@@ -379,18 +379,18 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
     QJsonObject evidence;
     auto* list=dialog->findChild<QTableWidget*>("FrameStations");
     if(!list)throw std::runtime_error("Missing section station table");
+    evidence["unit_selector_absent"]=!dialog->findChild<QComboBox*>("FrameStationLengthUnit");
+    evidence["station_header"]=list->horizontalHeaderItem(1)->text();
     if(cmd["exercise_length_unit"].toBool()){
-        auto* unit=dialog->findChild<QComboBox*>("FrameStationLengthUnit");
-        if(!unit||unit->findData(QStringLiteral("mm"))<0)throw std::runtime_error("Station export millimetres unavailable");
-        const auto before=unit->currentIndex();
         const auto row=list->currentRow();
         const auto checked=list->item(row,0)->checkState();
-        const auto original=list->item(row,1)->data(spreadsheet::ValueRole).toDouble();
-        unit->setCurrentIndex(unit->findData(QStringLiteral("mm")));
+        const auto original=list->item(row,1)->data(Qt::UserRole).toDouble();
+        setLengthUnit("mm");
         evidence["millimetres"]=QJsonObject{
             {"header",list->horizontalHeaderItem(1)->text()},
             {"native",original},{"display",list->item(row,1)->data(spreadsheet::ValueRole).toDouble()},
             {"preserved_selection",list->currentRow()==row&&list->item(row,0)->checkState()==checked}};
+        setLengthUnit("m");
     }
     if(cmd["uncheck_all"].toBool()){
         for(int row=0;row<list->rowCount();++row)list->item(row,0)->setCheckState(Qt::Unchecked);
@@ -800,6 +800,21 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             if(fit)fit->setChecked(cmd["fit_page"].toBool());
             evidence["pdf_layout"]=layout->currentText();
             evidence["page_count"]=pages->locale().toInt(pages->text());
+             if(cmd["paper_navigation"].toBool()){
+                 auto* station=settings->findChild<QComboBox*>("PdfPreviewStation");
+                 auto* page=settings->findChild<QSpinBox*>("PdfPreviewPage");
+                 auto* preview=settings->findChild<QWidget*>("PdfFirstPagePreview");
+                 if(station&&station->count()>1&&page&&preview){
+                     station->setCurrentIndex(station->count()-1);
+                     const int first=page->value();
+                     waitForPdfPreview(340);
+                     const auto before=preview->grab().toImage();
+                     page->setValue(page->maximum());waitForPdfPreview(340);
+                     evidence["paper_navigation"]=QJsonObject{{"station_label",station->currentText()},
+                         {"first",first},{"last",page->value()},{"different",before!=preview->grab().toImage()}};
+                     settings->grab().save(prefix+"-last-page-settings.png");
+                 }
+             }
             if(cmd["capture"].toBool()||cmd["preview_motion"].toBool()){
                 waitForPdfPreview(340);
                 settings->grab().save(prefix+"-pdf-settings.png");
@@ -877,6 +892,26 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
         evidence[suffix]=confirmed&&QFileInfo::exists(path);evidence[suffix+"_message"]=status()->text();
         evidence[suffix+"_selection"]=picked;
         evidence[suffix+"_picker"]=QJsonObject{{"sent",confirmed},{"result",pickerResult},{"path",acceptedPath}};
+    }
+    if(enabled&&cmd["separate_dxf"].toBool()){
+        const auto folder=prefix+"-split-output";
+        if(!QDir().mkpath(folder))throw std::runtime_error("Could not prepare the DXF destination");
+        auto* button=dialog->findChild<QPushButton*>("FrameSeparateDxf");
+        if(!button||!button->isEnabled())throw std::runtime_error("Missing per-station DXF action");
+        button->click();
+        auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog());
+        if(!picker||picker->fileMode()!=QFileDialog::Directory)throw std::runtime_error("Missing DXF directory picker");
+        picker->setDirectory(QFileInfo(folder).absolutePath());
+        picker->selectFile(QFileInfo(folder).fileName());
+        QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+        QJsonArray outputs;
+        const auto published=[&]{return QDir(folder).entryList({"*-DXF*"},QDir::Dirs|QDir::NoDotAndDotDot);};
+        wait([&]{return !published().isEmpty()&&!status()->property("studio_message_busy").toBool();});
+        for(const auto& group:published()){
+            const QDir child(QDir(folder).filePath(group));
+            for(const auto& file:child.entryList({"*.dxf"},QDir::Files))outputs.append(child.filePath(file));
+        }
+        evidence["separate_dxf"]=outputs;
     }
     dialog->close();editor.close();
     return evidence;

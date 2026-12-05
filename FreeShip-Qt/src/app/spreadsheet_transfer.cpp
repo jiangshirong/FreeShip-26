@@ -8,6 +8,7 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDataStream>
+#include <QFocusEvent>
 #include <QFontMetricsF>
 #include <QHeaderView>
 #include <QItemSelectionModel>
@@ -18,12 +19,15 @@
 #include <QMimeData>
 #include <QPointer>
 #include <QSaveFile>
+#include <QScrollBar>
+#include <QStackedWidget>
 #include <QTableView>
 #include <QTextLayout>
 #include <QXmlStreamWriter>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace spreadsheet {
 namespace {
@@ -49,15 +53,68 @@ QString quoted(QString text){
     if(!text.contains('\t')&&!text.contains('\n')&&!text.contains('\r')&&!text.contains('"'))return text;
     return '"'+text.replace('"',"\"\"")+'"';
 }
-void copy(const QTableView& table,bool headings){
-    const auto rows=tableRows(table,true,headings);
-    if(rows.isEmpty())return;
+
+QWidget* tablePage(QTableView& table){
+    for(QWidget* child=&table;child!=table.window();child=child->parentWidget())
+        if(qobject_cast<QStackedWidget*>(child->parentWidget()))return child;
+    return table.window();
+}
+bool canSelectAll(const QTableView& table){
+    return table.isEnabled()&&table.model()&&table.selectionModel()&&
+        table.selectionMode()!=QAbstractItemView::NoSelection&&table.selectionMode()!=QAbstractItemView::SingleSelection&&
+        table.model()->rowCount(table.rootIndex())>0&&table.model()->columnCount(table.rootIndex())>0;
+}
+
+struct TableSelection {
+    QPointer<QTableView> first;
+    QPointer<QWidget> page;
+    QList<QPointer<QTableView>> selected;
+
+    void reset(QTableView* keep=nullptr){
+        const auto previous=std::exchange(selected,QList<QPointer<QTableView>>{});
+        first.clear();page.clear();
+        for(const auto& table:previous)
+            if(table&&table!=keep)table->clearSelection();
+    }
+
+    void selectAll(QTableView& table){
+        const auto root=tablePage(table);
+        if(first!=&table||page!=root||!table.selectionModel()->hasSelection()){
+            reset(&table);
+            table.selectAll();
+            first=&table;page=root;
+            return;
+        }
+        auto tables=root->findChildren<QTableView*>();
+        tables.erase(std::remove_if(tables.begin(),tables.end(),[root](auto* view){
+            return !view->isVisibleTo(root)||tablePage(*view)!=root||!canSelectAll(*view);
+        }),tables.end());
+        if(tables.size()<2)return;
+        std::stable_sort(tables.begin(),tables.end(),[root](auto* a,auto* b){
+            const auto left=a->mapTo(root,QPoint{}),right=b->mapTo(root,QPoint{});
+            return left.y()==right.y()?left.x()<right.x():left.y()<right.y();
+        });
+        selected.clear();
+        for(auto* view:tables){
+            view->selectAll();
+            selected.append(view);
+        }
+    }
+
+    QList<QTableView*> tablesFor(QTableView& table)const{
+        if(!selected.contains(&table)||!page)return {&table};
+        QList<QTableView*> tables;
+        for(const auto& view:selected)
+            if(view&&view->isVisibleTo(page)&&canSelectAll(*view)&&view->selectionModel()->hasSelection())
+                tables.append(view);
+        return tables;
+    }
+};
+TableSelection& tableSelection(){static TableSelection selection;return selection;}
+
+QStringList appendClipboardTable(QString& html,const Rows& rows,bool headings){
     QStringList lines;
-    // Inline cell styles travel with the fragment when the receiver discards
-    // the surrounding HTML document. Present this format before plain text.
-    QString html=QStringLiteral(
-        "<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><head><meta charset=\"utf-8\"></head>"
-        "<body><!--StartFragment--><table cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse;\">");
+    html+=QStringLiteral("<table cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse;\">");
     QLocale locale;
     locale.setNumberOptions(locale.numberOptions()|QLocale::OmitGroupSeparator);
     for(qsizetype index=0;index<rows.size();++index){
@@ -107,9 +164,25 @@ void copy(const QTableView& table,bool headings){
         lines.append(fields.join('\t'));
         html+="</tr>";
     }
+    html+="</table>";
+    return lines;
+}
+void copy(QTableView& table,bool headings){
+    QStringList text;
+    // Inline cell styles travel with the fragment when the receiver discards the surrounding document.
+    QString html=QStringLiteral(
+        "<html xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><head><meta charset=\"utf-8\"></head>"
+        "<body><!--StartFragment-->");
+    for(auto* view:tableSelection().tablesFor(table)){
+        const auto rows=tableRows(*view,true,headings);
+        if(rows.isEmpty())continue;
+        if(!text.isEmpty())html+="<br>";
+        text.append(appendClipboardTable(html,rows,headings).join("\r\n"));
+    }
+    if(text.isEmpty())return;
     auto* data=new QMimeData;
-    data->setHtml(html+"</table><!--EndFragment--></body></html>");
-    data->setText(lines.join("\r\n"));
+    data->setHtml(html+"<!--EndFragment--></body></html>");
+    data->setText(text.join("\r\n\r\n"));
     QApplication::clipboard()->setMimeData(data);
 }
 class PasteHandler final:public QObject {
@@ -129,18 +202,37 @@ public:
         auto* widget=qobject_cast<QWidget*>(receiver);
         if(!widget)return false;
         const auto type=event->type();
+        auto& selection=tableSelection();
+        if(type==QEvent::Hide&&(widget==selection.page.data()||widget==selection.first.data()))selection.reset();
         if(type==QEvent::Show){
             if(auto* table=qobject_cast<QTableView*>(widget);table&&table->selectionMode()==QAbstractItemView::NoSelection)
                 table->setSelectionMode(QAbstractItemView::ExtendedSelection);
             return false;
         }
-        if(type!=QEvent::ShortcutOverride&&type!=QEvent::KeyPress&&
+        if(type!=QEvent::ShortcutOverride&&type!=QEvent::KeyPress&&type!=QEvent::FocusIn&&
            type!=QEvent::ContextMenu&&type!=QEvent::MouseButtonPress&&type!=QEvent::MouseButtonRelease)return false;
         auto* table=qobject_cast<QTableView*>(widget);
         for(auto* parent=widget->parentWidget();!table&&parent&&parent->window()==widget->window();parent=parent->parentWidget())
             table=qobject_cast<QTableView*>(parent);
+        if(type==QEvent::FocusIn){
+            const auto reason=static_cast<QFocusEvent*>(event)->reason();
+            if(reason==Qt::TabFocusReason||reason==Qt::BacktabFocusReason)selection.reset(table);
+            return false;
+        }
+        if(type==QEvent::MouseButtonPress){
+            const auto button=static_cast<QMouseEvent*>(event)->button();
+            if(button!=Qt::RightButton&&!qobject_cast<QScrollBar*>(widget)&&!qobject_cast<QMenu*>(widget->window()))
+                selection.reset(table);
+        }
+        const bool tableFocus=table&&(widget==table||widget==table->viewport());
+        if(type==QEvent::KeyPress){
+            const auto* key=static_cast<QKeyEvent*>(event);
+            const bool modifier=key->key()==Qt::Key_Control||key->key()==Qt::Key_Shift||
+                key->key()==Qt::Key_Alt||key->key()==Qt::Key_Meta;
+            if(!modifier&&!(tableFocus&&(key->matches(QKeySequence::SelectAll)||key->matches(QKeySequence::Copy))))
+                selection.reset(key->key()==Qt::Key_Escape?nullptr:table);
+        }
         if(!table||!table->model()||!table->selectionModel())return false;
-        const bool tableFocus=widget==table||widget==table->viewport();
         if(type==QEvent::ContextMenu){
             return tableFocus&&!table->property("studio_table_navigation").toBool()&&
                 tableMenu(*table,*static_cast<QContextMenuEvent*>(event));
@@ -168,14 +260,19 @@ public:
         }
         auto* key=static_cast<QKeyEvent*>(event);
         const bool apply=type==QEvent::KeyPress;
-        if(key->matches(QKeySequence::Paste)){
+        if(tableFocus&&key->matches(QKeySequence::SelectAll)&&canSelectAll(*table)){
+            if(apply&&!key->isAutoRepeat())selection.selectAll(*table);
+        }else if(key->matches(QKeySequence::Paste)){
             auto* handler=pasteFor(*table);
             if(!handler)return false;
             const auto text=QApplication::clipboard()->text();
             if(!text.contains('\t')&&!text.contains('\n'))return false;
             if(apply)handler->apply(text);
         }else if(tableFocus&&key->matches(QKeySequence::Copy)){
-            if(apply)copy(*table,true);
+            if(apply){
+                copy(*table,true);
+                if(selection.selected.isEmpty())selection.reset(table);
+            }
         }else return false;
         event->accept();
         return true;
@@ -368,11 +465,19 @@ bool tableMenu(QTableView& table,QContextMenuEvent& event){
         auto* action=menu->addAction(caption,&table,[view=QPointer<QTableView>(&table)]{
             if(!view||!view->selectionModel()||!view->selectionModel()->hasSelection())return;
             // The file dialog can run while the selection or model changes.
-            const auto rows=tableRows(*view,true,true);
-            if(rows.isEmpty())return;
+            const auto tables=tableSelection().tablesFor(*view);
+            const QString baseName=uiText("表格数据");
+            QList<Sheet> sheets;
+            for(auto* table:tables){
+                auto rows=tableRows(*table,true,true);
+                if(rows.isEmpty())continue;
+                const auto name=tables.size()==1?baseName:baseName+" "+QString::number(sheets.size()+1);
+                sheets.append({name,std::move(rows)});
+            }
+            if(sheets.isEmpty())return;
             const auto path=studioSaveFile(view,uiText("导出 Excel"),preferenceFileLocation("export"),"Excel (*.xlsx)");
             if(path.isEmpty()||!view)return;
-            const auto error=writeWorkbook(path,{{uiText("表格数据"),rows}});
+            const auto error=writeWorkbook(path,sheets);
             if(error.isEmpty())return;
             auto* message=new QMessageBox(QMessageBox::Warning,uiText("导出 Excel"),error,QMessageBox::Ok,view);
             message->setAttribute(Qt::WA_DeleteOnClose);showStudioDialog(*message);

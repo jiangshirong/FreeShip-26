@@ -739,8 +739,14 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                             return session_.movePoint(id,position);
                         };
                     }
-                    result=kind=="station_templates"?observeStationExport(*sections_,workflowOutput_,command)
-                                                    :observeStationComparison(*sections_,workflowOutput_,command,editCurrent);
+                    if(command["exercise_length_unit"].toBool()&&!preferencesStore_)
+                        loadPreferences(workflowOutput_+"/station-length-preferences.json");
+                    const auto setLength=[this](const QString& unit){
+                        const auto error=saveMetricModelingLengthUnit(unit);
+                        if(!error.isEmpty())throw std::runtime_error(error.toStdString());
+                    };
+                    result=kind=="station_templates"?observeStationExport(*sections_,workflowOutput_,command,setLength)
+                                                    :observeStationComparison(*sections_,workflowOutput_,command,editCurrent,setLength);
                 }
                 workflowArtifacts_[command["label"].toString()]=result;
             }catch(const std::exception& e){finishWorkflow(QString::fromUtf8(e.what()));return;}
@@ -2130,13 +2136,34 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         if(mode=="fixed"){
                             paper->setCurrentIndex(1); // A3
                             const double fitted=denominator->value();
-                            denominator->setValue(1);
-                            workflowCase("lines-pdf-rejects-oversize",!confirm->isEnabled());
                             numerator->setValue(1.25);
                             denominator->setValue(1.25*fitted+.5);
                             workflowArtifacts_["lines_pdf_numerator"]=numerator->value();
                             workflowArtifacts_["lines_pdf_denominator"]=denominator->value();
                         }
+                         if(mode=="body-fit"||mode=="body-tiles"){
+                             auto* content=settings->findChild<QComboBox*>("LinesPdfContent");
+                             auto* fit=settings->findChild<QCheckBox*>("PdfFitSinglePage");
+                             auto* pages=settings->findChild<QSpinBox*>("PdfPreviewPage");
+                             if(!content||content->count()!=2||!fit||!pages){
+                                 settings->reject();finishWorkflow("Missing body-plan controls");return;
+                             }
+                             content->setCurrentIndex(1);
+                             const auto suggested=denominator->value();
+                             if(mode=="body-fit")fit->setChecked(true);
+                             else {
+                                 denominator->setValue(qMax(denominator->minimum(),suggested/2.75));
+                                 workflowCase("lines-pdf-body-tiles-keep-ratio",!fit->isChecked()&&confirm->isEnabled()&&pages->maximum()>1);
+                                 const auto preview=settings->findChild<QWidget*>("PdfFirstPagePreview");
+                                 waitForPdfPreview(340);
+                                 const auto first=preview->grab().toImage();
+                                 pages->setValue(2);waitForPdfPreview(340);
+                                 workflowCase("lines-pdf-body-tiles-page-navigation",first!=preview->grab().toImage());
+                                 settings->grab().save(workflowOutput_+"/lines-body-tiles-settings.png");
+                                 workflowArtifacts_["lines_body_tiles_denominator"]=denominator->value();
+                                 workflowArtifacts_["lines_body_tiles_count"]=pages->maximum();
+                             }
+                         }
                         if(mode=="cancel"){settings->reject();return;}
                         if(!confirm->isEnabled()){settings->reject();finishWorkflow("Selected PDF ratio cannot be exported");return;}
                         confirm->click();
@@ -2152,6 +2179,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 exportSheet("cancel");exportSheet("fit");
                 const bool wasFilled=tools.front()->isChecked();
                 tools.front()->setChecked(false);exportSheet("fixed");tools.front()->setChecked(wasFilled);
+                 if(command["paper_output"].toBool()){exportSheet("body-fit");exportSheet("body-tiles");}
                 const auto offset=lines_->offset();
                 lines_->panBy({8000.,5000.});exportSheet("panned");
                 // Restore the exact camera, including low bits lost when adding a large pan.
@@ -2886,6 +2914,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             QSet<fs::EntityId> ids;int index=0;for(const auto& p:m->points)if(!p.locked&&p.batchMovable&&(index++%std::max(1,command["stride"].toInt(1)))==0)ids.insert(p.id);
             const int profileCount=std::clamp(command["profile_drag"].toInt(),0,128);
             const bool single=command["single_point"].toBool();
+            const bool direct=single&&command["direct_point_drag"].toBool();
             if(single){
                 const auto x=(m->minimum.x+m->maximum.x)*.5;
                 const auto span=m->maximum.x-m->minimum.x;
@@ -2908,6 +2937,19 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
             auto* view=views_[0];view->setControlNetVisible(true);view->finishPresentation();
             if(profileCount)for(auto* canvas:views_){canvas->finishPresentation();canvas->measureDragPaint=true;}
+            if(direct&&view->entityAt(view->projectControlPoint(*ids.cbegin()))!=*ids.cbegin()){
+                const auto center=m->point(*ids.cbegin())->position;
+                double distance=std::numeric_limits<double>::infinity();
+                for(const auto& p:m->points){
+                    if(p.locked||!p.batchMovable)continue;
+                    const auto at=view->projectControlPoint(p.id);
+                    if(!view->rect().adjusted(24,24,-24,-24).contains(at.toPoint())||view->entityAt(at)!=p.id)continue;
+                    if(const double d=std::abs(p.position.x-center.x)+std::abs(p.position.z-center.z);d<distance){
+                        distance=d;ids={p.id};
+                    }
+                }
+                if(!std::isfinite(distance)){finishWorkflow("No directly pickable movable point");return;}
+            }
             selectPoints(ids);
             if(profileCount&&command["wait_drag_original"].toBool()){
                 QEventLoop wait;QTimer poll;poll.setInterval(10);
@@ -2932,7 +2974,8 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             fs::Vec3 center{};for(const auto& p:m->points)if(selection_.contains(p.id)){
                 center.x+=p.position.x;center.y+=p.position.y;center.z+=p.position.z;}
             center={center.x/selection_.size(),center.y/selection_.size(),center.z/selection_.size()};
-            const auto at=view->project(center)+QPointF(36,0),to=at+QPointF(14,0);
+            const auto at=direct?view->projectControlPoint(*ids.cbegin()):view->project(center)+QPointF(36,0);
+            const auto to=at+QPointF(14,0);
             auto mouse=[&](QEvent::Type type,QPointF pos){QMouseEvent e(type,pos,view->mapToGlobal(pos),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
                     type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(view,&e);};
             mouse(QEvent::MouseButtonPress,at);

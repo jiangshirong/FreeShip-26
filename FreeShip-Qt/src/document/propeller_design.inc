@@ -16,12 +16,14 @@ void Calculation::designB(){
         {"shaft_input_power_kw",p.shaftInputPowerKw},{"engine_power_kw",p.enginePowerKw},{"thrust_residual_kn",p.thrustResidualKn},
         {"pitch_boundary",p.pitchBoundary},{"advance_boundary",p.advanceBoundary},{"diameter_boundary",p.diameterBoundary}};};
     auto show=[&](const PropellerDesignPoint& p){QStringList cells;
-        for(double v:{p.speedKnots,p.resistanceKn,p.diameter,p.rpm,p.pitch,p.j,p.eta0,p.enginePowerKw})cells<<QString::number(v,'g',12);
+        for(double v:{p.speedKnots,p.resistanceKn,p.diameter,p.rpm,p.pitch,p.j,p.kt,p.kq,p.eta0,
+                      p.totalThrustKn,p.totalTorqueKnM,p.deliveredPowerKw,p.shaftInputPowerKw,p.enginePowerKw})
+            cells<<QString::number(v,'g',12);
         line(cells.join(" | "));
     };
     control("Edit"+QString::number(task==1?15:13),blades);control("Edit"+QString::number(task==1?16:14),area);
     line("B 系列敞水初选（内置计算，Re=2×10^6）");
-    line("Vs (kn) | R (kN) | D (m) | n (rpm) | P/D | J | η0 | Pe (kW)");
+    line("Vs (kn) | R (kN) | D (m) | n (rpm) | P/D | J | KT | KQ | η0 | T (kN) | Q (kN·m) | PD (kW) | PS (kW) | Pe (kW)");
     nativeResult=QJsonObject{{"method","B-series 1975 bounded preliminary design"},{"reynolds",2e6},
         {"diagram",diagram},{"blades",blades},{"area_ratio",area},{"pitch_intervals",360},{"refinement_steps",48},
         {"pitch_bounds",QJsonArray{input.pitchLow,input.pitchHigh}},{"max_diameter_m",limit},{"global_optimum_proven",false}};

@@ -30,18 +30,8 @@ static class InstallerLanguage {
             }
         }
         if(!Catalogs.ContainsKey("zh") || !Catalogs.ContainsKey("en"))throw new InvalidDataException("Missing required installer language");
-        current=LanguageForCulture(CultureInfo.CurrentUICulture);
-    }
-    internal static string LanguageForCulture(CultureInfo culture) {
-        for(var candidate=culture;candidate.Name.Length!=0;candidate=candidate.Parent) {
-            if(Catalogs.ContainsKey(candidate.Name))return candidate.Name;
-            if(candidate.Name.Equals("zh-Hant",StringComparison.OrdinalIgnoreCase)
-                || candidate.Name.Equals("zh-HK",StringComparison.OrdinalIgnoreCase)
-                || candidate.Name.Equals("zh-MO",StringComparison.OrdinalIgnoreCase))return "zh-TW";
-            if(candidate.Name=="pt")return "pt-BR";
-            if(candidate.Name=="no" || candidate.Name=="nn")return "nb";
-        }
-        return "en";
+        var preferred=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+        current=Catalogs.ContainsKey(preferred)?preferred:"en";
     }
     internal static string Id { get { return current; } }
     internal static Option[] Options { get { return Choices.ToArray(); } }
@@ -50,9 +40,9 @@ static class InstallerLanguage {
         current=id;
     }
     internal static string Text(string source) {
+        if(current=="zh")return source;
         object value;
         if(Catalogs[current].TryGetValue(source,out value) && value is string && (string)value!="")return (string)value;
-        if(current=="zh")return source;
         if(Catalogs["en"].TryGetValue(source,out value) && value is string && (string)value!="")return (string)value;
         return source;
     }

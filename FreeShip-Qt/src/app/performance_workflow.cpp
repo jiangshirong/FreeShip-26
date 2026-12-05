@@ -32,6 +32,7 @@
 #include <QWheelEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <QLabel>
 #include <QGroupBox>
@@ -596,7 +597,7 @@ void MainWindow::performanceStep(const QString& operation){
             for(auto* combo:dialog->findChildren<QComboBox*>())if(combo->property("performance_series").toBool()){series=combo;break;}
             auto* table=dialog->findChild<QTableView*>();CalculationPlot* plot=nullptr;
             for(auto* widget:dialog->findChildren<QWidget*>())if(auto* candidate=dynamic_cast<CalculationPlot*>(widget)){plot=candidate;break;}
-            auto* report=dialog->findChild<QTextBrowser*>("PerformanceReport");
+            auto* report=dialog->findChild<QScrollArea*>("PerformanceReport");
             auto* status=dialog->findChild<QLabel*>("PerformanceStatus");
             if(series&&series->count()>1)series->setCurrentIndex(1);
             for(auto* button:dialog->findChildren<QToolButton*>())if(button->property("chart_curve")==QVariant(0)){button->setChecked(false);break;}
@@ -611,7 +612,7 @@ void MainWindow::performanceStep(const QString& operation){
                     const auto curve=value.toObject();chartCaptions.append(QJsonArray{curve["name"],curve["axis"]});visible.append(curve["visible"]);
                 }
                 return QJsonObject{{"language",uiLanguage()},{"title",dialog->windowTitle()},{"table_headers",headings},{"dataset_names",names},
-                    {"chart_captions",chartCaptions},{"report",report?report->toPlainText():QString{}},{"status",status?status->text():QString{}},
+                    {"chart_captions",chartCaptions},{"report",report?reportPageText(*report):QString{}},{"status",status?status->text():QString{}},
                     {"series_index",series?series->currentIndex():-1},{"table_row",table?table->currentIndex().row():-1},
                     {"curves_visible",visible},{"chart_data",chart["numeric_sha256"]},{"inputs",dialog->inputs()["values"]}};
             };
@@ -827,15 +828,53 @@ void MainWindow::performanceStep(const QString& operation){
                 workflowCase("export-xlsx",error.isEmpty(),error);workflowArtifacts_["report_xlsx"]=path;
             }
             if(performanceRequest_["observe_report"].toBool()){
-                auto* browser=performanceDialog_->findChild<QTextBrowser*>("PerformanceReport");QJsonArray tables;
-                if(browser)for(auto* frame:browser->document()->rootFrame()->childFrames())
-                    if(auto* table=qobject_cast<QTextTable*>(frame);table&&report::messageRole(table).isEmpty())tables.append(QJsonObject{{"rows",table->rows()},{"columns",table->columns()}});
-                workflowArtifacts_["report_tables"]=tables;
-                workflowArtifacts_["report_messages"]=reportMessageProbe(browser);workflowArtifacts_["report_subscripts"]=reportSubscriptProbe(browser);
-                if(browser&&performanceRequest_["observe_report_navigation"].toBool()){
-                    revealParameter(performanceDialog_,browser);
-                    workflowArtifacts_["report_navigation"]=probeReportNavigation(*browser);
+                const QSignalBlocker pausePoll(timer);
+                auto* page=performanceDialog_->findChild<QScrollArea*>("PerformanceReport");
+                QJsonArray tables,messages,math,tableHeadings;
+                if(page){
+                    revealParameter(performanceDialog_,page);
+                    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    const auto views=page->findChildren<QTableView*>("PerformanceReportTable");
+                    for(auto* view:views){
+                        const auto* model=view->model();
+                        QJsonObject info{{"rows",model->rowCount()+1},{"columns",model->columnCount()}};
+                        QJsonArray headings;
+                        for(int col=0;col<model->columnCount();++col)headings.append(studioSpreadsheetHeading(view,col));
+                        tableHeadings.append(headings);
+                        QJsonObject inks;
+                        for(int row=0;row<model->rowCount();++row)for(int col=0;col<model->columnCount();++col){
+                            const auto index=model->index(row,col);
+                            const auto text=index.data().toString();
+                            if(text.trimmed().isEmpty())continue;
+                            if(notation::contains(text))math.append(QJsonObject{{"text",text},{"renderer","table_delegate"}});
+                            if(performanceRequest_["observe_table_ink"].toBool()){
+                                const auto brush=index.data(Qt::ForegroundRole).value<QBrush>();
+                                const auto name=(brush.style()==Qt::NoBrush?view->palette().color(QPalette::Text):brush.color()).name();
+                                inks[name]=inks[name].toInt()+1;
+                            }
+                        }
+                        if(!inks.isEmpty())info["data_inks"]=inks;
+                        tables.append(info);
+                    }
+                    for(auto* notice:page->findChildren<QLabel*>()){
+                        const auto role=notice->property("report_notice").toString();
+                        if(role.isEmpty())continue;
+                        const auto style=studioMessageStyle(role=="warning"?StudioMessageRole::Warning:StudioMessageRole::Explanation);
+                        messages.append(QJsonObject{{"role",role},{"text",notice->property("report_notice_text").toString()},
+                            {"background",style.background.name()},{"foreground",style.foreground.name()},
+                            {"icon_resource",dynamic_cast<StudioMessage*>(notice)!=nullptr},
+                            {"width",notice->width()},{"height",notice->height()},{"visible",notice->isVisible()},
+                            {"viewport_width",page->viewport()->width()},{"renderer","studio_message"}});
+                    }
+                    workflowArtifacts_["report_plain_text"]=reportPageText(*page);
+                    workflowArtifacts_["report_native_tables"]=!views.isEmpty()&&page->findChildren<QTextBrowser*>().isEmpty();
+                    if(performanceRequest_["observe_report_navigation"].toBool())
+                        workflowArtifacts_["report_navigation"]=probeReportNavigation(*page,views);
                 }
+                workflowArtifacts_["report_tables"]=tables;
+                workflowArtifacts_["report_table_headings"]=tableHeadings;
+                workflowArtifacts_["report_messages"]=messages;
+                workflowArtifacts_["report_subscripts"]=math;
                 for(auto* text:performanceDialog_->findChildren<QTextEdit*>())if(text->property("calculation_page")=="help"){
                     workflowArtifacts_["help_messages"]=reportMessageProbe(text);QJsonArray headings;
                     for(auto block=text->document()->begin();block.isValid();block=block.next())if(block.blockFormat().headingLevel())headings.append(block.text());
@@ -850,6 +889,21 @@ void MainWindow::performanceStep(const QString& operation){
                 const QString name=key=="results"?"results-0":key=="curve"?"results-1":key=="report"?"results-2":
                     key=="preview"?"results-3":"page-"+key;
                 QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                if(name=="results-0"&&performanceRequest_["observe_table_ink"].toBool()){
+                    for(auto* view:page->findChildren<QTableView*>())if(view->property("performance_table").toBool()){
+                        const auto* model=view->model();
+                        QJsonObject inks;
+                        for(int row=0;row<std::min(model->rowCount(),32);++row)
+                            for(int col=0;col<model->columnCount();++col){
+                                const auto cell=model->index(row,col);
+                                if(cell.data(Qt::DisplayRole).toString().isEmpty())continue;
+                                const auto brush=qvariant_cast<QBrush>(cell.data(Qt::ForegroundRole));
+                                const auto ink=(brush.style()==Qt::NoBrush?view->palette().color(QPalette::Text):brush.color()).name();
+                                inks[ink]=inks[ink].toInt()+1;
+                            }
+                        workflowArtifacts_["result_table_data_inks"]=inks;
+                    }
+                }
                 if(name=="results-0"&&performanceRequest_["verify_presentation"].toBool()){
                     for(auto* view:tabs->widget(i)->findChildren<QTableView*>())if(view->property("performance_table").toBool()){
                         QElapsedTimer measurement;measurement.start();

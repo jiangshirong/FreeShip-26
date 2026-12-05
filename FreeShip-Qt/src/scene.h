@@ -19,6 +19,7 @@ public:
     QVector<Batch> batches;
     QVector<int> labels;
     QByteArray digest;
+    QByteArray bodyplanViews; // Native report: 1 for aft, 2 for fore, 0 for other views.
     int triangles=0, lineVertices=0;
     double loadMs=0, compileMs=0;
     // Validation-only consumers need the same parser/hash, not painter paths.

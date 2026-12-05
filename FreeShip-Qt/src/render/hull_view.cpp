@@ -459,6 +459,7 @@ struct DisplayFace {fs::EntityId id;QVector<int> points;bool mirror;fs::EntityId
 struct DisplayCurve {fs::EntityId id;bool flow;QColor color;QVector<fs::presentation::Cubic> cubics;fs::Vec3 source;bool hasSource=false;bool marker=false,visible=true;};
 struct DisplayData {
     bool hasShadedSurface=false;
+    QVector<QColor> layerFillColors,underwaterFillColors;
     mutable quint8 gaussianClasses=0,developableClasses=0;
     // A metadata-only successor can keep this display alive after its original
     // model is replaced. Keep the cache key's owner alive too; otherwise a new
@@ -666,6 +667,11 @@ std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSn
     QHash<fs::EntityId,const fs::Layer*> layers;
     for (const auto& layer:snapshot.layers) layers.insert(layer.id,&layer);
     const auto visibleLayer=[&](const fs::Layer* layer){return layer&&(layer->visible!=flipped.contains(layer->id));};
+    constexpr qsizetype fillLegendSwatchCount=4;
+    const auto addFillColor=[&](QVector<QColor>& samples,QColor color){
+        color.setAlpha(255);
+        if(samples.size()<fillLegendSwatchCount&&!samples.contains(color))samples.append(color);
+    };
     auto appendTriangle=[&](std::array<fs::Vec3,3> vertices,QColor color,int source,bool reflected) {
         auto normal=cross(subtract(vertices[1],vertices[0]),subtract(vertices[2],vertices[0]));
         const double norm=std::sqrt(dot(normal,normal));
@@ -674,7 +680,20 @@ std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSn
         HullRenderTriangle t{vertices,normal,color};t.sourceTriangle=source;t.reflected=reflected;
         const auto& layer=*layers.value(snapshot.triangles[source].layer);
         t.useUnderwater=layer.useInHydrostatics;
-        result->hasShadedSurface|=color.alpha()!=0&&norm>0;
+        if(color.alpha()!=0&&norm>0){
+            result->hasShadedSurface=true;
+            // Classify the surface in model space so camera motion and occlusion
+            // cannot make an entry disappear or change its representative colors.
+            const bool tinted=mesh.shadeUnderwater&&mesh.underwaterAlpha>0&&t.useUnderwater;
+            if(!tinted){
+                addFillColor(result->layerFillColors,color);
+            }else if(result->layerFillColors.size()<fillLegendSwatchCount||result->underwaterFillColors.size()<fillLegendSwatchCount){
+                const auto [low,high]=std::minmax({vertices[0].z,vertices[1].z,vertices[2].z});
+                if(low>=mesh.waterlineZ||high>mesh.waterlineZ)addFillColor(result->layerFillColors,color);
+                if(low<mesh.waterlineZ&&result->underwaterFillColors.size()<fillLegendSwatchCount)
+                    addFillColor(result->underwaterFillColors,underwaterTint(color,mesh.underwaterColor,mesh.underwaterAlpha));
+            }
+        }
         mesh.triangles.append(t);
         for (const auto& point:vertices) include(point);
     };
@@ -889,10 +908,14 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
     const auto& edges=shell->edges;
     const bool sameView=raster&&previous&&previous->complete()&&previous->key==key&&
         previous->source->fullContext==shell->fullContext&&previous->source->edges.size()==edges.size();
+    const bool preparedContext=raster&&shell->fullContext&&prepared&&!prepared->context.isNull()&&
+        prepared->key==key&&prepared->contextTraces.size()==edges.size();
+    const auto* contextBase=sameView?previous.get():preparedContext?prepared.get():nullptr;
     bool keep[3]={sameView,sameView,sameView};
     // A speculative image holds its original cubic arrays alive. Check the
     // exact gesture edge set and identity of the focused, immutable curves.
-    bool usePrepared=raster&&prepared&&!prepared->original.isNull()&&prepared->key==key&&prepared->source->edges.size()==edges.size();
+    bool usePrepared=raster&&prepared&&!prepared->source->fullContext&&!prepared->original.isNull()&&
+        prepared->key==key&&prepared->source->edges.size()==edges.size();
     qsizetype focusedCount=0;
     if(!originalOnly&&shell->fullContext)frame->edges.reserve(edges.size());
     for(qsizetype i=0;!originalOnly&&i<edges.size();++i){
@@ -922,9 +945,9 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
     mark("shell_cache_check_ms");
     const auto bakeContext=[&](QImage& image){
         const QRect pixels(QPoint{},shellPixels);
-        const bool incremental=sameView&&previous->contextTraces.size()==edges.size();
+        const bool incremental=contextBase&&contextBase->contextTraces.size()==edges.size();
         auto& traces=frame->contextTraces;
-        if(incremental)traces=previous->contextTraces;
+        if(incremental)traces=contextBase->contextTraces;
         else traces.resize(edges.size());
         QRect dirty;
         const auto bounds=[&](const QPainterPath& path){
@@ -937,7 +960,7 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
             if(stopped())return;
             const auto& edge=edges.at(i);
             if(incremental){
-                const auto& old=previous->source->edges.at(i);
+                const auto& old=contextBase->source->edges.at(i);
                 if(edge.context==old.context&&(!edge.context||
                    (edge.a==old.a&&edge.b==old.b&&edge.symmetric==old.symmetric&&
                     edge.afterCubics.constData()==old.afterCubics.constData())))continue;
@@ -951,13 +974,13 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
             trace.bounds=bounds(trace.line).united(bounds(trace.mirror));
             dirty=dirty.united(trace.bounds);
         }
-        if(incremental&&dirty.isEmpty()){image=previous->context;return;}
+        if(incremental&&dirty.isEmpty()){image=contextBase->context;return;}
         // Clear and replay the old and new footprints together. Preserve the
         // full pass order for translucent strokes at crossings and in the mirror.
         const bool partial=incremental&&qint64(dirty.width())*dirty.height()<
             qint64(pixels.width())*pixels.height()*3/5;
         if(partial){
-            image=previous->context.copy();
+            image=contextBase->context.copy();
             for(int y=dirty.top();y<=dirty.bottom();++y)
                 std::fill_n(reinterpret_cast<QRgb*>(image.scanLine(y))+dirty.left(),dirty.width(),0);
         }else{
@@ -1078,14 +1101,18 @@ std::shared_ptr<const HullView::DragShellRaster> bakeDragShell(const DragShell& 
         if(pool.tryStart([task]{(*task)();}))originalJob=task->get_future();
     }
     const auto joinOriginal=qScopeGuard([&]{if(originalJob.valid())originalJob.wait();});
-    if(!originalOnly){
+    if(originalOnly&&shell->fullContext){
+        bake(0,frame->context,frame->contextPaths);
+    }else if(!originalOnly){
+        if(timed)frame->timings.insert("prepainted_context",!sameView&&preparedContext&&
+            focusedCount<=std::max<qsizetype>(32,edges.size()/8));
         bake(0,frame->context,frame->contextPaths);mark("context_layer_ms");
         bake(1,frame->current,frame->currentPaths);mark("current_layer_remainder_ms");
     }
     if(originalJob.valid()){
         const auto elapsed=originalJob.get();
         if(timed)frame->timings["original_layer_ms"]=elapsed;
-    }else{
+    }else if(!originalOnly||!shell->fullContext){
         bake(2,frame->original,frame->originalPaths);mark("original_layer_ms");
     }
     if(stopped())return {};
@@ -1258,7 +1285,7 @@ struct HullView::State {
     quint64 lightRevision=0;
     mutable quint64 fillLightRevision=std::numeric_limits<quint64>::max(),fillBuilds=0;
     mutable bool fillSoftware=false,usedGpu=false;
-    mutable quint64 orbitSectionPreviews=0,panFrameReuses=0;
+    mutable quint64 orbitSectionPreviews=0,panFrameReuses=0,dividerFrameReuses=0;
     double cameraDistanceFactor()const{return 3.*focalLength/50.;}
     quint64 cameraRevision=0;
     mutable quint64 fillRevision=std::numeric_limits<quint64>::max();
@@ -1293,8 +1320,20 @@ struct HullView::State {
     bool denseResizePreview()const{
         return display&&(display->faces.size()>=2048||denseSurface()||denseCreases());
     }
+    bool denseDividerSections() const {
+        if(!display||!snapshot)return false;
+        qsizetype samples=0;
+        for(const auto& section:snapshot->sections){
+            if(!showsSection(section.kind,sectionCombVisible(section,false)))continue;
+            for(const auto& path:section.paths){
+                samples+=path.size();
+                if(samples>=8192)return true;
+            }
+        }
+        return false;
+    }
     bool wantsDividerPreview() const {
-        return denseResizePreview() ||
+        return denseResizePreview() || (inspection==Inspection::Off&&denseDividerSections()) ||
                (inspection == Inspection::Faces && display && !display->faces.isEmpty());
     }
     // Resize is delivered to the four widgets before their paints. Paint independent
@@ -1307,6 +1346,23 @@ struct HullView::State {
         std::array<bool,4> visible{};
         std::weak_ptr<const fs::ModelSnapshot> source;
     } resizeLayer;
+    struct DragSectionInk {
+        struct ScanRun {qsizetype screenOffset,sourceOffset,length;};
+        struct Layer {
+            QVector<QVector<fs::Vec3>> paths;
+            QPen pen;
+            QVector<ScanRun> runs;
+            QVector<QRgb> pixels;
+            qsizetype sizeInBytes()const{return runs.size()*sizeof(ScanRun)+pixels.size()*sizeof(QRgb);}
+        };
+        DragRasterKey target;
+        std::weak_ptr<const fs::ModelSnapshot> source;
+        QRectF fill;
+        quint64 depthBuild=0;
+        QHash<quint64,Layer> layers;
+        qsizetype bytes=0;
+    };
+    mutable DragSectionInk dragSectionInk;
     struct ResizeWire {
         struct Raster {
             QImage creases,net;
@@ -2398,6 +2454,7 @@ struct HullView::State {
         Qt::PenStyle style=Qt::SolidLine;
         QGradientStops ramp;
         int edgeType=-1;
+        QVector<QColor> swatches;
     };
     static QColor legendBackground(const fs::presentation::HullReviewPalette* palette){
         return palette?QColor::fromRgb(palette->legendBackground):QColor(255,255,255,235);
@@ -2426,13 +2483,21 @@ struct HullView::State {
             const QPoint center(box.x()+3,box.y()+box.height()/2);
             if(item.lineWidth==0){
                 painter.setPen(faceStroke());
-                if(item.ramp.isEmpty())painter.setBrush(item.color);
+                const QRect swatch(center-QPoint(0,5),QSize(37,10));
+                if(!item.swatches.isEmpty()){
+                    const int count=int(item.swatches.size());
+                    for(int i=0;i<count;++i){
+                        const int start=swatch.width()*i/count,end=swatch.width()*(i+1)/count;
+                        painter.fillRect(QRect(swatch.x()+start,swatch.y(),end-start,swatch.height()),item.swatches[i]);
+                    }
+                    painter.setBrush(Qt::NoBrush);
+                }else if(item.ramp.isEmpty())painter.setBrush(item.color);
                 else{
                     QLinearGradient gradient(center,center+QPoint(37,0));
                     gradient.setStops(item.ramp);
                     painter.setBrush(gradient);
                 }
-                painter.drawRect(QRect(center-QPoint(0,5),QSize(37,10)));
+                painter.drawRect(swatch);
             }else{
                 painter.setPen(QPen(item.color,item.lineWidth,item.style,Qt::FlatCap,Qt::RoundJoin));
                 painter.drawLine(center,center+QPoint(40,0));
@@ -2498,8 +2563,9 @@ struct HullView::State {
     }
     void drawShadeLegend(QPainter& painter,QRect viewport,bool final)const{
         shadeLegendEvidence={};
-        if(!display||!display->analysis||!display->hasShadedSurface||!fillVisible||
+        if(!display||!display->hasShadedSurface||!fillVisible||
            inspection!=Inspection::Off||faceOrientationPreview)return;
+        if(shadeMode!=HullShade::Flat&&!display->analysis)return;
         QVector<LegendKey> items;
         const auto add=[&](QString text,QColor color){
             items.append({text,color});
@@ -2512,8 +2578,20 @@ struct HullView::State {
             for(int i=0;i<=12;++i)ramp.append({i/12.,gaussianColor(sign*i/12.,-1,1)});
         };
         switch(shadeMode){
-        case HullShade::Flat:
-            return;
+        case HullShade::Flat: {
+            if(final)return;
+            const auto addFill=[&](QString text,const QVector<QColor>& colors){
+                if(colors.isEmpty())return;
+                items.append({text,colors.front()});
+                items.last().swatches=colors;
+                QJsonArray swatches;
+                for(auto color:colors)swatches.append(color.name());
+                shadeLegendEvidence.append(QJsonObject{{"text",text},{"color",colors.front().name()},{"colors",swatches}});
+            };
+            addFill(uiText("水下部分"),display->underwaterFillColors);
+            addFill(uiText("非水下部分"),display->layerFillColors);
+            break;
+        }
         case HullShade::Gaussian:
             addCurvature(ShadeClass::Positive,uiText("正曲率"),1);
             if(display->gaussianClasses&shadeBit(ShadeClass::NearZero))
@@ -3400,7 +3478,7 @@ void HullView::setDragSectionComparison(DragSections pairs,DragShell shell,std::
     if(raster&&raster->source==shell&&raster->complete())state_->shellPaint=std::move(raster);
     if(state_->compareSections!=pairs||state_->compareShell!=shell){
         state_->compareSections=std::move(pairs);state_->compareShell=std::move(shell);
-        if(!state_->compareShell)state_->shellPaint.reset();
+        if(!state_->compareShell){state_->shellPaint.reset();state_->dragSectionInk={};}
         if(state_->inspection!=State::Inspection::Faces)update();
     }
 }
@@ -3833,6 +3911,7 @@ QJsonObject HullView::viewSettingsEvidence()const{
         {"fill_renders",double(state_->fillBuilds)},{"gpu",state_->usedGpu},{"camera_revision",double(state_->cameraRevision)},{"curve_path_builds",state_->curvePathBuilds},
         {"orbit_section_previews",double(state_->orbitSectionPreviews)},
         {"pan_frame_reuses",double(state_->panFrameReuses)},
+        {"divider_frame_reuses",double(state_->dividerFrameReuses)},
         {"shade_mode",int(state_->shadeMode)},{"analysis_built",state_->display&&bool(state_->display->analysis)},
         {"legend_visible",!state_->legendBounds.isEmpty()},
         {"legend_text_height",state_->legendTextHeight},
@@ -4396,6 +4475,8 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         using namespace fs::presentation;
         const bool shellFocus=!final&&!preview&&state_->compareShell&&
             state_->compareShell->fullContext&&!state_->compareShell->edges.isEmpty();
+        QElapsedTimer sectionStage;
+        if(!final&&measureDragPaint)sectionStage.start();
         const double editProgress=editMotion?editMotion->progress():0.;
         QFont annotationFont=studioTextFont(QFont("Arial",snapshot?snapshot->overlay.fontSize:9));
         const auto overlay=state_->viewOverlay(annotationFont,editMotion,palette);
@@ -4431,7 +4512,29 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             const auto base=state_->wireSectionColor(dotted&&!palette?QColor(150,160,157):color,palette);
             return QPen(selected?highlightedInk:base,selected?2:1,dotted?Qt::DotLine:Qt::SolidLine);
         };
+        const auto sectionTarget=dragRasterKey(state_->cameraRevision,size(),dpr,painter.deviceTransform().map(QPointF{}));
+        auto* dragInk=shellFocus&&liveSections&&liveSections->size()>=8&&sectionTarget.usable()
+            ? &state_->dragSectionInk : nullptr;
+        if(dragInk && (!(dragInk->target==sectionTarget)||dragInk->source.lock()!=snapshot||
+           dragInk->fill!=filled||dragInk->depthBuild!=(occludeSections?state_->fillBuilds:0))){
+            *dragInk={};
+            dragInk->target=sectionTarget;dragInk->source=snapshot;
+            dragInk->fill=filled;dragInk->depthBuild=occludeSections?state_->fillBuilds:0;
+        }
+        qsizetype reusedSectionLayers=0,paintedSectionLayers=0;
         const auto drawSections=[&](QPainter& painter){
+            QImage sectionComposite;
+            bool compositeDirty=false;
+            if(dragInk){
+                sectionComposite=QImage(sectionTarget.pixels,QImage::Format_ARGB32_Premultiplied);
+                sectionComposite.setDevicePixelRatio(dpr);sectionComposite.fill(Qt::transparent);
+            }
+            const auto flushComposite=[&]{
+                if(!compositeDirty)return;
+                painter.save();painter.setOpacity(1.);
+                painter.drawImage(-sectionTarget.phase/dpr,sectionComposite);
+                painter.restore();sectionComposite.fill(Qt::transparent);compositeDirty=false;
+            };
             QVector<Projected> projected;
             const auto camera=state_->dragCamera();
             const auto drawClipped=[&](const QVector<fs::Vec3>& path,bool mirror){
@@ -4448,13 +4551,115 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 }
                 occlusion.paint(painter,projected);
             };
+            const auto drawDragLayer=[&](const fs::Section& section,const QPen& pen){
+                const quint64 id=(quint64(quint32(section.kind))<<32)|quint32(section.index);
+                auto found=dragInk->layers.find(id);
+                const auto samePath=[](const QVector<fs::Vec3>& a,const QVector<fs::Vec3>& b){
+                    return a.size()==b.size()&&(a.constData()==b.constData()||
+                        std::equal(a.cbegin(),a.cend(),b.cbegin(),samePosition));
+                };
+                if(found!=dragInk->layers.end()&&found->pen==pen&&
+                   found->paths.size()==section.paths.size()&&
+                   std::equal(found->paths.cbegin(),found->paths.cend(),section.paths.cbegin(),samePath)){
+                    ++reusedSectionLayers;
+                }else{
+                    QVector<QVector<Projected>> paths;
+                    QRectF bounds;
+                    for(const auto& path:section.paths){
+                        const auto sides=sectionSides(*snapshot,state_->sectionProjectionKind(),section.kind,path);
+                        for(const bool mirror:{false,true}){
+                            if(mirror?!sides.second:!sides.first)continue;
+                            auto& points=paths.emplaceBack();
+                            points.reserve(path.size());
+                            for(auto p:path){
+                                if(mirror)p=mirrored(p);
+                                const auto sample=occludeSections?camera.projected(p):Projected{camera.point(p),0.,1.};
+                                if(!std::isfinite(sample.pixel.x())||!std::isfinite(sample.pixel.y()))return false;
+                                const QRectF pixel(sample.pixel,QSizeF(1,1));
+                                bounds=bounds.united(pixel);
+                                points.append(sample);
+                            }
+                        }
+                    }
+                    const double margin=std::max(3.,pen.widthF()*2.);
+                    const auto box=bounds.adjusted(-margin,-margin,margin,margin);
+                    const auto visible=QRectF(box.topLeft()*dpr+sectionTarget.phase,box.size()*dpr)
+                        .intersected(QRectF(QPointF(),QSizeF(sectionTarget.pixels))).toAlignedRect();
+                    if(found!=dragInk->layers.end()){
+                        dragInk->bytes-=found->sizeInBytes();
+                        dragInk->layers.erase(found);
+                    }
+                    constexpr qsizetype maxBytes=16*1024*1024;
+                    State::DragSectionInk::Layer saved{section.paths,pen,{},{}};
+                    if(!visible.isEmpty()){
+                        QImage image(visible.size(),QImage::Format_ARGB32_Premultiplied);
+                        if(image.isNull())return false;
+                        image.setDevicePixelRatio(dpr);image.fill(Qt::transparent);
+                        QPainter ink(&image);
+                        ink.setRenderHints(painter.renderHints());ink.setOpacity(painter.opacity());
+                        ink.translate((sectionTarget.phase-visible.topLeft())/dpr);
+                        for(const auto& points:paths){
+                            ink.setPen(pen);
+                            if(occludeSections)occlusion.paint(ink,points);
+                            else{
+                                QPolygonF polyline;polyline.reserve(points.size());
+                                for(const auto& point:points)polyline.append(point.pixel);
+                                ink.drawPolyline(polyline);
+                            }
+                        }
+                        ink.end();
+                        // Keep only nontransparent runs. A contour can span the
+                        // entire view while covering very few of its pixels.
+                        for(int y=0;y<image.height();++y){
+                            const auto* row=reinterpret_cast<const QRgb*>(image.constScanLine(y));
+                            const auto base=qsizetype(visible.top()+y)*sectionTarget.pixels.width()+visible.left();
+                            int x=0;
+                            while(x<image.width()){
+                                if(!row[x]){++x;continue;}
+                                const int start=x;
+                                while(x<image.width()&&row[x])++x;
+                                const auto offset=saved.pixels.size();
+                                saved.runs.append({base+start,offset,x-start});
+                                saved.pixels.resizeForOverwrite(offset+x-start);
+                                std::copy(row+start,row+x,saved.pixels.data()+offset);
+                            }
+                        }
+                    }
+                    if(saved.sizeInBytes()>maxBytes-dragInk->bytes)return false;
+                    dragInk->bytes+=saved.sizeInBytes();
+                    found=dragInk->layers.insert(id,std::move(saved));
+                    ++paintedSectionLayers;
+                }
+                auto* destination=reinterpret_cast<QRgb*>(sectionComposite.bits());
+                for(const auto& run:found->runs){
+                    const auto* source=found->pixels.constData()+run.sourceOffset;
+                    auto* target=destination+run.screenOffset;
+                    for(qsizetype i=0;i<run.length;++i){
+                        const auto pixel=source[i];
+                        const unsigned inverse=255-qAlpha(pixel);
+                        const auto scale=[inverse](QRgb value){
+                            auto rb=(value&0x00ff00ffu)*inverse+0x00800080u;
+                            auto ag=((value>>8)&0x00ff00ffu)*inverse+0x00800080u;
+                            rb=(rb+((rb>>8)&0x00ff00ffu))>>8;
+                            ag=(ag+((ag>>8)&0x00ff00ffu))>>8;
+                            return (rb&0x00ff00ffu)|((ag&0x00ff00ffu)<<8);
+                        };
+                        target[i]=pixel+scale(target[i]);
+                    }
+                }
+                compositeDirty|=!found->runs.isEmpty();
+                return true;
+            };
             if(!preview&&snapshot)for(const auto& section:(liveSections?*liveSections:snapshot->sections)) {
                 const bool comb=state_->sectionCombVisible(section,bool(liveSections));
                 if(!state_->showsSection(section.kind,comb))continue;
                 if(editMotion&&editMotion->contains({section.kind,fs::EntityId(section.index)}))continue;
                 const bool selected=state_->highlightedKind==section.kind&&state_->highlightedSections.contains(section.index);
                 const bool dotted=sectionDotted(section.kind);
-                painter.setPen(sectionPen(section.kind,section.index,dotted,sourceColor(section.color)));
+                const auto pen=sectionPen(section.kind,section.index,dotted,sourceColor(section.color));
+                if(dragInk&&!sectionComposite.isNull()&&!comb&&drawDragLayer(section,pen))continue;
+                flushComposite();
+                painter.setPen(pen);
                 for(int index=0;index<section.paths.size();++index){
                     const auto& path=section.paths[index];
                     if(occludeSections){
@@ -4518,6 +4723,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                     }
                 }
             }
+            flushComposite();
             if(preview||!snapshot||!editMotion)return;
             state_->prepareAnimatedSections(*editMotion,dpr);
             const auto visible=[&](int kind){return state_->showsSection(kind);};
@@ -4554,6 +4760,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         };
         auto& layer=state_->entranceSections;
         const QSize pixels(qCeil(width()*dpr),qCeil(height()*dpr));
+        if(sectionStage.isValid())dragPaintTimings.insert("reference_and_grid_ms",sectionStage.nsecsElapsed()/1e6);
         // The wave advances underneath the stationary section lines. Rasterize
         // just those lines at the actual display resolution during the reveal.
         if(occludeSections)drawSections(painter);
@@ -4588,6 +4795,11 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             drawSections(painter);
         }
         painter.restore();
+        if(!final&&measureDragPaint){
+            dragPaintTimings.insert("reused_section_layers",reusedSectionLayers);
+            dragPaintTimings.insert("rasterized_section_layers",paintedSectionLayers);
+            dragPaintTimings.insert("occluded_sections",occludeSections);
+        }
         markDraw("view_overlay_and_sections_ms");
         // Paint comparison geometry above the straight control cage, below its handles.
         QVector<QPainterPath> beforePaths,afterPaths;
@@ -5048,7 +5260,7 @@ void HullView::paintEvent(QPaintEvent*) {
         painter.setPen(QColor(215,222,228));painter.setBrush(Qt::NoBrush);
         painter.drawRect(rect().adjusted(0,0,-1,-1));
     };
-    if((state_->dividerDragging||panning)&&frame.source.lock()==state_->snapshot&&
+    if((state_->dividerDragging||panning)&&state_->display&&frame.source.lock()==state_->snapshot&&
        frame.display.lock()==state_->display&&!frame.pixels.isNull()&&
        frame.pixels.devicePixelRatio()==dpr){
         const double ratio=state_->scale/frame.scale;
@@ -5056,8 +5268,7 @@ void HullView::paintEvent(QPaintEvent*) {
         const QRectF target(start,QSizeF(frame.pixels.size())*(ratio/dpr));
         // If a panned or zoomed view exposes hull outside the retained frame,
         // paint the new viewport instead of showing a clipped mesh.
-        const auto visibleHull=(state_->inspection==State::Inspection::Faces||state_->denseSurface()||state_->denseCreases())
-            ? state_->projectedMeshBounds().adjusted(-8,-8,8,8).intersected(QRectF(rect())) : QRectF();
+        const auto visibleHull=state_->projectedMeshBounds().adjusted(-8,-8,8,8).intersected(QRectF(rect()));
         if(visibleHull.isEmpty() || target.contains(visibleHull)){
             painter.fillRect(rect(),state_->canvasColor(state_->reviewPalette()));
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -5065,6 +5276,7 @@ void HullView::paintEvent(QPaintEvent*) {
             drawFrameChrome();
             state_->placeEdgeLegendButtons();
             if(panning)++state_->panFrameReuses;
+            if(state_->dividerDragging)++state_->dividerFrameReuses;
             state_->entrance.endFrame();
             lastPaintMs=timer.nsecsElapsed()/1e6;++paintCount;
             return;

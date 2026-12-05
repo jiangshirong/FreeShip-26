@@ -139,7 +139,7 @@ void buttons(QDialog& dialog,QVBoxLayout* layout){
 }
 }
 
-void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks){
+void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks,QMenu* lightTools){
     auto add=[this](QMenu* menu,const QString& title,const QString& icon,const QString& op,const QString& kind={},int count=0){
         auto* a=new QAction(studioIcon(icon),title,this);a->setProperty("operation",op);a->setProperty("selection_kind",kind);a->setProperty("minimum_selection",count);
         const QStringList direct{"collapse_points","collapse_edges","connect_points","split_edges","flip_faces","assemble_faces","auto_group_layers","clear_constraints","unlock_all","clear_selection","select_leaks","select_points_without_faces","select_negative_faces"};
@@ -202,16 +202,16 @@ void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu
     add(edge,uiText("控制曲线名称…"),"NewCurve","rename_control","curve",1);
     face->addSeparator();add(face,uiText("翻转所选面的朝向"),"InvertFace","flip_faces","face",1);
     add(face,uiText("添加网格面板…"),"Grid","grid_panel");add(face,uiText("添加圆柱…"),"Face","cylinder");
-    toolsMenu_->setProperty("studio_menu_has_help",true);
-    auto* autoGroup=add(toolsMenu_,uiText("按折痕自动分组"),"LayerAutoGroup","auto_group_layers");
+    lightTools->setProperty("studio_menu_has_help",true);
+    auto* autoGroup=add(lightTools,uiText("按折痕自动分组"),"LayerAutoGroup","auto_group_layers");
     bindUiText(autoGroup,"text","按折痕自动分组");
     bindUiText(autoGroup,"studio_menu_help","以折痕为界，将各图层的面分片，每片归入一个图层。");
-    auto* assemble=add(toolsMenu_,uiText("按曲面片分图层"),"Face","assemble_faces");
+    auto* assemble=add(lightTools,uiText("按曲面片分图层"),"Face","assemble_faces");
     bindUiText(assemble,"text","按曲面片分图层");
     bindUiText(assemble,"studio_menu_help","在整个模型内，把能排成行列的相邻四边面按片分层。");
-    auto* appendage=add(toolsMenu_,uiText("龙骨和舵向导…"),"Face","appendage");
+    auto* appendage=add(lightTools,uiText("龙骨和舵向导…"),"Face","appendage");
     bindUiText(appendage,"text","龙骨和舵向导…");
-    auto* lackenby=add(toolsMenu_,uiText("Lackenby 船型变换…"),"Transform","lackenby");
+    auto* lackenby=add(lightTools,uiText("Lackenby 船型变换…"),"Transform","lackenby");
     bindUiText(lackenby,"text","Lackenby 船型变换…");
     add(view,uiText("导入参考曲线…"),"OpenFile","add_markers");
     add(view,uiText("删除全部参考曲线…"),"DeleteSelected","delete_markers");

@@ -3,6 +3,7 @@
 // and FreeSubdivisionLayer. The bounded equilibrium solver follows the 2026
 // HydrostaticsEngine adapter, not the original unchecked Balance routine.
 #include "hydrostatics.h"
+#include "legacy_stability.h"
 #include "core/layer_scope.h"
 #include "core/loading_cases.h"
 #include "geometry_input.h"
@@ -29,6 +30,53 @@ namespace {
 using namespace native_geometry;
 constexpr double Pi=3.1415926535897932384626433832795;
 double radians(double degrees) { return degrees*(Pi/180); }
+QJsonArray summarizeRightingArms(const QJsonArray& rows) {
+    using Sample = std::pair<double,double>;
+    std::map<std::pair<QString,double>,std::vector<Sample>> cases;
+    for(const auto& entry:rows){
+        const auto row=entry.toObject();
+        if(row["heel"].toDouble()<0)continue;
+        cases[{row["case_name"].toString(),row["target_displacement"].toDouble()}]
+            .emplace_back(row["heel"].toDouble(),row["gz"].toDouble(std::numeric_limits<double>::quiet_NaN()));
+    }
+    QJsonArray summaries;
+    for(const auto& [condition,samples]:cases){
+        QJsonObject summary{{"case_name",condition.first},{"target_displacement",condition.second}};
+        auto peak=samples.end();
+        for(auto i=samples.begin();i!=samples.end();++i)
+            if(std::isfinite(i->second)&&(peak==samples.end()||i->second>peak->second))peak=i;
+        if(peak==samples.end())continue;
+        summary["sampled_max_gz"]=peak->second;
+        summary["sampled_max_gz_heel"]=peak->first;
+        for(auto i=peak;std::next(i)!=samples.end();++i){
+            const auto [a,ga]=*i;
+            const auto [b,gb]=*std::next(i);
+            if(!std::isfinite(gb))break;
+            if(ga>0&&gb<=0){
+                summary["vanishing_angle"]=a+(b-a)*ga/(ga-gb);
+                break;
+            }
+        }
+        const auto band=[&](double lower,double upper,const char* key){
+            double area=0,covered=lower;
+            for(size_t i=1;i<samples.size()&&covered<upper;++i){
+                const auto [a,ga]=samples[i-1];
+                const auto [b,gb]=samples[i];
+                if(b<=covered||a>=upper)continue;
+                if(a>covered||!std::isfinite(ga)||!std::isfinite(gb))return;
+                const double end=std::min(b,upper);
+                const auto arm=[&](double x){return ga+(gb-ga)*((x-a)/(b-a));};
+                area+=.5*(arm(covered)+arm(end))*radians(end-covered);
+                covered=end;
+                if(upper==30&&covered==upper)summary["gz_at_30"]=arm(upper);
+            }
+            if(covered==upper)summary[key]=area;
+        };
+        band(0,30,"gz_area_0_30");band(0,40,"gz_area_0_40");band(30,40,"gz_area_30_40");
+        summaries.append(summary);
+    }
+    return summaries;
+}
 [[noreturn]] void bad(const char *message) { throw std::runtime_error(message); }
 struct FloatLimit:std::runtime_error { using std::runtime_error::runtime_error; };
 struct MassConvergence:std::runtime_error { using std::runtime_error::runtime_error; };
@@ -500,7 +548,11 @@ struct Hydrostatics::Impl {
             if(shell.symmetric&&input.layers[deck[a]?a:b].symmetric)
                 minHeight=std::min({minHeight,height({p.x,-p.y,p.z}),height({q.x,-q.y,q.z})});
         }
-        if(std::isfinite(minHeight))result["deck_edge_min_height"]=minHeight;
+        if(std::isfinite(minHeight)){
+            result["deck_edge_min_height"]=minHeight;
+            const double hullLength=double(maximum.x)-minimum.x;
+            if(hullLength>0)result["deck_edge_min_height_percent_loa"]=100*minHeight/hullLength;
+        }
         return result;
     }
 
@@ -738,7 +790,7 @@ struct Hydrostatics::Impl {
         if(areas.back()>areas[areas.size()-2])refine(positions[positions.size()-2],positions.back());
         return best;
     }
-    std::pair<float,Vec3> gravity() const {
+    std::pair<float,Vec3> gravity(float& surfaceArea) const {
         float total=0;Vec3 center{};
         for(size_t l=0;l<input.layers.size();++l) {
             float sum=0;Vec3 cog{};
@@ -752,6 +804,7 @@ struct Hydrostatics::Impl {
             }
             if(sum!=0) {
                 cog.x/=sum;cog.y/=sum;cog.z/=sum;if(input.layers[l].symmetric) {sum*=2;cog.y=0;}
+                surfaceArea+=sum;
                 float weight=sum*input.layers[l].thickness*input.layers[l].materialDensity;
                 weight/=settings.geometry.imperial?(12*2240):1000;cog.z-=minimum.z;
                 total+=weight;center.x+=weight*cog.x;center.y+=weight*cog.y;center.z+=weight*cog.z;
@@ -798,7 +851,8 @@ struct Hydrostatics::Impl {
         std::vector<float> sectionAreas;for(const auto &station:settings.stations)sectionAreas.push_back(area(Section::Station,station,plane,job).value);
         QJsonArray sac;for(size_t i=0;i<sectionAreas.size();++i)sac.append(QJsonArray{-settings.stations[i].coefficients()[3],finite(sectionAreas[i])});
         auto lateral=projectedArea(plane,false,job);lateral.cog.z-=minimum.z;
-        auto weight=gravity();
+        float surfaceArea=0;
+        auto weight=gravity(surfaceArea);
         auto bulb=area(Section::Station,Plane(1,0,0,-s.length),plane,job);bulb.cog.z-=minimum.z;
         QJsonObject out{{"status","ok"},{"buoyancy",json(v.buoyancy)},{"plane",json(plane)},{"keel_z",keel},{"draft",draft},{"heel",heel},{"trim",trim},
             {"absolute_draft",v.draft},{"volume",v.value},{"displacement",v.mass},{"lwl",lwl},{"bwl",bwl},{"wetted_area",v.wetted},
@@ -807,7 +861,7 @@ struct Hydrostatics::Impl {
             {"wl_min",json(v.wlMin)},{"wl_max",json(v.wlMax)},{"sub_min",json(v.subMin)},{"sub_max",json(v.subMax)},{"model_min",json(minimum)},
             {"entrance_angle",entranceAngle},{"bulb_area",bulb.value},{"bulb_cog",json(bulb.cog)},
             {"kmt",v.buoyancy.z+wl.ix/v.value},{"kml",v.buoyancy.z+std::abs(wl.iy)/v.value},{"lateral_area",lateral.value},{"lateral_cog",json(lateral.cog)},
-            {"weight",weight.first},{"weight_cog",json(weight.second)},{"sectional_areas",sac}};
+            {"weight",weight.first},{"weight_cog",json(weight.second)},{"total_surface_area",surfaceArea},{"sectional_areas",sac}};
         for(auto it=out.begin();it!=out.end();++it)if(it.value().isDouble())finite(it.value().toDouble());
         out["area_method"]="oriented-mesh-sections";
         out["lateral_method"]="clipped-mesh-projection-union";
@@ -1263,6 +1317,33 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
     const auto criteriaValue=named?book.value("criteria"):request.value("gz_criteria");
     const auto criteria=criteriaValue.toArray();
     const double lengthUnit=s.imperial?.3048:1.,massUnit=s.imperial?1.0160469088:1.;
+    const auto legacyValue=[&](const char* key,double max,double fallback=0.){
+        return request.contains(key)?number(request,key,0,max):fallback;
+    };
+    const double selectedRule=mode=="cross"?legacyValue("legacy_rule",4):0;
+    if(selectedRule!=std::floor(selectedRule))bad("稳性规则无效。");
+    legacyStability::Condition legacy;
+    legacy.rule=int(selectedRule);
+    if(legacy.rule){
+        const double region=legacyValue("legacy_region",5);
+        if(region!=std::floor(region))bad("航区无效。");
+        legacy.region=int(region);
+        legacy.bilgeKeel=legacyValue("legacy_bilge_keel_area",1e9)*lengthUnit*lengthUnit;
+        legacy.skeg=legacyValue("legacy_skeg_area",1e9)*lengthUnit*lengthUnit;
+        legacy.windArea=legacyValue("legacy_wind_area",1e9)*lengthUnit*lengthUnit;
+        legacy.windHeight=legacyValue("legacy_wind_height",1e6)*lengthUnit;
+        legacy.gmReduction=legacyValue("legacy_gm_reduction",1e6)*lengthUnit;
+        legacy.deckAngle=legacyValue("legacy_deck_angle",180,90);
+        if(legacy.deckAngle==0)legacy.deckAngle=90;
+        if(legacyStability::usesWeatherAreas(legacy.rule)){
+            const double angle=legacyValue("legacy_downflooding_angle",180,-1);
+            if(angle>=0)legacy.downfloodingAngle=angle;
+        }
+        legacy.length=s.length*lengthUnit;
+        legacy.beam=s.beam*lengthUnit;
+        legacy.draft=s.draft*lengthUnit;
+        legacy.density=s.imperial?s.density*.00045359237/std::pow(.3048,3):s.density;
+    }
     if(mode=="single") {drafts={number(request,"draft",0,1e6)};heel=number(request,"heel",-85,85);}
     else if(mode=="table") {
         double start=number(request,"start",0,1e6),end=number(request,"end",start,1e6),step=number(request,"step",1e-6,1e6);
@@ -1277,7 +1358,9 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
             if(!criteriaValue.isUndefined()&&!criteriaValue.isArray())bad("无效的 GZ 衡准。");
             loading::validateCriteria(criteria);
         }
-        if(named||!criteria.isEmpty()){
+        if(legacy.rule)angles.insert(angles.end(),legacyStability::requiredAngles.begin(),legacyStability::requiredAngles.end());
+        if(legacy.downfloodingAngle&&*legacy.downfloodingAngle<50)angles.push_back(*legacy.downfloodingAngle);
+        if(named||!criteria.isEmpty()||legacy.rule){
             for(auto v:criteria)angles.push_back(v.toArray()[0].toDouble());
             std::sort(angles.begin(),angles.end());angles.erase(std::unique(angles.begin(),angles.end()),angles.end());
         }
@@ -1288,12 +1371,54 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
     }
     Job job(cancelFile,mode!="cross");job.check();QJsonObject inputs;
     for(const char *key:{"mode","report","model_name","draft","heel","trim","start","end","step","angles","displacements","lcg","tcg","vcg","free_trim","use_loading_book","loading_book","gz_criteria"})if(request.contains(key))inputs[key]=request[key];
+    if(mode=="cross")for(auto key:legacyStability::fields)if(request.contains(key))inputs[key]=request[key];
     QJsonObject out{{"schema",1},{"engine","cpp-hydrostatics"},{"mode",mode},{"keel_z",h.keel},{"units",s.imperial?"imperial":"metric"},
         {"water_density",s.density},{"appendage_coefficient",s.appendage},{"inputs",inputs},{"cancelled",false}};
     QJsonArray rows;double primaryMs=0,auxiliaryMs=0;
     const int total=mode=="cross"?int(angles.size()*masses.size()):int(drafts.size());
     const QByteArray crossKey=mode=="cross"?QJsonDocument(named?QJsonObject{{"inputs",inputs},{"perpendiculars",h.principalDimensions}}:inputs).toJson(QJsonDocument::Compact):QByteArray{};
     const auto draftKey=mode=="table"?QJsonDocument(inputs).toJson(QJsonDocument::Compact):QByteArray{};
+    const auto finishCross=[&]{
+        out["gz_summary"]=summarizeRightingArms(rows);
+        if(!legacy.rule)return;
+        if((legacy.windArea==0||legacy.windHeight==0)&&s.draft>0){
+            try {
+                const auto wind=h.aboveWaterGeometry(s.draft,0,0,job);
+                if(legacy.windArea==0)legacy.windArea=wind["wind_projection_area"].toDouble()*lengthUnit*lengthUnit;
+                if(legacy.windHeight==0)legacy.windHeight=wind["wind_centroid_height"].toDouble()*lengthUnit;
+            }catch(const Cancelled&){throw;}catch(const std::exception&){}
+        }
+        struct Case {
+            legacyStability::Curve curve;
+            QJsonObject upright;
+            bool discontinuous=false;
+        };
+        std::map<std::pair<QString,double>,Case> cases;
+        for(const auto& value:rows){
+            const auto row=value.toObject();
+            const double angle=row["heel"].toDouble();
+            if(angle<0)continue;
+            auto& entry=cases[{row["case_name"].toString(),row["target_displacement"].toDouble()}];
+            if(row["status"]!="ok"||!row["gz"].isDouble()){entry.discontinuous=true;continue;}
+            if(entry.discontinuous)continue;
+            if(angle==0)entry.upright=row;
+            entry.curve.emplace_back(angle,row["gz"].toDouble()*lengthUnit);
+        }
+        QJsonArray checks;
+        for(const auto& [key,entry]:cases){
+            job.check();
+            auto condition=legacy;
+            condition.displacement=key.second*massUnit;
+            condition.kg=(entry.upright["vcg"].toDouble(cg.z)-h.keel)*lengthUnit;
+            const double tcg=entry.upright["tcg"].toDouble(cg.y);
+            condition.symmetric=!h.asymmetric&&std::abs(tcg*lengthUnit)<1e-5;
+            auto result=legacyStability::evaluate(condition,entry.curve);
+            result["case_name"]=key.first;
+            result["target_displacement"]=key.second;
+            checks.append(result);
+        }
+        out["legacy_stability"]=checks;
+    };
     if(progress)progress(0,total);
     if(mode=="cross") {
         const auto cached=h.crossResults.find(crossKey);
@@ -1304,6 +1429,7 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
     }else if(mode=="table"&&draftKey==h.draftTableKey)rows=h.draftTable;
     if(!rows.isEmpty()){
         job.check();
+        if(mode=="cross")finishCross();
         out["rows"]=rows;out["elapsed_ms"]=double(job.clock.elapsed());out["mesh_build_ms"]=h.buildMs;
         out["volume_evaluations"]=0;out["section_evaluations"]=0;out["cache_hits"]=rows.size();out["result_cache_hit"]=true;
         out["auxiliary_area_evaluations"]=0;out["auxiliary_family_ms"]=QJsonObject{};
@@ -1350,8 +1476,86 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
                 // Compute this once for the design report, not for draft series,
                 // resistance jobs, or other consumers of the basic hydro row.
                 if(mode=="single"&&request["include_auxiliary"].toBool()&&row["status"]=="ok"){
+                    const auto values=[&](const char* key){return row.value(key).toArray();};
+                    const auto buoyancy=values("buoyancy");
+                    const auto wlMin=values("wl_min");
+                    const auto subMin=values("sub_min"),subMax=values("sub_max");
+                    const auto lateral=values("lateral_cog"),bulb=values("bulb_cog");
+                    const double waterlineLength=row["lwl"].toDouble();
+                    if(waterlineLength>0)
+                        row["lcb_percent"]=100*((buoyancy.at(0).toDouble()-wlMin.at(0).toDouble())/waterlineLength-.5);
+                    row["bmt"]=row["kmt"].toDouble()-buoyancy.at(2).toDouble();
+                    row["bml"]=row["kml"].toDouble()-buoyancy.at(2).toDouble();
+                    row["submerged_length"]=subMax.at(0).toDouble()-subMin.at(0).toDouble();
+                    row["submerged_beam"]=subMax.at(1).toDouble()-subMin.at(1).toDouble();
+                    if(row["lateral_area"].toDouble()>0){
+                        row["lateral_centroid_x"]=lateral.at(0);
+                        row["lateral_centroid_z"]=lateral.at(2).toDouble()+h.minimum.z;
+                    }
+                    const double bulbArea=row["bulb_area"].toDouble(),midshipArea=row["midship_area"].toDouble();
+                    if(bulbArea>0){
+                        row["bulb_section_x"]=bulb.at(0);
+                        row["bulb_centroid_z"]=bulb.at(2);
+                        if(midshipArea>0)row["bulb_section_coefficient"]=bulbArea/midshipArea;
+                    }
+                    const double shellWeight=row["weight"].toDouble(),displacement=row["displacement"].toDouble();
+                    const double waterplaneArea=row["waterplane_area"].toDouble();
+                    const double waterDensity=s.density/(s.imperial?2240.:1.);
+                    if(heel==0&&trim==0&&shellWeight>0&&displacement>0&&waterplaneArea>0&&waterDensity>0){
+                        const double draftChange=(shellWeight-displacement)/(waterplaneArea*waterDensity);
+                        row["shell_draft_change"]=draftChange;
+                        if(draft+draftChange>=0)row["shell_estimated_draft"]=draft+draftChange;
+                        if(std::abs(shellWeight/displacement-1)<.1){
+                            const auto gravity=values("weight_cog");
+                            const double gmt=row["kmt"].toDouble()-gravity.at(2).toDouble();
+                            const double gml=row["kml"].toDouble()-gravity.at(2).toDouble();
+                            row["shell_gmt"]=gmt;
+                            row["shell_gml"]=gml;
+                            if(gmt>1e-8)
+                                row["shell_estimated_heel"]=(gravity.at(1).toDouble()-buoyancy.at(1).toDouble())/gmt*180/Pi;
+                            if(gml>1e-8)
+                                row["shell_estimated_trim_angle"]=(buoyancy.at(0).toDouble()-gravity.at(0).toDouble())/gml*180/Pi;
+                        }
+                    }
+                    if(shellWeight>0&&std::abs(buoyancy.at(1).toDouble())*lengthUnit>.01){
+                        const auto gravity=values("weight_cog");
+                        const Rotation rotation(float(heel),float(trim),s.length,h.keel);
+                        const auto projected=rotation({float(gravity.at(0).toDouble()),float(gravity.at(1).toDouble()),
+                            float(gravity.at(2).toDouble()+h.minimum.z)});
+                        const double longitudinal=buoyancy.at(0).toDouble()-projected.x;
+                        row["shell_transverse_form_lever"]=buoyancy.at(1);
+                        row["shell_transverse_righting_lever"]=buoyancy.at(1).toDouble()-projected.y;
+                        row["shell_longitudinal_form_lever"]=buoyancy.at(0);
+                        row["shell_longitudinal_righting_lever"]=longitudinal;
+                        row["shell_longitudinal_moment"]=longitudinal*lengthUnit*displacement*massUnit*9.807;
+                        const double gml=row["kml"].toDouble()-projected.z;
+                        if(gml>0)row["shell_trim_increment"]=longitudinal/gml/radians(1.);
+                    }
+                    double port,starboard,leak;
+                    h.projectedBounds({0,1,0},port,starboard,leak,job);
+                    out["design_dimensions"]=QJsonObject{{"length",s.length},{"beam",s.beam},
+                        {"overall_length",h.maximum.x-h.minimum.x},{"overall_beam",starboard-port}};
                     try {
-                        const auto geometry=h.aboveWaterGeometry(float(draft),float(heel),float(trim),job);
+                        auto geometry=h.aboveWaterGeometry(float(draft),float(heel),float(trim),job);
+                        if(!geometry.isEmpty()&&std::abs(draft-s.draft)<1e-6&&heel==0&&trim==0&&waterlineLength>0){
+                            const auto& control=h.surface.level(0);
+                            double lowest=std::numeric_limits<double>::infinity();
+                            const double hullLength=h.maximum.x-h.minimum.x;
+                            for(const auto& edge:control.edges){
+                                if(edge.faces.size()!=1)continue;
+                                for(auto index:edge.points){
+                                    const auto point=control.points[index].position;
+                                    if(std::abs(point.y)>1e-4)lowest=std::min(lowest,double(point.z));
+                                }
+                            }
+                            if(std::isfinite(lowest)&&hullLength>0){
+                                const double height=lowest-h.minimum.z-draft;
+                                geometry["legacy_opening_height"]=height;
+                                geometry["legacy_opening_height_percent"]=100*height/hullLength;
+                                geometry["legacy_stability_estimate"]=
+                                    (row["bwl"].toDouble()+2*height)/waterlineLength+10*draft*lengthUnit;
+                            }
+                        }
                         if(!geometry.isEmpty())row["above_water_geometry"]=geometry;
                     } catch(const Cancelled&){throw;} catch(const std::exception&) {
                         // Optional geometry cannot invalidate a completed hydro result.
@@ -1389,6 +1593,7 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
         }
     }
     out["result_cache_hit"]=false;
+    if(mode=="cross"&&!out["cancelled"].toBool())finishCross();
     out["rows"]=rows;out["elapsed_ms"]=double(job.clock.elapsed());out["mesh_build_ms"]=h.buildMs;
     out["volume_evaluations"]=job.evaluations;out["section_evaluations"]=job.sections;
     out["cache_hits"]=job.cacheHits;out["auxiliary_area_evaluations"]=job.areaEvaluations;

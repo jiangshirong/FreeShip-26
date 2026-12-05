@@ -179,9 +179,12 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
         for(auto x:xs){auto curves=index.intersect(ng::Plane(1,0,0,-x)).curves;out<<n(x*scale);for(auto z:zs){out<<',';auto ys=breadths(curves,z);for(size_t i=0;i<ys.size();++i){if(i)out<<';';out<<n(ys[i]*scale);++points;}}out<<'\n';}stations=xs.size();
     }else if(format=="michlet"||format=="addmass"){
         if(units!="m")bad("该计算输入文件必须使用米。");if(!m.particularsSet||m.draft<=0)bad("请先填写有效的主尺度和设计吃水。");
-        const QString mode=o.contains("hull_mode")?o["hull_mode"].toString():QString("monohull");
+        const bool addedMass=format=="addmass";
+        const bool extractDemihull=addedMass&&o["demihull_mode"].toInt()==1;
+        const QString mode=extractDemihull?QString("catamaran"):
+            o.contains("hull_mode")?o["hull_mode"].toString():QString("monohull");
         if(mode!="monohull"&&mode!="duplicate"&&mode!="catamaran")bad("未知船体布置方式。");
-        if(format=="addmass"&&mode!="monohull")bad("AddMass 的此文件协议只包含一份型值表，不能输出双体布置。");
+        if(addedMass&&mode!="monohull"&&!extractDemihull)bad("AddMass 的此文件协议只包含一份型值表，不能输出双体布置。");
         const int hulls=mode=="monohull"?1:2;
         const double separation=hulls==2?option(o,"separation",0,1e-6,1e9):0;
         const double centre=mode=="catamaran"?double(float(.5*separation/metres)):0;
@@ -199,7 +202,9 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
         std::vector<std::vector<double>> offsets;for(int i=0;i<nx;++i){float x=float(xmax-double(i)*(xmax-xmin)/(nx-1));auto curves=index.intersect(ng::Plane(1,0,0,-x),{true}).curves;std::vector<double> row;
             for(int j=0;j<nz;++j){float z=float(bottom+double(j)*draft/(nz-1));auto ys=breadths(curves,z);double y=0;for(auto value:ys){if(value<-1e-6)bad("断面曲线越过中心线。");if(mode=="catamaran")value=std::abs(value-centre);if(j>0&&value>1e-6&&y>1e-6&&std::abs(y-value)>1e-6*std::max({1.,value,centre}))bad("水线与横剖面有多个正半宽交点，不能用单值型值表表示。");y=std::max(y,value);}row.push_back(y*metres);}offsets.push_back(std::move(row));}
         const double length=(xmax-xmin)*metres,T=draft*metres,V=std::abs(volume)*metres*metres*metres/(mode=="catamaran"?2:1);
-        const double density=(input.imperial?m.waterDensity/(1000*.3048*.3048*.3048/.45359237):m.waterDensity)*1000;
+        const double projectDensity=(input.imperial?m.waterDensity/(1000*.3048*.3048*.3048/.45359237):m.waterDensity)*1000;
+        const double density=addedMass?option(o,"water_density_kg_m3",projectDensity,.001,5000):projectDensity;
+        if(addedMass)diagnostics["water_density_kg_m3"]=density;
         const double depth=option(o,"depth",10000,T,10000);auto field=[&](const QString& label,const QString& value){out<<"# "<<label<<'\n'<<value<<'\n';};
         auto rows=[&](QChar separator){for(const auto& row:offsets){for(size_t j=0;j<row.size();++j){if(j)out<<separator;out<<n(row[j]);}out<<'\n';}};
         QJsonObject waveDefaults;
@@ -236,14 +241,15 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
             out<<n(density)<<' '<<n(panels)<<' '<<n(option(o,"area_percent",100,10,100))<<' '<<n(option(o,"accuracy",.2,1e-6,1))<<' '<<n(panelType)<<' '<<n(depth)<<' '<<n(option(o,"drift",0,-90,90))<<' '<<n(option(o,"velocity_knots",10,0,30))<<' '<<n(option(o,"omega",0,-30,30))<<' '<<n(objectType)<<'\n';
             out<<"0 0 0 0 0 0 0 0 0 0\n"<<n(length)<<' '<<n(T)<<'\n'<<nx<<" 1. 0.\n"<<nz<<'\n';rows(' ');out<<"\\*\n";
         }
-        points=nx*nz*hulls;stations=nx;diagnostics["hulls"]=hulls;diagnostics["hull_mode"]=mode;diagnostics["separation_m"]=separation;diagnostics["demihull_centre_model_m"]=centre*metres;diagnostics["total_volume_m3"]=V*hulls;
+        const int outputHulls=extractDemihull?1:hulls;
+        points=nx*nz*outputHulls;stations=nx;diagnostics["hulls"]=outputHulls;diagnostics["hull_mode"]=mode;diagnostics["separation_m"]=separation;diagnostics["demihull_centre_model_m"]=centre*metres;diagnostics["total_volume_m3"]=V*outputHulls;
         diagnostics["length_m"]=length;diagnostics["draft_m"]=T;diagnostics["volume_m3"]=V;diagnostics["x_min_m"]=xmin*metres;diagnostics["x_max_m"]=xmax*metres;diagnostics["waterline_z_m"]=wl*metres;diagnostics["scope"]="symmetric hulls; volume_m3 is per hull; external solver not executed";
         if(preview){
             QJsonArray table;for(const auto& row:offsets){QJsonArray values;for(double value:row)values.append(value);table.append(values);}
             // Publish the very values serialized above, not a second sampling
             // or a drawing of the original control net. Rows remain bow first.
             *preview={{"format","FreeShipOffsetPreview"},{"version",1},{"document_id",m.documentId},{"revision",qint64(m.revision)},
-                {"stations",nx},{"waterlines",nz},{"hulls",hulls},{"hull_mode",mode},{"separation_m",separation},
+                {"stations",nx},{"waterlines",nz},{"hulls",outputHulls},{"hull_mode",mode},{"separation_m",extractDemihull?0:separation},
                 {"length_m",length},{"draft_m",T},{"half_breadths_m",table}};
             if (!waveDefaults.isEmpty()) preview->insert("automatic_wave_bounds", waveDefaults);
         }

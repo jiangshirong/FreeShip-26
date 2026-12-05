@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "station_template_dialog.h"
 #include "length_presentation.h"
+#include "modeling_length_unit.h"
 #include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
@@ -17,6 +18,7 @@
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -79,7 +81,7 @@ public:
     QTableWidgetItem* clone()const override{return new StationCoordinateItem(*this);}
 };
 
-struct TaskResult { QList<frames::Station> sheets; QString error; QHash<int,QString> stationWarnings; };
+struct TaskResult { QList<frames::Station> sheets; QString error; QHash<int,QString> stationWarnings; QString savedPath; };
 template<typename Work,typename Done>
 void background(QObject* owner,Work work,Done done) {
     auto promise=std::make_shared<QPromise<TaskResult>>();
@@ -374,7 +376,8 @@ private:
 
 StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnapshot> model,QString inputPath,
                 QString fileBase,const QSet<int>& selected,QWidget* parent)
-    :QDialog(parent),model_(std::move(model)),inputPath_(std::move(inputPath)),fileBase_(std::move(fileBase)) {
+    :QDialog(parent),model_(std::move(model)),inputPath_(std::move(inputPath)),fileBase_(std::move(fileBase)),
+     projectUnits_(model_->units) {
     setObjectName("StationTemplates");
     setWindowTitle(uiText("导出横剖面图"));setStudioWindowIcon(this,"Sections");
     resize(790,530);
@@ -387,10 +390,6 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     layer_=new QComboBox;layer_->setObjectName("FrameLayer");addUiItem(layer_,"参与剖切的图层",-1);
     for(int i=0;i<model_->layers.size();++i) layer_->addItem(model_->layers[i].name,i);
     settings->addWidget(layer_,1);
-    const auto nativeLength=lengthPresentation::nativeUnit(model_->units=="imperial");
-    auto* lengthLabel=new QLabel;bindUiText(lengthLabel,"text","长度单位");
-    auto* lengthUnit=lengthPresentation::selector(this,nativeLength,"FrameStationLengthUnit");
-    lengthLabel->setBuddy(lengthUnit);settings->addWidget(lengthLabel);settings->addWidget(lengthUnit);
     auto* thicknessLabel=new QLabel(uiText("外板厚度 (mm)"));settings->addWidget(thicknessLabel);
     thickness_=new QDoubleSpinBox;thickness_->setObjectName("FrameThickness");
     thickness_->setRange(.01,1000);thickness_->setDecimals(2);thickness_->setValue(6);thickness_->setKeyboardTracking(false);
@@ -414,10 +413,7 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     stations_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     stations_->setItemDelegateForColumn(2,new SolveStatusDelegate(stations_));
     stations_->verticalHeader()->hide();
-    const auto stationHeaders=[this,lengthUnit]{
-        stations_->setHorizontalHeaderLabels({uiText("站"),QStringLiteral("X (%1)").arg(lengthUnit->currentData().toString()),uiText("状态")});
-    };
-    stationHeaders();bindUiRefresh(stations_,stationHeaders);
+    bindUiRefresh(stations_,[this]{refreshLengthUnit();});
     applyStudioScrollbars(stations_);middle->addWidget(stations_);
     int first=-1;
     QList<const fs::Section*> modelStations;
@@ -432,15 +428,14 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
         const bool checked=selected.isEmpty()||selected.contains(s.index);
         item->setCheckState(checked?Qt::Checked:Qt::Unchecked);
         stations_->setItem(row,0,item);
-        auto* position=new QTableWidgetItem(QString::number(s.distance,'f',3));
+        auto* position=new QTableWidgetItem;
         position->setData(Qt::UserRole,s.distance);
-        position->setData(spreadsheet::ValueRole,s.distance);
         position->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
         stations_->setItem(row,1,position);
         stations_->setItem(row,2,new QTableWidgetItem);
         if(checked && first<0) first=row;
     }
-    stations_->resizeColumnsToContents();
+    refreshLengthUnit();
     // The shared table fitter measures text separately from the native checkbox.
     QStyleOptionViewItem stationCell;
     stationCell.initFrom(stations_);stationCell.widget=stations_;
@@ -471,22 +466,10 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     createStationTable(kit_,QStringLiteral("Kit"),modelStations);
     middle->addWidget(mould_.panel);
     middle->addWidget(kit_.panel);
-    connect(lengthUnit,&QComboBox::currentIndexChanged,this,[this,lengthUnit,nativeLength,stationHeaders]{
-        const QSignalBlocker block(stations_);
-        stationHeaders();
-        const double scale=lengthPresentation::scale(nativeLength,lengthPresentation::inMillimetres(lengthUnit));
-        for(int row=0;row<stations_->rowCount();++row){
-            auto* item=stations_->item(row,1);
-            const double display=item->data(Qt::UserRole).toDouble()*scale;
-            item->setText(QString::number(display,'f',3));
-            item->setData(spreadsheet::ValueRole,display);
-        }
-        stations_->resizeColumnsToContents();
-    });
-    auto updateType=[this,thicknessLabel,lengthLabel,lengthUnit]{
+    auto updateType=[this,thicknessLabel]{
         const int mode=type_->currentIndex();
         const bool kit=mode==2;
-        stations_->setVisible(mode==0);lengthLabel->setVisible(mode==0);lengthUnit->setVisible(mode==0);
+        stations_->setVisible(mode==0);
         mould_.panel->setVisible(mode==1);
         kit_.panel->setVisible(kit);
         kitSettings_->setVisible(kit);
@@ -498,13 +481,16 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     message_=new StationStatus(this);actions->addWidget(message_,1);
     pdf_=new QPushButton;
     dxf_=new QPushButton;
+    separateDxf_=new QPushButton;
+    separateDxf_->setObjectName("FrameSeparateDxf");
     pdf_->setObjectName("FramePdf");dxf_->setObjectName("FrameDxf");
     const auto refreshFormats=[this]{
         setStudioFormatButton(pdf_,"PDF",uiText("导出 ")+QStringLiteral("PDF"));
         setStudioFormatButton(dxf_,"DXF",uiText("导出 ")+QStringLiteral("DXF"));
+        separateDxf_->setText(uiText("每站一个 DXF…"));
     };
     refreshFormats();bindUiRefresh(this,refreshFormats);
-    actions->addWidget(pdf_);actions->addWidget(dxf_);
+    actions->addWidget(pdf_);actions->addWidget(dxf_);actions->addWidget(separateDxf_);
     timer_=new QTimer(this);timer_->setSingleShot(true);
     connect(timer_,&QTimer::timeout,this,&StationTemplateDialog::generate);
     connect(stations_,&QTableWidget::itemChanged,this,[this](const QTableWidgetItem* item){if(item->column()==0)schedule();});
@@ -517,9 +503,29 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     connect(pdf_,&QPushButton::clicked,this,&StationTemplateDialog::configurePdf);
     bindUiRefresh(this,[this]{updateStationStatuses();refresh();});
     connect(dxf_,&QPushButton::clicked,this,[this]{save(false);});
+    connect(separateDxf_,&QPushButton::clicked,this,&StationTemplateDialog::saveSeparateDxf);
     schedule();
 }
 StationTemplateDialog::~StationTemplateDialog(){if(cancel_) cancel_->store(true);}
+void StationTemplateDialog::refreshLengthUnit(){
+    const QSignalBlocker block(stations_);
+    const auto unit=modelingLengthUnit(projectUnits_);
+    const auto native=lengthPresentation::nativeUnit(model_->units=="imperial");
+    const double scale=lengthPresentation::scale(native,unit.symbol);
+    stations_->setHorizontalHeaderLabels({uiText("站"),QStringLiteral("X (%1)").arg(unit.symbol),uiText("状态")});
+    for(int row=0;row<stations_->rowCount();++row){
+        auto* item=stations_->item(row,1);
+        const double display=item->data(Qt::UserRole).toDouble()*scale;
+        item->setText(QString::number(display,'f',3));
+        item->setData(spreadsheet::ValueRole,display);
+    }
+    stations_->resizeColumnsToContents();
+}
+void StationTemplateDialog::updateProjectUnits(const fs::ModelSnapshot& model){
+    if(model.documentId!=model_->documentId||model.units==projectUnits_)return;
+    projectUnits_=model.units;
+    refreshLengthUnit();
+}
 void StationTemplateDialog::createStationTable(StationTable& table,const QString& name,
                                                const QList<const fs::Section*>& stations) {
     table.panel=new QWidget;
@@ -803,7 +809,7 @@ void StationTemplateDialog::refresh(bool animate) {
     const bool valid=!pending_&&!sheets_.isEmpty()&&!hasStationWarnings&&error_.isEmpty();
     const bool ready=valid&&!writing_;
     const bool wholeFits=sheets_.size()<=frames::maximumPdfPages;
-    dxf_->setEnabled(ready);pdf_->setEnabled(ready&&wholeFits);
+    dxf_->setEnabled(ready);pdf_->setEnabled(ready&&wholeFits);separateDxf_->setEnabled(ready);
     QString status;
     bool warning=false;
     if(writing_) status=uiText("正在导出…");
@@ -852,24 +858,62 @@ void StationTemplateDialog::configurePdf() {
     const auto selectedLayout=[&]{return PdfLayout(layout.currentData().toInt());};
     const auto selectedScale=[&]{return frames::PdfScale{scale.numerator.value(),scale.denominator.value(),
         options.fit.isChecked()};};
-    const auto refreshPages=[&]{
-        const auto mode=selectedLayout();const auto ratio=selectedScale();
-        const double divisor=frames::pdfDivisor(sheets,ratio,mode);
-        scale.showFitRatio(ratio.fit,divisor);
-        const int count=frames::pdfPageCount(sheets,ratio,mode);
-        const bool fits=count<=frames::maximumPdfPages;
-        pages.setText(fits?options.locale().toString(count):uiText("超过 500 页"));
-        options.confirm()->setEnabled(fits);
-        if(!fits){options.setPageDimensions({});options.preview.clearPage();return;}
+    QList<frames::PdfPage> previewPages;
+    double divisor=1;
+    const auto showPage=[&]{
+        if(previewPages.isEmpty())return;
+        const auto page=previewPages.at(options.pageNumber.value()-1);
+        const auto mode=selectedLayout();
+        const auto ratio=selectedScale();
         const auto labels=sheetLabels(mode);
-        const bool guide=frames::firstPdfIsGuide(sheets.front(),mode,divisor);
-        const auto paper=frames::firstPdfPaper(sheets.front(),mode,divisor,ratio.fit);
-        options.setPageDimensions(paper);
+        const auto paper=frames::firstPdfPaper(sheets.at(page.station),mode,divisor,ratio.fit);
         const auto caption=ratio.fit?labels.fitScale:QStringLiteral("%1:%2").arg(ratio.numerator,0,'g',15).arg(ratio.denominator,0,'g',15);
-        options.preview.showPage(paper,1./divisor,2*int(mode)+int(guide),[&,labels,mode,caption,guide](QPainter& p,QSizeF size,double k){
-            frames::paintFirstPdfPage(p,sheets.front(),labels,mode,1./k,size,caption,guide);
+        {
+            const QSignalBlocker quiet(&options.station);
+            options.station.setCurrentIndex(page.station);
+        }
+        options.setPageDimensions(paper);
+        options.preview.showPage(paper,1./divisor,2*int(mode)+int(page.guide),[&sheets,labels,mode,caption,page](QPainter& p,QSizeF size,double k){
+            frames::paintPdfPage(p,sheets.at(page.station),labels,mode,1./k,size,caption,page);
         });
     };
+    const auto refreshPages=[&]{
+        const auto mode=selectedLayout();const auto ratio=selectedScale();
+        const int previousStation=options.station.currentIndex();
+        const int pageWithinStation=std::max(0,options.pageNumber.value()-options.station.currentData().toInt());
+        divisor=frames::pdfDivisor(sheets,ratio,mode);
+        scale.showFitRatio(ratio.fit,divisor);
+        previewPages=frames::pdfPages(sheets,mode,divisor);
+        const bool fits=!previewPages.isEmpty();
+        pages.setText(fits?options.locale().toString(previewPages.size()):uiText("超过 500 页"));
+        options.confirm()->setEnabled(fits);
+        options.setPageCount(int(previewPages.size()));
+        if(!fits){options.station.hide();options.stationSummary.hide();options.setPageDimensions({});options.preview.clearPage();return;}
+        const QSignalBlocker stationGuard(&options.station),pageGuard(&options.pageNumber);
+        options.station.clear();options.station.setAccessibleName(uiText("横剖站"));
+        for(int index=0;index<previewPages.size();++index){
+            const auto& page=previewPages.at(index);
+            if(index&&previewPages.at(index-1).station==page.station)continue;
+            const auto& sheet=sheets.at(page.station);
+            const auto name=sheet.number==0?QString(uiText("中心纵板")):
+                QStringLiteral("%1 %2").arg(uiText("站")).arg(sheet.number);
+            options.station.addItem(QString(uiText("%1 · %2 张")).arg(name).arg(page.sheets),index+1);
+        }
+        options.station.setVisible(options.station.count()>1);
+        options.stationSummary.setVisible(options.station.count()==1);
+        options.stationSummary.setText(options.station.itemText(0));
+        const int stationIndex=std::max(0,previousStation);
+        options.station.setCurrentIndex(stationIndex);
+        const int first=options.station.currentData().toInt();
+        const int next=stationIndex+1<options.station.count()?
+            options.station.itemData(stationIndex+1).toInt():options.pageNumber.maximum()+1;
+        options.pageNumber.setValue(std::min(first+pageWithinStation,next-1));
+        showPage();
+    };
+    connect(&options.pageNumber,&QSpinBox::valueChanged,&options,showPage);
+    connect(&options.station,&QComboBox::currentIndexChanged,&options,[&]{
+        options.pageNumber.setValue(options.station.currentData().toInt());showPage();
+    });
     connect(&layout,&QComboBox::currentIndexChanged,&options,refreshPages);
     connect(&options.fit,&QCheckBox::toggled,&options,refreshPages);
     connect(&scale.numerator,&QDoubleSpinBox::valueChanged,&options,refreshPages);
@@ -879,6 +923,23 @@ void StationTemplateDialog::configurePdf() {
     if(generation!=cancel_||!pdf_->isEnabled())return;
     pdfLayout_=selectedLayout();pdfScale_=selectedScale();
     save(true,pdfLayout_,pdfScale_);
+}
+void StationTemplateDialog::saveSeparateDxf() {
+    if(!separateDxf_->isEnabled()||hasPendingStudioDialog(this))return;
+    auto* picker=new QFileDialog(this,uiText("选择 DXF 输出文件夹"),QFileInfo(fileBase_).absolutePath());
+    if(testAttribute(Qt::WA_DontShowOnScreen)){
+        picker->setOption(QFileDialog::DontUseNativeDialog);picker->setAttribute(Qt::WA_DontShowOnScreen);
+    }
+    picker->setAttribute(Qt::WA_DeleteOnClose);
+    picker->setOptions(picker->options()|QFileDialog::ShowDirsOnly);
+    picker->setFileMode(QFileDialog::Directory);
+    const auto generation=cancel_;
+    connect(picker,&QDialog::accepted,this,[this,picker,generation]{
+        const auto folder=picker->selectedFiles().value(0);
+        if(!folder.isEmpty()&&generation==cancel_&&separateDxf_->isEnabled())
+            writeSelection(false,{}, {},folder,true);
+    });
+    showStudioDialog(*picker);
 }
 void StationTemplateDialog::save(bool pdf,frames::PdfLayout layout,frames::PdfScale scale) {
     if(!(pdf?pdf_:dxf_)->isEnabled()) return;
@@ -913,10 +974,11 @@ frames::SheetLabels StationTemplateDialog::sheetLabels(frames::PdfLayout layout)
                                uiText("样板切割线"),uiText("船壳外轮廓"),
                                type_->currentIndex()==2,uiText("基线"),uiText("适合单页")};
 }
-void StationTemplateDialog::writeSelection(bool pdf,frames::PdfLayout layout,frames::PdfScale scale,const QString& path) {
+void StationTemplateDialog::writeSelection(bool pdf,frames::PdfLayout layout,frames::PdfScale scale,const QString& path,
+                                           bool separate) {
     if(writing_ || path.isEmpty()) return;
     const QString suffix=pdf?"pdf":"dxf";
-    if(QFileInfo(path).suffix().compare(suffix,Qt::CaseInsensitive)!=0) {
+    if(!separate&&QFileInfo(path).suffix().compare(suffix,Qt::CaseInsensitive)!=0) {
         message_->setMessage(uiText("文件扩展名与所选导出格式不一致。"),StudioMessageRole::Warning);return;
     }
     const double t=type_->currentIndex()?thickness_->value():0;
@@ -924,14 +986,17 @@ void StationTemplateDialog::writeSelection(bool pdf,frames::PdfLayout layout,fra
     writing_=true;kitSettings_->setEnabled(false);kit_.panel->setEnabled(false);mould_.panel->setEnabled(false);type_->setEnabled(false);layer_->setEnabled(false);thickness_->setEnabled(false);cap_->setEnabled(false);stations_->setEnabled(false);
     refresh();
     auto token=cancel_;
-    background(this,[sheets=sheets_,path,labels,t,pdf,layout,scale,token](TaskResult&){
+    const auto name=QFileInfo(fileBase_).fileName();
+    background(this,[sheets=sheets_,path,name,labels,t,pdf,layout,scale,token,separate](TaskResult& result){
         if(pdf) frames::writePdf(path,sheets,labels,layout,scale,*token);
+        else if(separate)result.savedPath=frames::writeSeparateDxf(path,name,sheets,t,*token);
         else frames::writeDxf(path,sheets,t,*token);
     },[this,path](TaskResult result){
         writing_=false;kitSettings_->setEnabled(true);kit_.panel->setEnabled(true);mould_.panel->setEnabled(true);type_->setEnabled(true);layer_->setEnabled(true);thickness_->setEnabled(true);cap_->setEnabled(true);stations_->setEnabled(true);
         refresh();
         const bool ok=result.error.isEmpty();
-        message_->setMessage(ok?QString(uiText("已保存：%1")).arg(QDir::toNativeSeparators(path)):uiText(result.error),
+        const auto saved=result.savedPath.isEmpty()?path:result.savedPath;
+        message_->setMessage(ok?QString(uiText("已保存：%1")).arg(QDir::toNativeSeparators(saved)):uiText(result.error),
                              ok?StudioMessageRole::Feedback:StudioMessageRole::Warning);
     });
 }

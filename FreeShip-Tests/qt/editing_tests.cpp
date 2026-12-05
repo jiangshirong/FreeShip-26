@@ -447,6 +447,9 @@ int main(int argc,char**argv) {
                 if(!contextOnPress)context(widget,at);
             };
             key(Qt::Key_G);
+            const auto* panel=view.findChild<QWidget*>("TransformValueEditor");
+            check("move-single-point-hides-delta-panel",!panel||!panel->isVisible());
+            view.setSelectedPoints({1,4}); // The locked point remains selected without moving.
             auto* x=view.findChild<QDoubleSpinBox*>("TransformDeltaX");
             auto* y=view.findChild<QDoubleSpinBox*>("TransformDeltaY");
             auto* z=view.findChild<QDoubleSpinBox*>("TransformDeltaZ");

@@ -619,6 +619,7 @@ inline void checkPerformanceInputs(const QString& method,const QMap<QString,doub
         if(value("Edit18")==1&&value("StopAtSpeed")!=0)positive({"TargetSpeed"});
         positiveEdits(2,11);positiveEdits(14,18);
     }else if(method=="addmass"){
+        if(value("demihull_mode")==1)positive({"separation"});
         for(const QString& key:QStringList{"stations","waterlines"})
             if(int(value(key))%2!=1)mark(key,uiText("须为奇数。"));
         if(usable("draft"))ordered("draft","depth",uiText("吃水"),uiText("水深"),"m",false);

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-#include "studio_sliding_choice.h"
-#include "ui_language.h"
-#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QJsonValue>
 #include <QSignalBlocker>
@@ -37,15 +34,6 @@ inline QJsonValue value(const QJsonValue& raw,const QString& unit,const QString&
 }
 inline QJsonValue value(const QJsonValue& raw,const QString& unit,bool mm){
     return raw.isDouble()?QJsonValue(raw.toDouble()*scale(unit,mm)):raw;
-}
-inline bool inMillimetres(const QComboBox* box){return box&&box->currentData()=="mm";}
-inline QComboBox* selector(QWidget* parent,const QString& base,const char* objectName){
-    auto* box=new StudioOptionButtons(parent);
-    box->setObjectName(QString::fromLatin1(objectName));
-    bindUiText(box,"accessibleName","长度单位");
-    addUiItem(box,base=="ft"?QStringLiteral("length-unit-choice\x04英尺"):QStringLiteral("length-unit-choice\x04米"),base);
-    addUiItem(box,QStringLiteral("length-unit-choice\x04毫米"),"mm");
-    return box;
 }
 inline double editorScale(const QDoubleSpinBox& field){
     const auto factor=field.property("length_display_scale");

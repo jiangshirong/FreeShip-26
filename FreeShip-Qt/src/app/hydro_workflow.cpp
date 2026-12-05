@@ -14,6 +14,7 @@
 #include "performance_dialog.h"
 #include "plates_dialog.h"
 #include "studio_ui.h"
+#include "studio_sliding_choice.h"
 #include "ui_language.h"
 #include "core/cad_export.h"
 #include <QAction>
@@ -41,6 +42,7 @@
 #include <QFileInfo>
 #include <QFontInfo>
 #include <QFontMetricsF>
+#include <QGroupBox>
 #include <QScrollArea>
 #include <QWheelEvent>
 #include <QMouseEvent>
@@ -350,6 +352,64 @@ void MainWindow::hydroStep(const QString& operation){
         };
         if(*stage==0){
             workflowArtifacts_["initial_inputs"]=hydroDialog_->savedInputs();
+            if(hydroRequest_["observe_stability_rules"].toBool()){
+                const QSignalBlocker pausePoll(timer);
+                StudioOptionButtons* rules=nullptr;
+                QLabel* label=nullptr;
+                for(auto* combo:hydroDialog_->findChildren<QComboBox*>())
+                    if(combo->property("field")=="legacy_rule")rules=dynamic_cast<StudioOptionButtons*>(combo);
+                for(auto* title:hydroDialog_->findChildren<QLabel*>())
+                    if(title->property("hydro_field_label")=="legacy_rule")label=title;
+                QGroupBox* panel=nullptr;
+                for(auto* parent=rules?rules->parentWidget():nullptr;parent&&!panel;parent=parent->parentWidget())
+                    panel=qobject_cast<QGroupBox*>(parent);
+                if(!rules||!label||!panel){
+                    unavailable("Stability rules and caption could not be observed");
+                    return;
+                }
+                const auto original=hydroDialog_->size();
+                const int initial=rules->currentIndex();
+                QJsonArray layouts;
+                for(bool named:{false,true}){
+                    selectNamed(named);
+                    for(int width:{1180,960,760}){
+                        hydroDialog_->resize(width,original.height());
+                        settleLayout();
+                        const auto* caption=label->parentWidget();
+                        const auto captionPosition=caption->mapTo(panel,QPoint{});
+                        auto* page=qobject_cast<QScrollArea*>(pageFor(named));
+                        if(!page)page=pageFor(named)->findChild<QScrollArea*>();
+                        const int viewportRight=page->viewport()->mapToGlobal(QPoint(page->viewport()->width(),0)).x();
+                        QJsonArray positions;
+                        for(int index=0;index<rules->count();++index){
+                            const auto* button=rules->option(index);
+                            const auto position=button->mapTo(panel,QPoint{});
+                            positions.append(QJsonObject{{"x",position.x()},{"y",position.y()},
+                                {"width",button->width()},{"preferred_width",button->sizeHint().width()},
+                                {"height",button->height()},{"visible",button->isVisibleTo(hydroDialog_)},
+                                {"within_viewport",button->mapToGlobal(QPoint(button->width(),0)).x()<=viewportRight}});
+                        }
+                        const auto image=workflowOutput_+QString("/views/rules-%1-%2.png")
+                            .arg(named?"named":"manual").arg(width);
+                        panel->grab().save(image);
+                        layouts.append(QJsonObject{{"named",named},{"on_active_page",pageFor(named)->isAncestorOf(panel)},
+                            {"requested_width",width},{"width",hydroDialog_->width()},{"panel_width",panel->width()},
+                            {"panel_height",panel->height()},{"selected_rule",rules->currentIndex()},
+                            {"caption_x",captionPosition.x()},{"caption_y",captionPosition.y()},
+                            {"caption_width",caption->width()},{"caption",label->text()},
+                            {"title",panel->title()},{"options",positions},{"image",image}});
+                    }
+                }
+                rules->option(3)->click();settleLayout();
+                const auto picked=hydroDialog_->savedInputs()["legacy_rule"].toInt(-1);
+                selectNamed(false);
+                workflowArtifacts_["stability_rule_layout"]=layouts;
+                workflowCase("stability-choice-follows-both-parameter-pages",picked==3&&
+                    rules->currentIndex()==3&&hydroDialog_->savedInputs()["legacy_rule"].toInt(-1)==3);
+                rules->setCurrentIndex(initial);
+                hydroDialog_->resize(original);
+                settleLayout();
+            }
             workflowCase("hydro-empty-output-tabs-disabled",parameterTabs&&
                 std::none_of(outputPages.cbegin(),outputPages.cend(),[&](const auto& key){
                     auto* page=pageByKey(key);
@@ -803,6 +863,7 @@ void MainWindow::hydroStep(const QString& operation){
             for(auto* widget:(inputPage?inputPage:hydroDialog_)->findChildren<QWidget*>()){
                 const auto key=widget->property("field").toString();if(key.isEmpty())continue;discovered.append(key);if(!values.contains(key))continue;used.insert(key);
                 if(auto* n=qobject_cast<QDoubleSpinBox*>(widget))n->setValue(values[key].toDouble()*lengthPresentation::editorScale(*n));
+                else if(auto* n=qobject_cast<QComboBox*>(widget))n->setCurrentIndex(values[key].toInt());
                 else if(auto* n=qobject_cast<QCheckBox*>(widget))n->setChecked(values[key].toBool());
                 else if(auto* n=dynamic_cast<HydroNumberList*>(widget))n->setValues(values[key]);
             }
@@ -1330,11 +1391,13 @@ void MainWindow::hydroStep(const QString& operation){
             QJsonArray headers,rows,widths;
             for(int c=0;c<table->columnCount();++c){headers.append(table->horizontalHeaderItem(c)?table->horizontalHeaderItem(c)->text():QString{});widths.append(table->columnWidth(c));}
             for(int r=0;r<std::min(table->rowCount(),500);++r){
-                QJsonArray cells;QString key;QJsonValue raw;QString tooltip;
+                QJsonArray cells,inks;QString key;QJsonValue raw;QString tooltip;
                 for(int c=0;c<table->columnCount();++c){const auto* item=table->item(r,c);cells.append(item?item->text():QString{});
+                    const auto ink=item?item->foreground():QBrush{};
+                    inks.append(item?(ink.style()==Qt::NoBrush?table->palette().color(QPalette::Text):ink.color()).name():QString{});
                     if(c==0&&item)key=item->data(Qt::UserRole).toString();
                     if(c==1&&item){tooltip=item->toolTip();if(item->data(Qt::UserRole+1).isValid())raw=item->data(Qt::UserRole+1).toDouble();}}
-                rows.append(QJsonObject{{"cells",cells},{"field",key},{"raw",raw},{"tooltip",tooltip},{"span",table->columnSpan(r,0)}});
+                rows.append(QJsonObject{{"cells",cells},{"inks",inks},{"field",key},{"raw",raw},{"tooltip",tooltip},{"span",table->columnSpan(r,0)}});
             }
             if(hydroRequest_["observe_report"].toBool()&&table->objectName()=="HydroSingleResult"){
                 const auto originalSize=hydroDialog_->size();QJsonArray layouts;
@@ -1452,6 +1515,11 @@ void MainWindow::hydroStep(const QString& operation){
                     for(auto* view:hydroDialog_->findChildren<QTableView*>()){
                         if(!view->isVisibleTo(hydroDialog_)||!view->model()||view->objectName()!="AuxiliaryReportTable")continue;
                         workflowCase("auxiliary-table-"+QString::number(i),view->model()->rowCount()>0&&view->model()->columnCount()>=3);
+                        if(hydroRequest_["observe_table_ink"].toBool()){
+                            auto inks=workflowArtifacts_["auxiliary_table_inks"].toObject();
+                            inks[QString::number(i)]=view->palette().color(QPalette::Text).name();
+                            workflowArtifacts_["auxiliary_table_inks"]=inks;
+                        }
                         auto* bar=view->horizontalScrollBar();
                         hydroDialog_->layout()->activate();
                         const auto* notice=hydroDialog_->findChild<QLabel*>("AuxiliaryReportNotice");
@@ -1693,6 +1761,12 @@ void MainWindow::hydroStep(const QString& operation){
                     }
                 }
                 workflowArtifacts_["report_tables"]=tables;
+                if(hydroRequest_["observe_table_ink"].toBool()){
+                    QJsonArray inks;
+                    for(auto* view:hydroDialog_->findChildren<QTableView*>("HydroReportTable"))
+                        inks.append(view->palette().color(QPalette::Text).name());
+                    workflowArtifacts_["report_table_inks"]=inks;
+                }
                 workflowArtifacts_["report_messages"]=QJsonArray{};
             }
             if(hydroRequest_["observe_format_icons"].toBool()){

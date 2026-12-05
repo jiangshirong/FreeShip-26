@@ -44,35 +44,38 @@ inline QStringList lines(const QJsonObject& entry,const QString& category){
     }
     return output;
 }
-inline QString limitContent(const QJsonArray& items,bool html){
-    QString output;
+inline report::Content limitContent(const QJsonArray& items){
+    report::Content output;
     for(const auto& item:items){
-        output+=report::metadata(localized(item),html);
+        output.append(report::Text{report::Text::Paragraph,localized(item)});
         const auto data=item.toObject()["table"].toObject();
         if(data.isEmpty())continue;
-        report::Table table{{},{},{},{0}};
+        report::DataTable table{{},{},{},{0}};
         for(const auto& header:data["headers"].toArray())table.headers.append(localized(header));
         if(!table.headers.isEmpty()&&table.headers.last()==uiText("单位"))table.leftColumns.append(int(table.headers.size()-1));
         for(const auto& entry:data["rows"].toArray()){
             QStringList row;
-            for(const auto& cell:entry.toArray()){
+            const auto cells=entry.toArray();
+            QList<QJsonValue> raw;
+            for(const auto& cell:cells){
                 const auto text=cell.isDouble()?tableNumber::display(cell.toDouble()):localized(cell);
                 row.append(table.leftColumns.contains(int(row.size()))?text:tableNumber::scalar(text));
+                raw.append(cell);
             }
-            table.rows.append(row);
+            table.append(std::move(row),raw);
         }
-        output+=report::render(table,html);
-        output+=report::metadata(localized(item.toObject()["after"]),html);
+        output.append(std::move(table));
+        output.append(report::Text{report::Text::Paragraph,localized(item.toObject()["after"])});
     }
     return output;
 }
-inline QString limits(const QString& method,const QJsonObject& result={},bool html=true){
+inline report::Content limits(const QString& method,const QJsonObject& result){
     const auto entry=notes(method,result);
     if(!entry["original_limits_in_report"].toBool())return {};
     const auto items=entry["limits"].toArray();
     if(std::any_of(items.begin(),items.end(),[](const QJsonValue& item){return item.toObject()["table"].isObject();}))
-        return report::heading(uiText("适用限制"),html)+limitContent(items,html);
-    return report::message(lines(entry,"limits").join('\n'),html,StudioMessageRole::Explanation,uiText("适用限制"));
+        return report::Content{report::Text{report::Text::Heading,uiText("适用限制")}}+limitContent(items);
+    return {report::Text{report::Text::Notice,lines(entry,"limits").join('\n'),StudioMessageRole::Explanation,uiText("适用限制")}};
 }
 inline QString document(const QString& method,const QJsonObject& result={}){
     const auto entry=notes(method,result);QString output;
@@ -80,7 +83,7 @@ inline QString document(const QString& method,const QJsonObject& result={}){
         const auto content=lines(entry,section.first);
         if(!content.isEmpty()){
             output+=report::heading(section.second,true);
-            if(section.first=="limits")output+=limitContent(entry["limits"].toArray(),true);
+            if(section.first=="limits")output+=report::render(limitContent(entry["limits"].toArray()),true);
             else for(const auto& paragraph:content)
                 output+=section.first=="results"&&paragraph.contains("\\frac")
                     ?notation::displayHtml(paragraph):report::metadata(paragraph,true);

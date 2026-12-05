@@ -1,4 +1,5 @@
 #include "main_window.h"
+#include "modeling_length_unit.h"
 #include "project_dialog.h"
 #include "point_coordinate_popup.h"
 #include "layer_panel.h"
@@ -18,6 +19,7 @@
 #include <QMenu>
 #include <QEventLoop>
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace {
@@ -91,7 +93,7 @@ void MainWindow::editingStep(const QString& method) {
     if (workflowFinished_) return;
     try {
         const auto model = session_.model();
-        const auto popupFollows=[this](HullView* view,fs::EntityId id,fs::Vec3 expected){
+        const auto popupFollows=[this,unit=modelingLengthUnit(model->units)](HullView* view,fs::EntityId id,fs::Vec3 expected){
             if(!pointPopup_||!pointPopup_->isVisible()||pointPopup_->pointId()!=id||
                pointPopup_->property("verifyHideCount").toInt()!=0||
                pointPopup_->property("anchor").toPoint()!=view->mapTo(pointPopup_->parentWidget(),view->projectControlPoint(id).toPoint()))return false;
@@ -99,17 +101,16 @@ void MainWindow::editingStep(const QString& method) {
             const double values[]{expected.x,expected.y,expected.z};int count=0;
             for(auto* f:pointPopup_->findChildren<QDoubleSpinBox*>()){
                 const int index=f->property("point_popup_axis").toInt();
-                if(index<0||index>2||std::abs(values[index]-f->value())>1e-9||f->isReadOnly()!=session_.busy())return false;
+                if(index<0||index>2||f->suffix()!=unit.suffix()||f->isReadOnly()!=session_.busy())return false;
+                const double rounding=.5*std::pow(10.,-f->decimals());
+                if(std::abs(unit.display(values[index])-f->value())>rounding+1e-9)return false;
                 ++count;
             }
             return count==3;
         };
-        const auto deltaPanelClear=[this](const HullView* view){
+        const auto deltaPanelHidden=[](const HullView* view){
             const auto* panel=view->findChild<QWidget*>("TransformValueEditor");
-            if(!panel||!panel->isVisible()||!view->rect().contains(panel->geometry()))return false;
-            if(!pointPopup_||!pointPopup_->isVisible())return true;
-            const QRect coordinates(view->mapFromGlobal(pointPopup_->mapToGlobal(QPoint{})),pointPopup_->size());
-            return !panel->geometry().intersects(coordinates);
+            return !panel||!panel->isVisible();
         };
         const auto transformReadout=[](const HullView* view)->std::optional<std::array<double,3>>{
             std::array<double,3> values{};
@@ -337,7 +338,9 @@ void MainWindow::editingStep(const QString& method) {
             workflowCase("click-opens-coordinate-editor-clear-of-axes",pointPopup_&&pointPopup_->isVisible()&&pointPopup_->property("avoids_handles").toBool()&&selection_.contains(pointPopup_->pointId()),QString("selected=%1 hit=%2 popup=%3 visible=%4 clear=%5").arg(selected_).arg(v->entityAt(at)).arg(pointPopup_?pointPopup_->pointId():0).arg(pointPopup_&&pointPopup_->isVisible()).arg(pointPopup_&&pointPopup_->property("avoids_handles").toBool()));
             auto* name=pointPopup_?pointPopup_->findChild<QLineEdit*>("PointName"):nullptr;
             workflowCase("first-click-shows-coordinates",name&&!name->isVisible()&&pointPopup_->isVisible());
-            workflowCase("single-click-in-focused-view-reveals-deltas",v->hasFocus()&&deltaPanelClear(v));
+            workflowCase("single-point-move-selection-shows-only-coordinates",
+                v->hasFocus()&&pointPopup_&&pointPopup_->isVisible()&&deltaPanelHidden(v));
+            v->grab().save(workflowOutput_+"/views/single-point-move.png");
             auto click=[&]{QApplication::sendEvent(v,&press);QApplication::sendEvent(v,&release);};
             click();workflowCase("second-click-shows-properties",name&&name->isVisible()&&pointPopup_->property("avoids_handles").toBool());
             click();workflowCase("third-click-returns-to-coordinates",name&&!name->isVisible()&&pointPopup_->isVisible());
@@ -357,50 +360,40 @@ void MainWindow::editingStep(const QString& method) {
                     same(v->displayedControlPoint(id).value_or(fs::Vec3{}),original);
             }
             workflowCase("shortcut-selects-toolbar-tool-without-transform",switchesTools);
+            workflowCase("switching-back-to-single-point-move-keeps-only-coordinates",
+                popupFollows(v,id,original)&&deltaPanelHidden(v));
             workflowPointKey(v,Qt::Key_Shift,Qt::ShiftModifier);workflowPointKey(v,Qt::Key_F8);
             workflowCase("ordinary-keys-keep-coordinate-popup",popupFollows(v,id,original));
             workflowPointKey(v,Qt::Key_Y);workflowPointKey(v,Qt::Key_1);
             const auto preview=v->displayedControlPoint(id);
             workflowCase("axis-key-keeps-popup-and-previews-coordinate",preview&&!same(*preview,original)&&popupFollows(v,id,*preview));
-            const auto* delta=v->findChild<QDoubleSpinBox*>("TransformDeltaY");
-            const auto* panel=v->findChild<QWidget*>("TransformValueEditor");
-            const auto bounds=[](const QWidget* widget){return QRect(widget->mapToGlobal(QPoint{}),widget->size());};
-            workflowCase("single-point-absolute-coordinates-and-deltas-visible-together",
-                preview&&popupFollows(v,id,*preview)&&delta&&delta->isVisible()&&
-                std::abs(delta->value()-1.)<1e-8&&panel&&!bounds(panel).intersects(bounds(pointPopup_)));
+            workflowCase("single-point-axis-key-preview-hides-deltas",deltaPanelHidden(v));
             workflowPointKey(v,Qt::Key_Escape);
             workflowCase("escape-cancels-move-and-restores-coordinate-popup",!session_.busy()&&popupFollows(v,id,original));
             const auto direction=workflowAxisDirection(v,original,1);
             const auto handle=at+direction*36.;const auto target=handle+direction*18.;
             workflowPointMouse(v,QEvent::MouseButtonPress,handle);
-            int obstructed=0,samples=0;
+            int visibleDeltas=0,samples=0;
             for(int px=-210;px<=210;px+=14){
                 const auto mouse=handle+direction*px;
                 if(!v->rect().contains(mouse.toPoint()))continue;
                 workflowPointMouse(v,QEvent::MouseMove,mouse);
                 ++samples;
-                if(!deltaPanelClear(v))++obstructed;
+                if(!deltaPanelHidden(v))++visibleDeltas;
             }
-            workflowCase("axis-delta-panel-clear-during-perspective-sweep",
-                samples>=12&&obstructed==0,QString("%1 obscured positions out of %2").arg(obstructed).arg(samples));
+            workflowCase("single-point-axis-drag-hides-deltas-throughout-preview",
+                samples>=12&&visibleDeltas==0,QString("%1 visible panels out of %2").arg(visibleDeltas).arg(samples));
             workflowPointMouse(v,QEvent::MouseMove,target);
             const auto moved=v->displayedControlPoint(id);
             workflowCase("axis-drag-keeps-popup-at-preview",moved&&!same(*moved,original)&&popupFollows(v,id,*moved));
-            const auto liveDelta=transformReadout(v);
             workflowStage_=97;workflowPointMouse(v,QEvent::MouseButtonRelease,target);
-            const auto releasedDelta=transformReadout(v);
-            const auto showDeltas=[](const auto& values){
-                return values?QString("%1,%2,%3").arg((*values)[0]).arg((*values)[1]).arg((*values)[2]):QString("hidden");
-            };
-            workflowCase("axis-move-keeps-delta-on-release",liveDelta&&
-                std::any_of(liveDelta->begin(),liveDelta->end(),[](double value){return value!=0.;})&&releasedDelta==liveDelta,
-                QString("before %1, after %2, focused %3").arg(showDeltas(liveDelta),showDeltas(releasedDelta)).arg(v->hasFocus()));
+            workflowCase("single-point-axis-drag-hides-deltas-on-release",deltaPanelHidden(v));
             workflowCase("axis-release-keeps-popup-and-rendered-axis-while-busy",session_.busy()&&moved&&popupFollows(v,id,*moved)&&workflowAxisInk(v,id,1));
             if(!session_.busy())finishWorkflow("Axis drag did not submit a point move");
             break;}
         case 97:{
             const auto id=editingMoves_.first().id;const auto position=model->point(id)->position;auto* perspective=views_[3];
-            workflowCase("axis-commit-keeps-popup-and-rendered-axis",popupFollows(perspective,id,position)&&workflowAxisInk(perspective,id,1));
+            workflowCase("axis-commit-keeps-popup-and-rendered-axis",popupFollows(perspective,id,position)&&workflowAxisInk(perspective,id,1)&&deltaPanelHidden(perspective));
             HullView* view=nullptr;
             for(auto* candidate:views_)if(candidate!=perspective){
                 candidate->setControlNetVisible(true);candidate->setFillVisible(false);candidate->finishPresentation();
@@ -412,17 +405,7 @@ void MainWindow::editingStep(const QString& method) {
             workflowPointMouse(view,QEvent::MouseButtonPress,at);workflowPointMouse(view,QEvent::MouseMove,target);
             const auto moved=view->displayedControlPoint(id);
             workflowCase("direct-drag-keeps-popup-at-preview",moved&&!same(*moved,position)&&popupFollows(view,id,*moved));
-            bool readout=bool(moved);
-            if(moved){
-                const double factor=model->units=="imperial"?1.:1000.;
-                const double expected[]{moved->x-position.x,moved->y-position.y,moved->z-position.z};
-                for(int i=0;i<3;++i){
-                    const auto* field=view->findChild<QDoubleSpinBox*>(QStringLiteral("TransformDelta")+QChar('X'+i));
-                    readout&=field&&field->isVisible()&&std::abs(field->value()-expected[i]*factor)<1e-6;
-                }
-            }
-            workflowCase("direct-drag-updates-delta-rows",readout);
-            workflowCase("direct-drag-deltas-clear-of-coordinate-popup",deltaPanelClear(view));
+            workflowCase("single-point-direct-drag-hides-deltas",deltaPanelHidden(view));
             waitForDragSections(view);auto pairs=view->dragSectionComparison();
             workflowCase("direct-mouse-drag-shows-nearby-cuts",pairs&&!pairs->isEmpty()&&pairs->size()<=2&&
                 std::any_of(pairs->begin(),pairs->end(),[](const auto& pair){return differentSection(pair.before,pair.after);}),[&]{QStringList details;
@@ -458,10 +441,7 @@ void MainWindow::editingStep(const QString& method) {
             withShell.save(workflowOutput_+"/views/direct-drag-overlay.png");
             workflowStage_=98;workflowPointMouse(view,QEvent::MouseButtonRelease,target);
             const auto releasedImage=view->grab().toImage();
-            const double units=model->units=="imperial"?1.:1000.;
-            const std::array<double,3> movedBy=moved?std::array{
-                (moved->x-position.x)*units,(moved->y-position.y)*units,(moved->z-position.z)*units}:std::array<double,3>{};
-            workflowCase("direct-drag-keeps-deltas-on-release",moved&&readoutIs(view,movedBy));
+            workflowCase("single-point-direct-drag-hides-deltas-on-release",deltaPanelHidden(view));
             const auto tealPixels=[](const QImage& image){int n=0;for(int y=0;y<image.height();++y)for(int x=0;x<image.width();++x)if(image.pixelColor(x,y)==QColor(19,115,107))++n;return n;};
             workflowCase("release-clears-teal-ink",tealPixels(withShell.toImage())>0&&tealPixels(releasedImage)==0);
             workflowCase("mouse-release-clears-comparison-in-all-views",std::none_of(views_.begin(),views_.end(),[](auto* v){return v->dragSectionComparison()||v->dragShellComparison();}));
@@ -474,7 +454,7 @@ void MainWindow::editingStep(const QString& method) {
             if(!v)throw std::runtime_error("Missing popup view after point drag");
             const int axis=v->projection()==HullProjection::Plan?1:2;
             workflowCase("commit-does-not-restore-drag-overlay",std::none_of(views_.begin(),views_.end(),[](auto* v){return v->dragSectionComparison()||v->dragShellComparison();}));
-            workflowCase("direct-commit-keeps-popup-and-rendered-axis",popupFollows(v,id,model->point(id)->position)&&workflowAxisInk(v,id,axis));
+            workflowCase("direct-commit-keeps-popup-and-rendered-axis",popupFollows(v,id,model->point(id)->position)&&workflowAxisInk(v,id,axis)&&deltaPanelHidden(v));
             workflowPointKey(v,Qt::Key_Escape);
             workflowCase("escape-without-preview-clears-point-selection",!pointPopup_->isVisible()&&selection_.isEmpty());
             selectPoints({id},v);const auto at=v->projectControlPoint(id);

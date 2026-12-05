@@ -102,7 +102,7 @@ ComparisonParameters::ComparisonParameters(QString currentName,double designDraf
         });
     };
     refreshHeader();bindUiRefresh(table_,refreshHeader);
-    configureStudioDataTable(table_,true);
+    configureStudioResultTable(table_,true);
     layout->addWidget(table_,1);status_=new QLabel;status_->setObjectName("ComparisonProgress");
     status_->setWordWrap(true);layout->addWidget(status_);
     setModels({{std::move(currentName),{},{}}},true);

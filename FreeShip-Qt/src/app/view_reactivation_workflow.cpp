@@ -201,6 +201,11 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             for(auto* view:views_)total+=view->viewSettingsEvidence()["face_projection_builds"].toInt();
             return total;
         };
+        const auto retainedFrames=[&]{
+            int total=0;
+            for(auto* view:views_)total+=view->viewSettingsEvidence()["divider_frame_reuses"].toInt();
+            return total;
+        };
         const auto anchors=[&]{
             QVector<QPointF> pixels;for(auto* view:views_)pixels<<view->project(original->minimum)<<view->project(original->maximum);
             return pixels;
@@ -226,6 +231,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             const QPoint start=handle->geometry().center();
             const int shadeBefore=renders();
             const int facesBefore=faceProjections();
+            const int reuseBefore=retainedFrames();
             const QPoint excursion(std::max(12,canvas->width()/13),std::max(8,canvas->height()/16));
             send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
             QJsonArray timings,layoutTimings;
@@ -247,6 +253,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             const auto beforeRelease=anchors();
             const int duringRenders=renders()-shadeBefore;
             const int duringFaceProjections=faceProjections()-facesBefore;
+            const int duringReuses=retainedFrames()-reuseBefore;
             QElapsedTimer release;release.start();
             send(QEvent::MouseButtonRelease,at,Qt::LeftButton,Qt::NoButton);
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
@@ -262,7 +269,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             }
             modesEvidence[mode]=QJsonObject{{"frame_ms",timings},{"layout_ms",layoutTimings},{"fill_renders",duringRenders},
                 {"face_projection_builds",duringFaceProjections},{"release_ms",releaseMs},{"final_images",finalImages},
-                {"legends",legends},{"selected_faces",selected.size()}};
+                {"legends",legends},{"selected_faces",selected.size()},{"retained_frames",duringReuses}};
             workflowCase("shaded-divider."+mode+".layout",complete&&tracks&&sameProjection);
             if(mode=="inspect_faces"){
                 workflowCase("shaded-divider.inspect_faces.selection",!selected.isEmpty()&&keepsSelection&&selectionPreserved());
@@ -601,15 +608,33 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
         const auto send=[&](QEvent::Type type,QPoint at,Qt::MouseButton button,Qt::MouseButtons buttons){
             QMouseEvent e(type,handle->mapFrom(canvas,at),canvas->mapToGlobal(at),button,buttons,Qt::NoModifier);QApplication::sendEvent(handle,&e);
         };
+        const auto retainedFrames=[&]{
+            int total=0;
+            for(auto* view:views_)total+=view->viewSettingsEvidence()["divider_frame_reuses"].toInt();
+            return total;
+        };
+        const int reuseBefore=retainedFrames();
         send(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
         QJsonArray costs;
         for(int i=1;i<=12;++i){QElapsedTimer cost;cost.start();send(QEvent::MouseMove,start+(target-start)*i/12,Qt::NoButton,Qt::LeftButton);QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);costs.append(cost.nsecsElapsed()/1e6);}
-        if(axis=="xy"&&!workflowArtifacts_.contains("center_drag_ms"))workflowArtifacts_["center_drag_ms"]=costs;
+        const int reused=retainedFrames()-reuseBefore;
+        if(axis=="xy"&&frameTiming){
+            const auto key=workflowArtifacts_.contains("center_drag_ms")?"center_drag_settled":"center_drag";
+            workflowArtifacts_[QString(key)+"_ms"]=costs;
+            workflowArtifacts_[QString(key)+"_retained_frames"]=reused;
+        }
         const auto anchors=[&]{QVector<QPointF> values;if(original)for(auto* view:views_){
             values<<view->project(original->minimum)<<view->project(original->maximum);
         }return values;};
         const auto before=anchors();
-        send(QEvent::MouseButtonRelease,target,Qt::LeftButton,Qt::NoButton);wait(40);
+        QElapsedTimer release;release.start();
+        send(QEvent::MouseButtonRelease,target,Qt::LeftButton,Qt::NoButton);
+        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        if(axis=="xy"&&frameTiming){
+            const auto key=workflowArtifacts_.contains("center_drag_settled_ms")?"center_drag_settled":"center_drag";
+            workflowArtifacts_[QString(key)+"_release_ms"]=release.nsecsElapsed()/1e6;
+        }
+        wait(40);
         if(frameTiming&&axis=="xy"){
             workflowCase("motion.release-keeps-projections",before==anchors());
             int used=0;bool exact=true;
@@ -629,6 +654,9 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
             if(child->property("studio_view_divider_axis")=="xy")center=child;
         workflowCase("motion.center-available",center && center->isVisible());
         if(center && center->isVisible())drag("xy",QPoint(qRound(canvas->width()*.60),qRound(canvas->height()*.57)));
+        for(auto* view:views_)view->finishPresentation();
+        wait(80);
+        if(center && center->isVisible())drag("xy",QPoint(qRound(canvas->width()*.48),qRound(canvas->height()*.48)));
         const auto measure=[&](const QString& name,int duration,int skip){
             QElapsedTimer clock;clock.start();QJsonArray gaps;auto previous=views_[3]->paintCount;
             auto lastGeometry=viewFrames_[3]->geometry();

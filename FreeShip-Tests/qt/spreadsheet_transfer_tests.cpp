@@ -16,10 +16,13 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QScrollArea>
+#include <QTabWidget>
 #include <QTextBlock>
 #include <QTextDocument>
 #include <QTextTable>
 #include <QToolTip>
+#include <QVBoxLayout>
 #include <cmath>
 
 namespace {
@@ -156,8 +159,8 @@ int main(int argc,char** argv){
         QToolTip::hideText();
         menu->grab().save(output+"/table-menu.png");
     }
-    const auto exportThroughMenu=[&](const QString& path){
-        if(!excelExport||!excelExport->isEnabled())return false;
+    const auto exportThroughMenu=[](QAction* action,const QString& path){
+        if(!action||!action->isEnabled())return false;
         QTimer choose;
         choose.setSingleShot(true);
         QObject::connect(&choose,&QTimer::timeout,&choose,[&]{
@@ -172,10 +175,10 @@ int main(int argc,char** argv){
             if(auto* dialog=frontStudioDialog())dialog->reject();
         });
         choose.start(30);
-        excelExport->trigger();
+        action->trigger();
         return QFile::exists(path);
     };
-    check("xlsx-icon-directly-saves-the-selection",exportThroughMenu(output+"/selected.xlsx"));
+    check("xlsx-icon-directly-saves-the-selection",exportThroughMenu(excelExport,output+"/selected.xlsx"));
     if(menu)menu->close();
     table.clearSelection();
     menu=openMenu();
@@ -201,6 +204,90 @@ int main(int argc,char** argv){
         {"Conditions",{{"Parameter","Value","Unit"},{"Density",1.025,"t/m³"},
                        {"Calculation description",longNote+"\nSecond line",QString()}}}}).isEmpty());
     check("quoted-and-empty-tsv-fields",spreadsheet::parseTsv("\"A\tB\"\t\"C\"\"D\"\t\r\n")==QList<QStringList>{{"A\tB","C\"D",""}});
+
+    {
+        QTabWidget tabs;
+        auto* scroll=new QScrollArea;
+        auto* page=new QWidget;
+        auto* layout=new QVBoxLayout(page);
+        auto* first=new QTableWidget(2,2,page);
+        auto* second=new QTableWidget(2,2,page);
+        auto* hidden=new QTableWidget(2,2,page);
+        for(auto* grid:{first,second,hidden}){
+            configureStudioDataTable(grid);
+            grid->setMinimumHeight(180);
+            layout->addWidget(grid);
+        }
+        hidden->hide();
+        first->setHorizontalHeaderLabels({"First heading","First value"});
+        second->setHorizontalHeaderLabels({"Second heading","Second value"});
+        first->setItem(0,0,new QTableWidgetItem("First cell"));
+        second->setItem(0,0,new QTableWidgetItem("Second cell"));
+        scroll->setWidget(page);
+        scroll->setWidgetResizable(true);
+        tabs.addTab(scroll,"Report");
+        auto* inactive=new QTableWidget(2,2);
+        configureStudioDataTable(inactive);
+        tabs.addTab(inactive,"Other page");
+        tabs.resize(500,240);
+        tabs.show();
+        QApplication::processEvents();
+
+        first->setFocus();
+        first->setCurrentCell(0,0);
+        const auto selectionSize=[](const QTableWidget* grid){
+            return grid->selectionModel()->selectedIndexes().size();
+        };
+        key(*first,Qt::Key_A);
+        check("first-select-all-only-selects-current-table",selectionSize(first)==4&&selectionSize(second)==0);
+        QKeyEvent repeat(QEvent::KeyPress,Qt::Key_A,Qt::ControlModifier,QStringLiteral("a"),true);
+        QApplication::sendEvent(first,&repeat);
+        check("select-all-hold-does-not-select-other-tables",selectionSize(second)==0);
+        key(*first,Qt::Key_A);
+        check("second-select-all-reaches-tables-below-scroll",
+              second->mapTo(scroll->viewport(),QPoint()).y()>=scroll->viewport()->height()&&
+              selectionSize(first)==4&&selectionSize(second)==4);
+        check("page-selection-excludes-hidden-and-inactive-tables",selectionSize(hidden)==0&&selectionSize(inactive)==0);
+        key(*first,Qt::Key_C);
+        const auto pageText=clipboard->text();
+        const auto firstHeading=pageText.indexOf("First heading");
+        const auto secondHeading=pageText.indexOf("Second heading");
+        check("page-selection-copy-includes-each-table-in-page-order",
+              firstHeading==0&&secondHeading>0&&pageText.contains("First cell")&&pageText.contains("Second cell")&&
+              pageText.contains("\r\n\r\n")&&clipboard->mimeData()->html().count("<table")==2);
+        scroll->ensureWidgetVisible(second);
+        const auto contextPoint=second->visualRect(second->model()->index(0,0)).center();
+        QContextMenuEvent context(QContextMenuEvent::Mouse,contextPoint,second->viewport()->mapToGlobal(contextPoint));
+        QApplication::sendEvent(second->viewport(),&context);
+        QPointer<QMenu> pageMenu;
+        for(auto* candidate:second->findChildren<QMenu*>(Qt::FindDirectChildrenOnly)){
+            if(!candidate->isVisible())continue;
+            pageMenu=candidate;
+            break;
+        }
+        auto* pageExport=pageMenu?pageMenu->findChild<QAction*>("SpreadsheetExportSelection"):nullptr;
+        check("page-selection-exports-from-another-selected-table",exportThroughMenu(pageExport,output+"/selected-page.xlsx"));
+        if(pageMenu)pageMenu->close();
+
+        scroll->ensureWidgetVisible(first);
+        const auto clicked=first->visualRect(first->model()->index(0,0)).center();
+        QMouseEvent press(QEvent::MouseButtonPress,clicked,first->viewport()->mapToGlobal(clicked),
+                          Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(first->viewport(),&press);
+        key(*first,Qt::Key_A);
+        check("cell-click-restarts-two-stage-selection",selectionSize(first)==4&&selectionSize(second)==0);
+        key(*first,Qt::Key_A);
+        tabs.setCurrentIndex(1);
+        check("switching-tabs-clears-page-selection",selectionSize(first)==0&&selectionSize(second)==0);
+        inactive->setCurrentCell(0,0);
+        key(*inactive,Qt::Key_A);
+        key(*inactive,Qt::Key_A);
+        check("single-table-page-keeps-normal-selection",selectionSize(inactive)==4&&selectionSize(first)==0);
+        QLineEdit input("Editable text",inactive->viewport());
+        input.setCursorPosition(0);
+        key(input,Qt::Key_A);
+        check("select-all-in-editor-selects-editor-text",input.selectedText()=="Editable text");
+    }
 
     QWidget host;
     QUndoStack undo;

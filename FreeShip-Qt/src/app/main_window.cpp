@@ -52,6 +52,7 @@
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
 #include "station_comparison_dialog.h"
+#include "station_template_dialog.h"
 #include <QSplitter>
 #include "data_motion.h"
 #include "message_motion.h"
@@ -613,7 +614,10 @@ void MainWindow::configureEditableView(HullView* view,MoveSectionPreview* sectio
     };
     view->onEditRejected = [this](const QString& message) { showStatusMessage(message,StudioMessageRole::Warning); };
     view->onRepeatEntityClick=[this,view](HullEntity kind,fs::EntityId id,QPoint at){showEntityPopup(view,kind,id,at);};
-    view->onEntitySelectionChanged=[this](HullEntity kind,QSet<fs::EntityId> ids){selectEntities(kind,std::move(ids));};
+    view->onEntitySelectionChanged=[this,view](HullEntity kind,QSet<fs::EntityId> ids){
+        selectEntities(kind,std::move(ids));
+        delete_->setData(kind==HullEntity::Face&&view->selectionKind()==HullEntity::Layer&&!entitySelection_.isEmpty());
+    };
     view->onBackgroundAction=[this,view](const QString& operation,QPointF position){backgroundAction(view,operation,position);};
     view->onBackgroundChanged=[this,view](const QJsonObject& changes){
         if(view->snapshot()==session_.model()&&session_.ready()&&!session_.busy())session_.editBackground(view->backgroundView(),"update",{{"changes",changes}});
@@ -643,6 +647,9 @@ void MainWindow::updateModel() {
         if(auto* comparison=dynamic_cast<StationComparisonDialog*>(dialog))
             comparison->updateCurrentHull(model,QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),
                                           session_.calculationStatePath());
+    if(sections_&&shownUnits_!=model->units)
+        for(auto* dialog:sections_->findChildren<QDialog*>(QStringLiteral("StationTemplates")))
+            if(auto* templates=dynamic_cast<StationTemplateDialog*>(dialog))templates->updateProjectUnits(*model);
     if(!calculationWindows_.contains("hydro:cross")&&stabilityDialog_&&!hasPendingStudioDialog(stabilityDialog_)&&
        (stabilityDocument_!=model->documentId||stabilityRevision_!=model->revision)){
         if(hydroDialog_==stabilityDialog_)hydroDialog_=nullptr;
@@ -714,7 +721,11 @@ void MainWindow::updateModel() {
     selectPoints(selection_);
     if(createdPoint&&pendingPointView_){selectedPointView_.clear();if(!placementUndos_&&waitingPlacements_.isEmpty()&&pendingPointView_->pointPlacement()){selectedPointView_=pendingPointView_;showPointPopup(pendingPointView_,createdPoint);}pendingPointView_.clear();}
     else followPointPopup();
-    if(selectionKind_!=HullEntity::Point)selectEntities(selectionKind_,fresh?QSet<fs::EntityId>{}:entitySelection_);
+    if(selectionKind_!=HullEntity::Point){
+        const bool pickedByLayer=!fresh&&delete_->data().toBool();
+        selectEntities(selectionKind_,fresh?QSet<fs::EntityId>{}:entitySelection_);
+        delete_->setData(pickedByLayer&&!entitySelection_.isEmpty());
+    }
     if(appendageSource_)selectGeneratedAppendage(*model);
     if(preferencesPending_){for(size_t i=0;i<3;++i){QSignalBlocker block(coordinates_[i]);coordinates_[i]->setValue(draft[i]);}coordinatesChanged_=changed;}
     if(startCurveMotion)curveEditMotion_->start();
@@ -897,6 +908,10 @@ void MainWindow::refreshModelingLengthUnit(){
         if(auto* hydro=dynamic_cast<HydroDialog*>(dialog))hydro->refreshLengthUnit();
         else if(auto* performance=dynamic_cast<PerformanceDialog*>(dialog))performance->refreshLengthUnit();
     }
+    for(auto* dialog:findChildren<QDialog*>(QStringLiteral("StationComparison")))
+        if(auto* comparison=dynamic_cast<StationComparisonDialog*>(dialog))comparison->refreshLengthUnit();
+    if(sections_)for(auto* dialog:sections_->findChildren<QDialog*>(QStringLiteral("StationTemplates")))
+        if(auto* templates=dynamic_cast<StationTemplateDialog*>(dialog))templates->refreshLengthUnit();
     if(stationEditor_&&stationEditor_->isVisible())refreshStationEditor();
     if(pointPopup_&&pointPopup_->isVisible()&&selectedPointView_&&pointPopup_->pointId()==selected_&&selected_)
         showPointPopup(selectedPointView_,selected_);
