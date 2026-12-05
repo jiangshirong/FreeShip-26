@@ -41,6 +41,10 @@ COMPATIBILITY = (
      b'"paths",QJsonArray{QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}}}',
      b'"paths",QJsonArray{QJsonValue(QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}})}',
      "Apple Clang: use one JSON value to represent the inner path, not QJsonArray's copy constructor"),
+    ("FreeShip-Tests/qt/spreadsheet_transfer_tests.cpp",
+     b'QJsonArray{QJsonArray{"Departure",QJsonArray{}}}',
+     b'QJsonArray{QJsonValue(QJsonArray{"Departure",QJsonArray{}})}',
+     "Apple Clang: keep the loading case as one nested row instead of invoking QJsonArray's copy constructor"),
 )
 PROGRAMS = ("FreeShipQt", "FreeShipDocumentService", "FreeShipNativeLinesplan", "FreeShipGeometryExport",
             "FreeShipUpdater")
@@ -407,7 +411,21 @@ def run_checks(build, contents, sample, evidence, temp):
     def spreadsheets():
         out = evidence / "spreadsheet"
         out.mkdir()
-        run(build / "qt_spreadsheet_transfer_tests", out, env={**env, "QT_QPA_PLATFORM": "offscreen"}, timeout=75)
+        test_env = {**env, "QT_QPA_PLATFORM": "offscreen"}
+        binary = build / "qt_spreadsheet_transfer_tests"
+        try:
+            run(binary, out, env=test_env, timeout=75)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                retry = out / "debug-retry"
+                retry.mkdir()
+                with (out / "crash-backtrace.txt").open("w", encoding="utf-8") as log:
+                    try:
+                        run("xcrun", "lldb", "--batch", "-k", "thread backtrace all", "-o", "run",
+                            "--", binary, retry, env=test_env, stdout=log, stderr=subprocess.STDOUT, timeout=65)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        log.write(f"Debugger exited: {exc}\n")
+            raise
         return checked_report(out / "report.json")
 
     verify("spreadsheet_transfer", spreadsheets)
@@ -531,25 +549,24 @@ def package():
         }
         report = evidence / "verification.json"
         dump(report, receipts)
-        if all(result["status"] == "pass" for result in checks.values()):
-            failures = {}
-            for key, probe, args in (
-                ("live_update_checks", production_checks, (build, exported, evidence, folder)),
-                ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
-            ):
-                try:
-                    receipts[key] = probe(*args)
-                    print(f"{key}: {json.dumps(receipts[key])}", flush=True)
-                except Exception as error:
-                    import traceback
-                    failures[key] = str(error)
-                    traceback.print_exc()
-                dump(report, receipts)
-            if failures:
-                receipts["failures"] = failures
-            else:
-                receipts["status"] = "pass"
+        failures = {}
+        for key, probe, args in (
+            ("live_update_checks", production_checks, (build, exported, evidence, folder)),
+            ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
+        ):
+            try:
+                receipts[key] = probe(*args)
+                print(f"{key}: {json.dumps(receipts[key])}", flush=True)
+            except Exception as error:
+                import traceback
+                failures[key] = str(error)
+                traceback.print_exc()
             dump(report, receipts)
+        if failures:
+            receipts["failures"] = failures
+        elif all(result["status"] == "pass" for result in checks.values()):
+            receipts["status"] = "pass"
+        dump(report, receipts)
         require(receipts["status"] == "pass", "Package probes did not pass. See uploaded validation evidence.")
         print(f"Verified {bundle_dmg.name}: {checksum}", flush=True)
 
