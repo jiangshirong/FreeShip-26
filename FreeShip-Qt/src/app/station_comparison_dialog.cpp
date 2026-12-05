@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "station_comparison_dialog.h"
+#include "length_presentation.h"
+#include "spreadsheet_transfer.h"
 #include "core/station_pairing.h"
 #include "core/station_templates.h"
 #include "document/geometry_input.h"
@@ -90,18 +92,20 @@ void runGeometry(QObject* owner,Work work,Done done) {
 }
 const QColor modelColor(29,75,105), referenceColor(0,131,110), gapColor(179,73,20);
 
-QString stationUnit(bool imperial){return imperial?QStringLiteral("ft"):QStringLiteral("m");}
-void setStationHeaders(QTableWidget& table,bool imperial){
-    table.setHorizontalHeaderLabels({uiText("序号"),QStringLiteral("X (%1)").arg(stationUnit(imperial))});
+void setStationHeaders(QTableWidget& table,const QString& unit){
+    table.setHorizontalHeaderLabels({uiText("序号"),QStringLiteral("X (%1)").arg(unit)});
 }
-void appendStation(QTableWidget& table,int id,double xMm,bool imperial){
+void appendStation(QTableWidget& table,int id,double xMm,const QString& unit){
     const int row=table.rowCount();
     table.insertRow(row);
     auto* number=new QTableWidgetItem(QString::number(id+1));
+    number->setData(spreadsheet::ValueRole,id+1);
     number->setData(Qt::UserRole,id);
     number->setData(Qt::UserRole+1,xMm);
     table.setItem(row,0,number);
-    auto* coordinate=new QTableWidgetItem(QString::number(xMm/(imperial?304.8:1000.),'f',3));
+    const double position=xMm/lengthPresentation::millimetresPerUnit(unit);
+    auto* coordinate=new QTableWidgetItem(QString::number(position,'f',3));
+    coordinate->setData(spreadsheet::ValueRole,position);
     coordinate->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
     table.setItem(row,1,coordinate);
 }
@@ -364,6 +368,14 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
         sourceBar->addWidget(sources_);
         sourceBar->addStretch(1);
     }
+    auto* lengthLabel=new QLabel;bindUiText(lengthLabel,"text","长度单位");
+    sourceBar->addWidget(lengthLabel);
+    lengthUnit_=lengthPresentation::selector(this,lengthPresentation::nativeUnit(model->units=="imperial"),"ComparisonLengthUnit");
+    lengthLabel->setBuddy(lengthUnit_);sourceBar->addWidget(lengthUnit_);
+    connect(lengthUnit_,&QComboBox::currentIndexChanged,this,[this]{
+        refreshStations();
+        if(referenceStations_)refreshReferenceStations();
+    });
     QTabWidget* tabs=nullptr;
     if(compareModels){
         tabs=new QTabWidget;tabs->setObjectName("ModelComparisonTabs");layout->addWidget(tabs,1);
@@ -388,7 +400,7 @@ StationComparisonDialog::StationComparisonDialog(std::shared_ptr<const fs::Model
             table->setSelectionBehavior(QAbstractItemView::SelectRows);
             table->setSelectionMode(QAbstractItemView::SingleSelection);
             table->verticalHeader()->hide();
-            setStationHeaders(*table,model->units=="imperial");
+            setStationHeaders(*table,lengthUnit_->currentData().toString());
             table->resizeColumnsToContents();
             const auto adjustWidth=[table,title]{
                 const auto* scrollbar=table->verticalScrollBar();
@@ -443,6 +455,7 @@ void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSna
     if(preparing_)preparing_->store(true);
     if(comparing_)comparing_->store(true);
     requestedModel_=model;
+    lengthUnit_->setEnabled(false);
     document_.reset();
     if(hullStations_)hullStations_->setEnabled(false);
     if(browse_)browse_->setEnabled(false);
@@ -464,6 +477,7 @@ void StationComparisonDialog::readCurrentHull(std::shared_ptr<const fs::ModelSna
         currentFbm_=std::move(result.fbm);
         document_=std::move(result.document);
         setStations(*model);
+        lengthUnit_->setEnabled(true);
         if(parameters_){
             browse_->setEnabled(true);refreshStations();
             if(loadedSources_.isEmpty())loadModelSources();
@@ -551,18 +565,19 @@ void StationComparisonDialog::updateParameterModels(){
     parameters_->setModels(std::move(hulls));
 }
 void StationComparisonDialog::refreshStations(){
-    const bool imperial=requestedModel_->units=="imperial";
-    const double factor=imperial?304.8:1000.;
+    const auto native=lengthPresentation::nativeUnit(requestedModel_->units=="imperial");
+    const auto unit=lengthUnit_->currentData().toString();
+    const double factor=lengthPresentation::millimetresPerUnit(native);
     if(hullStations_){
         const auto* current=selectedStation(*hullStations_);
         const auto x=current?current->data(Qt::UserRole+1):QVariant{};
         const QSignalBlocker block(hullStations_);
         hullStations_->setRowCount(0);
-        setStationHeaders(*hullStations_,imperial);
+        setStationHeaders(*hullStations_,unit);
         int preferred=-1;
         for(int i=0;i<stationItems_.size();++i){
             const auto& [id,position]=stationItems_[i];
-            appendStation(*hullStations_,id,position*factor,imperial);
+            appendStation(*hullStations_,id,position*factor,unit);
             if(id==preferredStation_)preferred=i;
         }
         if(x.isValid()){
@@ -581,7 +596,7 @@ void StationComparisonDialog::refreshStations(){
     int selected=-1;
     for(qsizetype i=0;i<stationItems_.size();++i){
         const auto& [id,position]=stationItems_[i];
-        const auto label=QStringLiteral("%1 · %2 %3").arg(id+1).arg(position,0,'f',3).arg(stationUnit(imperial));
+        const auto label=QStringLiteral("%1 · %2 %3").arg(id+1).arg(position*factor/lengthPresentation::millimetresPerUnit(unit),0,'f',3).arg(unit);
         station_->addItem(label,id);
         const int row=station_->count()-1;
         const auto x=position*factor;
@@ -600,17 +615,18 @@ void StationComparisonDialog::refreshReferenceStations(){
     referenceStations_->setRowCount(0);
     const bool imperial=activeSource_>0?models_.at(activeSource_-1).snapshot->units=="imperial"
                                         :requestedModel_->units=="imperial";
-    setStationHeaders(*referenceStations_,imperial);
+    const auto unit=lengthUnit_->currentData().toString();
+    setStationHeaders(*referenceStations_,unit);
     if(activeSource_>0){
         if(referenceDocument_){
             const auto& model=*models_.at(activeSource_-1).snapshot;
             const double factor=imperial?304.8:1000.;
             for(const auto& section:model.sections)if(section.kind==1)
-                appendStation(*referenceStations_,section.index,section.distance*factor,imperial);
+                appendStation(*referenceStations_,section.index,section.distance*factor,unit);
         }
     }else{
         for(int i=0;i<references_.size();++i)
-            appendStation(*referenceStations_,i,references_[i].xMm,imperial);
+            appendStation(*referenceStations_,i,references_[i].xMm,unit);
     }
     if(x.isValid())referenceStations_->setCurrentCell(stationAtX(*referenceStations_,x.toDouble()),0);
     referenceStations_->setEnabled(referenceStations_->rowCount()>0);

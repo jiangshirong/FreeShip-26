@@ -4,6 +4,7 @@
 #include "plate_assembly.h"
 #include <QDialog>
 #include <QHash>
+#include <QPointer>
 #include <QSet>
 #include <functional>
 #include <memory>
@@ -39,6 +40,8 @@ private:
     void translatePlateNames();
     void rebuildLayerTree();
     void syncPlateVisibility();
+    void refreshRotationGuide(bool canRotate);
+    void finishRotationGuide(bool completed);
     static int plateIndex(const QTreeWidgetItem* item);
     int currentPlate() const;
     void setCurrentPlate(int index);
@@ -77,4 +80,7 @@ private:
     QTransform nameViewTransform_;
     QSize nameViewportSize_;
     bool nameLayoutDirty_=true;
+    QString rotationGuideSettings_;
+    QPointer<QWidget> rotationGuide_;
+    bool rotationGuideQueued_=false;
 };

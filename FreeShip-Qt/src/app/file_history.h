@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <QHash>
 #include <QStringList>
-struct RecentFiles {QString last;QStringList paths;QString lastEncoding;};
+struct RecentFiles {
+    QString last;
+    QStringList paths;
+    QString lastEncoding;
+    QHash<QString,QString> encodings;
+    QString encodingFor(const QString& path) const;
+};
 class FileHistory {
 public:
     explicit FileHistory(QString filename);

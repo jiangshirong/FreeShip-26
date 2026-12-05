@@ -5,6 +5,7 @@
 #include "scene.h"
 #include "studio_ui.h"
 #include "ui_language.h"
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -83,12 +84,13 @@ QString exportLinesPdf(QWidget* parent,const Scene& scene,bool imperial,bool fil
     const double pointsPerUnit=(imperial?304.8:1000.)*pointsPerMm;
     PdfExportDialog options(parent);options.setObjectName("LinesPdfSettings");
     options.setWindowTitle(QString(uiText("型线图"))+" · PDF");
-    QComboBox paper;
+    StudioOptionButtons paper;
     PdfScaleInputs scale(QStringLiteral("LinesPdf"));
     paper.setObjectName("LinesPdfPaper");
     for(auto id:{QPageSize::A4,QPageSize::A3,QPageSize::A2,QPageSize::A1,QPageSize::A0}){
         QPageSize page(id);auto mm=page.size(QPageSize::Millimeter).transposed();
-        paper.addItem(QString("%1  (%2 × %3 mm)").arg(page.key()).arg(mm.width()).arg(mm.height()),int(id));
+        paper.addItem(page.key(),int(id));
+        paper.setItemData(paper.count()-1,QString("%1 × %2 mm").arg(mm.width()).arg(mm.height()),Qt::ToolTipRole);
     }
     options.pageOptions.addRow(uiText("纸张样式"),&paper);options.addScale(&scale);
     auto pageLayout=[&]{return QPageLayout(QPageSize(QPageSize::PageSizeId(paper.currentData().toInt())),

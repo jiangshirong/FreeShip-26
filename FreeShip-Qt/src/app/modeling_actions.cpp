@@ -1,11 +1,13 @@
 #include "app/ui_language.h"
 #include "main_window.h"
+#include "modeling_unit_choice.h"
 #include "layer_panel.h"
 #include "studio_ui.h"
 #include "core/model_checks.h"
 #include "document/construction.h"
 #include <QAction>
 #include <QCheckBox>
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -76,10 +78,7 @@ void ensureSelectionView(const std::array<HullView*,4>& views,HullEntity kind){
     const auto visible=[](const HullView* view){return view->isVisibleTo(view->window());};
     if(std::any_of(views.begin(),views.end(),[&](const HullView* view){return visible(view)&&view->selectionKind()==kind;}))return;
     const auto view=std::find_if(views.begin(),views.end(),visible);
-    if(view!=views.end()){
-        (*view)->restoreDisplayMode("wireframe");
-        (*view)->setSelectionKind(kind);
-    }
+    if(view!=views.end())(*view)->setSelectionKind(kind);
 }
 QSet<fs::EntityId> orientationConflicts(const fs::ModelSnapshot& model){
     for(const auto& issue:fs::inspectModel(model))
@@ -134,9 +133,9 @@ QLabel* orientationLegend(const QString& color,const QString& name,QWidget* pare
     return label;
 }
 void buttons(QDialog& dialog,QVBoxLayout* layout){
-    auto* b=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    b->button(QDialogButtonBox::Ok)->setText(uiText("确定"));b->button(QDialogButtonBox::Cancel)->setText(uiText("取消"));
-    QObject::connect(b,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);QObject::connect(b,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(b);
+    auto* b=new QDialogButtonBox(QDialogButtonBox::Ok);
+    b->button(QDialogButtonBox::Ok)->setText(uiText("确定"));
+    QObject::connect(b,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);layout->addWidget(b);
 }
 }
 
@@ -265,7 +264,6 @@ void MainWindow::modelingAction(const QString& op){
         setSelectionKind(kind);
         ensureSelectionView(views_,kind);
         if(kind==HullEntity::Point){
-            if(views_.front()->onShowControlNet)views_.front()->onShowControlNet();
             pointSelectionHasBatchOrder_=true;
             selectPoints(std::move(ids));
         }else selectEntities(kind,std::move(ids));
@@ -320,7 +318,6 @@ void MainWindow::selectGeneratedAppendage(const fs::ModelSnapshot& model){
     if(added.isEmpty())return;
     setSelectionKind(HullEntity::Point);
     ensureSelectionView(views_,HullEntity::Point);
-    if(views_.front()->onShowControlNet)views_.front()->onShowControlNet();
     selectPoints(std::move(added));
 }
 
@@ -332,30 +329,59 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     dialog.setWindowTitle(title.isEmpty()?uiText("编辑点组"):title);auto* layout=new QVBoxLayout(&dialog);auto* form=new QFormLayout;QMap<QString,QWidget*> fields;
     auto note=[&](QString text){auto* label=new StudioMessage(StudioMessageRole::Explanation,text);layout->addWidget(label);};
     auto num=[&](QString key,QString label,double value,double low=-1e9,double high=1e9){auto* w=new ModelingNumber;w->setDecimals(12);w->setRange(low,high);w->setValue(initial.value(key).toDouble(value));w->setProperty("field",key);fields[key]=w;form->addRow(label,w);return w;};
+    const auto unit=modelingLengthUnit(op!="new"&&m?m->units:QStringLiteral("metric"));
+    auto length=[&](const QString& key,const QString& label,double value,double low=-1e9){
+        auto* w=num(key,label,0,low);
+        w->setProperty("modeling_length_scale",unit.scale);
+        w->setRange(unit.display(low),unit.display(1e9));
+        w->setSuffix(unit.suffix());
+        w->setValue(unit.display(initial.value(key).toDouble(value)));
+        return w;
+    };
     auto integer=[&](QString key,QString label,int value,int low,int high){auto* w=new QSpinBox;w->setRange(low,high);w->setValue(initial.value(key).toInt(value));w->setProperty("field",key);fields[key]=w;form->addRow(label,w);};
     auto text=[&](QString key,QString label,QString value){auto* w=new QLineEdit(initial.value(key).toString(value));w->setMaxLength(4096);w->setProperty("field",key);fields[key]=w;form->addRow(label,w);};
     auto check=[&](QString key,QString label,bool value){auto* w=new QCheckBox(label);w->setChecked(initial.value(key).toBool(value));w->setProperty("field",key);fields[key]=w;form->addRow(w);};
-    auto combo=[&](QString key,QString label,QStringList choices,int selected=0){auto* w=new QComboBox;addUiItems(w,choices);w->setCurrentIndex(selected);w->setProperty("field",key);fields[key]=w;form->addRow(label,w);return w;};
-    auto layer=[&](QString key,QString label){auto* w=combo(key,label,{});for(const auto& l:m->layers)w->addItem(layerDisplayName(l),double(l.id));int i=w->findData(double(layers_->selectedLayerId()));if(i>=0)w->setCurrentIndex(i);};
-    auto vector=[&](QString key,QString label,fs::Vec3 v={}){num(key+"_x",label+" X",v.x);num(key+"_y",label+" Y",v.y);num(key+"_z",label+" Z",v.z);};
+    auto combo=[&](QString key,QString label,QStringList choices,int selected=0,bool fixed=true){auto* w=fixed?static_cast<QComboBox*>(new StudioOptionButtons):new QComboBox;addUiItems(w,choices);w->setCurrentIndex(selected);w->setProperty("field",key);fields[key]=w;form->addRow(label,w);return w;};
+    auto layer=[&](QString key,QString label){auto* w=combo(key,label,{},0,false);for(const auto& l:m->layers)w->addItem(layerDisplayName(l),double(l.id));int i=w->findData(double(layers_->selectedLayerId()));if(i>=0)w->setCurrentIndex(i);};
+    auto vector=[&](QString key,QString label,fs::Vec3 v={}){length(key+"_x",label+" X",v.x);length(key+"_y",label+" Y",v.y);length(key+"_z",label+" Z",v.z);};
     QJsonObject request;QListWidget* layerList=nullptr;
+    QComboBox* newUnits=nullptr;
     if(op=="new"){
-        num("length",uiText("船长"),20,0.001);num("beam",uiText("船宽"),5,0.001);num("draft",uiText("设计吃水"),2,0.001);
-        integer("columns",uiText("纵向控制点数"),7,2,100);integer("rows",uiText("横向控制点数"),5,2,100);combo("units",uiText("单位"),{"米","英尺"});
+        const auto dimensions=std::array{length("length",uiText("船长"),20,.001),
+            length("beam",uiText("船宽"),5,.001),length("draft",uiText("设计吃水"),2,.001)};
+        integer("columns",uiText("纵向控制点数"),7,2,100);integer("rows",uiText("横向控制点数"),5,2,100);
+        newUnits=combo("units",uiText("单位"),{});
+        fillModelingUnitChoices(newUnits,QStringLiteral("metric"));
+        connect(newUnits,&QComboBox::currentIndexChanged,&dialog,
+                [dimensions,newUnits,previous=newUnits->currentData().toString()]() mutable{
+            const auto choice=newUnits->currentData().toString();
+            const auto target=modelingLengthForChoice(choice);
+            const auto source=modelingLengthForChoice(previous);
+            const double oldMetresPerUnit=previous=="imperial"?.3048:1.;
+            const double newMetresPerUnit=choice=="imperial"?.3048:1.;
+            for(auto* field:dimensions){
+                field->interpretText();
+                const double value=source.model(field->value())*oldMetresPerUnit/newMetresPerUnit;
+                field->setProperty("modeling_length_scale",target.scale);
+                field->setRange(target.display(.001),target.display(1e9));
+                field->setSuffix(target.suffix());
+                field->setValue(target.display(value));
+            }
+            previous=choice;
+        });
     }else if(op=="extrude_points"){
         if(selection_.size()<2)return;
         request["ids"]=array(selection_);
-        const auto unit=m->units=="imperial"?QStringLiteral("ft"):QStringLiteral("m");
         for(const auto axis:{'x','y','z'})
-            num(QStringLiteral("position_")+QChar(axis),QStringLiteral("Δ%1 (%2)").arg(QChar(axis).toUpper()).arg(unit),0);
+            length(QStringLiteral("position_")+QChar(axis),QStringLiteral("Δ%1").arg(QChar(axis).toUpper()),0);
     }else if(op=="grid_panel"){
-        vector("origin",uiText("起点"));num("size_a",uiText("第一方向尺寸"),1,0.000001);num("size_b",uiText("第二方向尺寸"),1,0.000001);
+        vector("origin",uiText("起点"));length("size_a",uiText("第一方向尺寸"),1,0.000001);length("size_b",uiText("第二方向尺寸"),1,0.000001);
         integer("columns",uiText("第一方向点数"),4,2,100);integer("rows",uiText("第二方向点数"),4,2,100);combo("plane",uiText("平面"),{"水平面 XY","纵向面 XZ","横向面 YZ"});layer("layer_id",uiText("图层"));
     }else if(op=="cylinder"){
-        vector("origin",uiText("轴起点"));vector("end",uiText("轴终点"),{0,1,0});num("radius",uiText("半径"),1,0.000001);integer("segments",uiText("圆周控制点数"),12,4,128);
+        vector("origin",uiText("轴起点"));vector("end",uiText("轴终点"),{0,1,0});length("radius",uiText("半径"),1,0.000001);integer("segments",uiText("圆周控制点数"),12,4,128);
         check("close_start",uiText("封闭起端"),false);check("close_end",uiText("封闭末端"),false);layer("layer_id",uiText("图层"));
     }else if(op=="insert_plane"){
-        combo("axis",uiText("平面"),{"横剖面 X","纵剖面 Y","水平面 Z"});num("distance",uiText("坐标"),0);check("create_curve",uiText("生成控制曲线"),true);
+        combo("axis",uiText("平面"),{"横剖面 X","纵剖面 Y","水平面 Z"});length("distance",uiText("坐标"),0);check("create_curve",uiText("生成控制曲线"),true);
     }else if(op=="intersect_layers"){
         layer("layer_id",uiText("插入控制点的图层"));layer("other_layer_id",uiText("用于求交的图层"));
     }else if(op=="rename_control"){
@@ -372,7 +398,7 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     }else if(op=="lackenby"){
         note(QString(uiText("当前排水量 %1，浮心纵坐标 %2，棱形系数 %3。")).arg(initial["displacement"].toDouble()).arg(initial["lcb"].toDouble()).arg(initial["cp"].toDouble()));
         num("displacement",m->units=="metric"?uiText("目标排水量 (t)"):uiText("目标排水量 (long ton)"),initial["displacement"].toDouble(),0.000001);
-        num("lcb",uiText("目标浮心纵坐标"),initial["lcb"].toDouble());integer("iterations",uiText("最大迭代次数"),30,1,100);
+        length("lcb",uiText("目标浮心纵坐标"),initial["lcb"].toDouble());integer("iterations",uiText("最大迭代次数"),30,1,100);
         layerList=new QListWidget;layerList->setProperty("field","layer_ids");for(const auto& l:m->layers){auto* item=new QListWidgetItem(layerDisplayName(l),layerList);item->setData(Qt::UserRole,double(l.id));item->setCheckState(l.visible?Qt::Checked:Qt::Unchecked);}form->addRow(uiText("参与变换的图层"),layerList);
     }else if(op=="delete_markers")note(uiText("删除模型中的全部参考曲线。"));
     else if(op=="delete_group"){request["index"]=initial["index"];note(uiText("解除这个点组。组内的控制点和曲面会保留。"));}
@@ -382,7 +408,10 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     buttons(dialog,layout);if(runStudioDialog(dialog)!=QDialog::Accepted)return;
     if(op!="new"&&(!session_.ready()||session_.busy()||session_.model()!=m)){showError(uiText("船模已更改，请重新打开此窗口。"));return;}
     for(auto it=fields.begin();it!=fields.end();++it){QWidget* w=it.value();QJsonValue v;
-        if(auto* n=qobject_cast<QDoubleSpinBox*>(w))v=n->value();else if(auto* n=qobject_cast<QSpinBox*>(w))v=n->value();
+        if(auto* n=qobject_cast<QDoubleSpinBox*>(w)){
+            const auto scale=n->property("modeling_length_scale");
+            v=n->value()/(scale.isValid()?scale.toDouble():1.);
+        }else if(auto* n=qobject_cast<QSpinBox*>(w))v=n->value();
         else if(auto* c=qobject_cast<QComboBox*>(w))v=it.key().endsWith("layer_id")?c->currentData().toDouble():c->currentIndex();
         else if(auto* c=qobject_cast<QCheckBox*>(w))v=c->isChecked();else if(auto* t=qobject_cast<QLineEdit*>(w))v=t->text();request[it.key()]=v;
     }
@@ -391,7 +420,15 @@ void MainWindow::modelingDialog(const QString& op,const QJsonObject& initial){
     }
     if(op=="insert_plane"){QJsonArray a{0,0,0};a[request["axis"].toInt()]=request.take("distance");request["position"]=a;}
     if(layerList){QJsonArray ids;for(int i=0;i<layerList->count();++i)if(layerList->item(i)->checkState()==Qt::Checked)ids.append(layerList->item(i)->data(Qt::UserRole).toDouble());request["ids"]=ids;}
-    if(op=="new")destinationWindow()->session_.newHull(request);else if(op=="rename_control")session_.editAuxiliary(op,request);else session_.editModeling(op,request);
+    if(newUnits){
+        const auto choice=newUnits->currentData().toString();
+        request["units"]=choice=="imperial"?1:0;
+        if(choice!="imperial"&&(choice=="metric-mm")!=metricModelingInMillimetres()){
+            const auto error=saveMetricModelingLengthUnit(modelingLengthForChoice(choice).symbol);
+            if(!error.isEmpty())showStatusMessage(error,StudioMessageRole::Warning);
+        }
+        destinationWindow()->session_.newHull(request);
+    }else if(op=="rename_control")session_.editAuxiliary(op,request);else session_.editModeling(op,request);
 }
 
 namespace {
@@ -404,24 +441,24 @@ std::optional<QJsonObject> appendageWizard(QWidget* owner,const fs::ModelSnapsho
     auto* layout=new QVBoxLayout(&dialog);
     auto* columns=new QHBoxLayout;
     auto* form=new QFormLayout;
-    auto* kind=new QComboBox;
+    auto* kind=new StudioOptionButtons;
     kind->setProperty("field","kind");
     addUiItems(kind,{QStringLiteral("appendage-wizard\x04龙骨"),"舵"});
     form->addRow(uiText("附体类型"),kind);
-    auto* profile=new QComboBox;
+    auto* profile=new StudioOptionButtons;
     profile->setProperty("field","profile");
     for(int thickness:{6,9,12,15,18,21,24})
         profile->addItem(QStringLiteral("NACA 00%1").arg(thickness,2,10,QChar('0')),thickness);
     profile->setCurrentIndex(2);
     form->addRow(uiText("翼型"),profile);
-    const QString unit=model.units=="imperial"?"ft":"m";
+    const auto unit=modelingLengthUnit(model.units);
     const auto number=[&](const char* id,const QString& caption,double value,double minimum){
         auto* input=new ModelingNumber;
         input->setProperty("field",id);
         input->setDecimals(6);
-        input->setRange(minimum,1e9);
-        input->setValue(value);
-        input->setSuffix(" "+unit);
+        input->setRange(unit.display(minimum),unit.display(1e9));
+        input->setValue(unit.display(value));
+        input->setSuffix(unit.suffix());
         form->addRow(caption,input);
         return input;
     };
@@ -460,8 +497,8 @@ std::optional<QJsonObject> appendageWizard(QWidget* owner,const fs::ModelSnapsho
     accept->setText(uiText("添加到船模"));
     const auto request=[&]{
         return QJsonObject{{"kind",kind->currentIndex()},{"thickness",profile->currentData().toInt()},
-            {"root_chord",root->value()},{"tip_chord",tip->value()},{"span",span->value()},
-            {"tip_sweep",sweep->value()},{"origin",QJsonArray{x->value(),y->value(),z->value()}}};
+            {"root_chord",unit.model(root->value())},{"tip_chord",unit.model(tip->value())},{"span",unit.model(span->value())},
+            {"tip_sweep",unit.model(sweep->value())},{"origin",QJsonArray{unit.model(x->value()),unit.model(y->value()),unit.model(z->value())}}};
     };
     quint64 revision=0;
     const auto refresh=[&]{
@@ -558,7 +595,6 @@ void MainWindow::modelCheckDialog(){
         setSelectionKind(kind);
         ensureSelectionView(views_,kind);
         if(kind==HullEntity::Point){
-            if(views_.front()->onShowControlNet)views_.front()->onShowControlNet();
             pointSelectionHasBatchOrder_=true;
             selectPoints(std::move(ids));
         }else selectEntities(kind,std::move(ids));

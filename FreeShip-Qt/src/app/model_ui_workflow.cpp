@@ -491,17 +491,39 @@ void MainWindow::modelUiStep(){
             }
             workflowCase("point-popup-inputs-above-view-dividers",inputsReachable);
             workflowArtifacts_["placed_point_id"]=double(pointPopup_->pointId());
+            workflowArtifacts_["placed_point_initial_y"]=m->point(pointPopup_->pointId())->position.y;
             grab().save(workflowOutput_+"/point-popup.png");captureWorkflow("point");
-            for(auto* field:pointPopup_->findChildren<QDoubleSpinBox*>())if(field->property("point_popup_axis")==1)field->setValue(1.5);
-            for(auto* button:pointPopup_->findChildren<QPushButton*>())if(button->property("point_popup_action")=="confirm"){workflowCase("point-popup-confirm-enabled",button->isEnabled());button->click();return;}
-            throw std::runtime_error("Point popup confirmation unavailable");
+            workflowCase("point-popup-has-no-confirm-button",pointPopup_->findChildren<QPushButton*>().isEmpty());
+            for(auto* field:pointPopup_->findChildren<QDoubleSpinBox*>()){
+                if(field->property("point_popup_axis")!=1||!field->isVisible())continue;
+                field->selectAll();
+                QKeyEvent type(QEvent::KeyPress,Qt::Key_unknown,Qt::NoModifier,field->locale().toString(1.5,'f',1));
+                QApplication::sendEvent(field->findChild<QLineEdit*>(),&type);
+                return;
+            }
+            throw std::runtime_error("Point popup Y field unavailable");
         }
         case 9:{
             const auto id=fs::EntityId(workflowArtifacts_["placed_point_id"].toDouble());const auto* point=m->point(id);
-            workflowCase("popup-confirm-updates-the-new-point",point&&std::abs(point->position.y-1.5)<1e-6);
-            workflowCase("popup-confirm-keeps-selection-and-placement",selection_.contains(id)&&placePoint_->isChecked()&&inspector_->isHidden()&&!pointPopup_->isVisible());
-            workflowCase("popup-confirm-preserves-workspace",workspace()==workflowArtifacts_["point_workspace_before"].toArray());
+            workflowCase("popup-typing-updates-the-new-point",point&&std::abs(point->position.y-1.5)<1e-6);
+            workflowCase("popup-edit-keeps-selection-and-placement",selection_.contains(id)&&placePoint_->isChecked()&&inspector_->isHidden()&&pointPopup_->isVisible());
+            workflowCase("popup-edit-preserves-workspace",workspace()==workflowArtifacts_["point_workspace_before"].toArray());
             captureWorkflow("edited-point");
+            workflowStage_=90;
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_Z,Qt::ControlModifier);
+            QApplication::sendEvent(pointPopup_,&key);
+            if(!session_.busy())throw std::runtime_error("Point coordinate undo did not start");
+            return;
+        }
+        case 90:{
+            const auto* point=m->point(fs::EntityId(workflowArtifacts_["placed_point_id"].toDouble()));
+            workflowCase("popup-ctrl-z-restores-original-coordinate",point&&point->position.y==workflowArtifacts_["placed_point_initial_y"].toDouble());
+            redo_->trigger();return;
+        }
+        case 91:{
+            const auto* point=m->point(fs::EntityId(workflowArtifacts_["placed_point_id"].toDouble()));
+            workflowCase("popup-coordinate-redo",point&&std::abs(point->position.y-1.5)<1e-6);
+            workflowStage_=10;
             auto* body=views_[1];const auto pixel=body->project({m->maximum.x,2,2});
             QMouseEvent press(QEvent::MouseButtonPress,pixel,pixel,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(body,&press);
             QMouseEvent release(QEvent::MouseButtonRelease,pixel,pixel,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);QApplication::sendEvent(body,&release);return;

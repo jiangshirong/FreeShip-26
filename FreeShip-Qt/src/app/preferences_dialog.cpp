@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "preferences_dialog.h"
+#include "app/studio_theme.h"
 #include "preferences_language_page.h"
 #include "preferences_store.h"
 #include "studio_help_hint.h"
@@ -7,7 +8,9 @@
 #include "studio_ui.h"
 #include "studio_read_ui.h"
 #include "document/preferences.h"
+#include "render/hull_line_palette.h"
 #include <QColorDialog>
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QCheckBox>
 #include <QToolButton>
@@ -24,6 +27,7 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
 #include <QPushButton>
 #include <QPointer>
 #include <QTextBrowser>
@@ -68,7 +72,7 @@ bool chooseInitialLanguages(QWidget* parent,QJsonObject* values){
     bindUiText(headingText,"text","选择你的语言");
     layout->addWidget(heading);
     auto* panel=new QFrame(&dialog);panel->setObjectName("InitialLanguagePanel");
-    panel->setStyleSheet(
+    setStudioStyle(panel,
         "QFrame#InitialLanguagePanel{background:#eef4ef;border:1px solid #d4e2d9;border-radius:8px}"
         "QLabel{color:#294e43;font-size:13px}"
         "QComboBox{background:#ffffff;color:#213f37;border:1px solid #c9dbd0;border-radius:5px;padding:7px 10px;min-height:20px}"
@@ -118,7 +122,7 @@ bool chooseInitialLanguages(QWidget* parent,QJsonObject* values){
         auto* cap=new QFrame(parent);
         cap->setProperty("initial_language_keycap",true);
         cap->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
-        cap->setStyleSheet(
+        setStudioStyle(cap,
             "QFrame[initial_language_keycap=\"true\"]{background:#b5cbbf;border:1px solid #cadbd0;border-radius:5px}"
             "QLabel{color:#254e42;font-weight:600}");
         auto* inset=new QHBoxLayout(cap);
@@ -143,7 +147,7 @@ bool chooseInitialLanguages(QWidget* parent,QJsonObject* values){
     bindUiText(confirm,"text","继续");
     confirm->setDefault(true);
     confirm->setMinimumSize(112,36);
-    confirm->setStyleSheet(
+    setStudioStyle(confirm,
         "QPushButton{background:#1e6255;color:white;border:1px solid #1e6255;border-radius:5px;padding:7px 18px}"
         "QPushButton:hover{background:#174f45}"
         "QPushButton:pressed{background:#123f37}");
@@ -263,7 +267,6 @@ void PreferencesDialog::importLegacy(){
                 candidate[it.key()]=object;
             }else candidate[it.key()]=it.value();
         }
-        if(imported.contains("graphic"))candidate.remove("theme");
         const auto validation=validatePreferences(candidate);if(!validation.isEmpty())throw std::runtime_error(validation.toStdString());
         draft_=candidate;const auto effective=effectivePreferences(draft_);
         for(auto* widget:tabs_->findChildren<QWidget*>()){
@@ -271,13 +274,25 @@ void PreferencesDialog::importLegacy(){
             if(key.startsWith("directories.")){if(auto* edit=qobject_cast<QLineEdit*>(widget))edit->setText(draft_.value("directories").toObject()[key.mid(12)].toString());}
             else if(key=="undo_memory_mb"){if(auto* spin=qobject_cast<QSpinBox*>(widget))spin->setValue(effective[key].toInt());}
         }
-        buildGraphics();setProperty("preference_failure",QString{});error_->clear();QStringList notes;
-        for(const auto& note:report["notes"].toArray())notes<<note.toString();
-        report::Table sources{{},{uiText("来源：")},{},{0}};
-        for(const auto& path:report["sources"].toArray())sources.rows.append({path.toString()});
-        importSummary_->setProperty("studio_content_role","classified_report");
-        report::setHtml(importSummary_->document(),report::message(notes.join("\n"),true,StudioMessageRole::Warning)+report::render(sources,true));importSummary_->setVisible(true);
+        buildGraphics();setProperty("preference_failure",QString{});error_->clear();
+        const auto refreshSummary=[this]{
+            const auto imported=property("preference_import_report").toJsonObject();
+            const QString prefix=QStringLiteral("已读取主题 "), suffix=QStringLiteral(" 的绘图颜色。");
+            QStringList notes;
+            for(const auto& entry:imported["notes"].toArray()){
+                const auto note=entry.toString();
+                if(note.startsWith(prefix)&&note.endsWith(suffix))
+                    notes<<QString(uiText("已读取主题 %1 的绘图颜色。")).arg(note.mid(prefix.size(),note.size()-prefix.size()-suffix.size()));
+                else notes<<uiText(note);
+            }
+            report::Table sources{{},{uiText("来源：")},{},{0}};
+            for(const auto& path:imported["sources"].toArray())sources.rows.append({path.toString()});
+            report::setHtml(importSummary_->document(),report::message(notes.join("\n"),true,StudioMessageRole::Warning)+report::render(sources,true));
+        };
+        if(!property("preference_import_report").isValid())bindUiRefresh(importSummary_,refreshSummary);
         setProperty("preference_import_report",report);
+        importSummary_->setProperty("studio_content_role","classified_report");
+        refreshSummary();importSummary_->setVisible(true);
         importPending_=true;scheduleApply();
     }catch(const std::exception& e){showFailure(QString::fromUtf8(e.what()));}
 }
@@ -349,10 +364,10 @@ void PreferencesDialog::buildGraphics(){
     const int position=prior?prior->verticalScrollBar()->value():0;
     const int current=tabs_->currentIndex();if(graphics_){tabs_->removeTab(tabs_->indexOf(graphics_));graphics_->setParent(nullptr);graphics_->deleteLater();}
     auto* scroll=new QScrollArea;scroll->setFrameShape(QFrame::NoFrame);scroll->setWidgetResizable(true);graphics_=scroll;auto* panel=new QWidget;auto* form=new QFormLayout(panel);form->setSpacing(10);form->setRowWrapPolicy(QFormLayout::WrapLongRows);scroll->setWidget(panel);
-    auto* theme=new QComboBox;addUiItem(theme,draft_.value("graphic").toObject().isEmpty()?"当前配色":"自定义配色",QString{});
+    auto* theme=new StudioOptionButtons;
     QStringList names;const auto root=QCoreApplication::applicationDirPath()+"/bridge/";
     for(const auto& sub:{"Themes",".coordinate-settings/Themes"})for(const auto& n:QDir(root+sub).entryList(QDir::Dirs|QDir::NoDotAndDotDot))if(QFileInfo::exists(root+sub+'/'+n+"/theme.ini")&&!names.contains(n))names.append(n);
-    auto selectedTheme=draft_.value("theme").toString();
+    auto selectedTheme=effective.value("theme").toString();
     if(names.contains("Default")&&names.contains("Original")){
         try{
             const auto defaults=fs::document::preferenceValues(root,{{"theme","Default"}});
@@ -366,15 +381,31 @@ void PreferencesDialog::buildGraphics(){
         }
     }
     for(const auto& n:names){
-        if(n==QStringLiteral("Default"))addUiItem(theme,QStringLiteral("基础配色"),n);
-        else if(n==QStringLiteral("StudioLight"))addUiItem(theme,QStringLiteral("工作室浅色"),n);
+        if(n==QStringLiteral("Default"))addUiItem(theme,QStringLiteral("旧版"),n);
+        else if(n==QStringLiteral("StudioLight"))addUiItem(theme,QStringLiteral("默认"),n);
         else theme->addItem(n,n);
     }
-    theme->setCurrentIndex(std::max(0,theme->findData(selectedTheme)));theme->setProperty("preference_field","theme");theme->setProperty("preference_choice_id",true);form->addRow(uiText("绘图配色"),theme);
+    for(const auto& preset:fs::presentation::hullReviewPalettes)
+        addUiItem(theme,QString::fromUtf8(preset.label),QString::fromLatin1(preset.preferenceId));
+    theme->setIconSize({24,14});
+    for(int row=0;row<theme->count();++row){
+        const auto& skin=studioThemeFor(theme->itemData(row).toString());
+        QPixmap swatch(QSize(24,14)*2);swatch.setDevicePixelRatio(2);swatch.fill(Qt::transparent);
+        QPainter painter(&swatch);painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QColor::fromRgb(skin.border));painter.setBrush(QColor::fromRgb(skin.page));
+        painter.drawRoundedRect(QRectF(.5,.5,23,13),3,3);
+        painter.setPen(Qt::NoPen);painter.setBrush(QColor::fromRgb(skin.accent));
+        painter.drawRoundedRect(QRectF(13,3,8,8),2,2);
+        painter.end();
+        theme->setItemIcon(row,QIcon(swatch));
+    }
+    theme->setCurrentIndex(std::max(0,theme->findData(selectedTheme)));
+    theme->setProperty("preference_field","theme");theme->setProperty("preference_choice_id",true);form->addRow(uiText("主题"),theme);
     connect(theme,&QComboBox::activated,this,[this,theme]{
         auto values=draft_;
         const auto name=theme->currentData().toString();
-        if(name.isEmpty())values.remove("theme");else values["theme"]=name;
+        if(name.isEmpty())return;
+        values["theme"]=name;
         auto graphic=values.value("graphic").toObject();
         for(auto it=graphic.begin();it!=graphic.end();)
             if(it.key().endsWith("color")||it.key()=="underwatercoloralpha")it=graphic.erase(it);else ++it;
@@ -434,7 +465,7 @@ void PreferencesDialog::buildGraphics(){
     const auto colorGroup=[&](const char* title,const char* background,const char* border){
         auto* frame=new QFrame(panel);
         frame->setObjectName("PreferenceColorGroup");
-        frame->setStyleSheet(QStringLiteral("QFrame#PreferenceColorGroup{background:%1;border:1px solid %2;border-radius:7px;}")
+        setStudioStyle(frame,QStringLiteral("QFrame#PreferenceColorGroup{background:%1;border:1px solid %2;border-radius:7px;}")
                                  .arg(QString::fromLatin1(background),QString::fromLatin1(border)));
         auto* group=new QFormLayout(frame);
         group->setContentsMargins(12,10,12,12);
@@ -531,7 +562,8 @@ void PreferencesDialog::showFailure(const QString& message){
         pendingGraphicsEdit_={};
         QTimer::singleShot(0,this,&PreferencesDialog::refreshGraphics);
     }
-    closeAfterApply_=false;setBusy(false);setProperty("preference_failure",message);error_->setMessage(message,StudioMessageRole::Warning);
+    const auto text=uiText(message);
+    closeAfterApply_=false;setBusy(false);setProperty("preference_failure",text);error_->setMessage(text,StudioMessageRole::Warning);
 }
 void PreferencesDialog::reject(){
     if(auto* field=focusWidget();field&&isAncestorOf(field))field->clearFocus();

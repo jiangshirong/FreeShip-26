@@ -1,3 +1,4 @@
+#include "studio_question.h"
 #include <QToolButton>
 // Production-widget audit. Only explicitly requested private startup probes run it.
 #include "studio_ui.h"
@@ -365,7 +366,8 @@ void MainWindow::auditCloseControls(){
             auto text=button->text();text.remove('&');text=text.trimmed();
             auto* box=qobject_cast<QDialogButtonBox*>(button->parentWidget());
             const bool standardClose=box&&box->standardButton(button)==QDialogButtonBox::Close;
-            const bool close=text==uiText("关闭")||text.compare("Close",Qt::CaseInsensitive)==0||standardClose;
+            const bool standardReject=box&&box->buttonRole(button)==QDialogButtonBox::RejectRole;
+            const bool close=text==uiText("关闭")||text.compare("Close",Qt::CaseInsensitive)==0||standardClose||standardReject;
             if(close)++duplicates;
             controls.append(QJsonObject{{"text",text},{"visible",button->isVisibleTo(dialog)},{"close",close},{"standard_close",standardClose}});
         }
@@ -389,10 +391,12 @@ void MainWindow::auditCloseControls(){
                 button->click();expandedCopy=uiCopyProbe(dialog);button->click();
             }
         QJsonObject messageIcon;
-        if(auto* message=qobject_cast<QMessageBox*>(dialog)){
-            const auto icon=message->iconPixmap().toImage();int blue=0,ink=0;
+        const auto* message=qobject_cast<QMessageBox*>(dialog);
+        const auto* question=dynamic_cast<StudioQuestion*>(dialog);
+        if(message||question){
+            const auto icon=(message?message->iconPixmap():question->iconPixmap()).toImage();int blue=0,ink=0;
             for(int y=0;y<icon.height();++y)for(int x=0;x<icon.width();++x){const auto c=icon.pixelColor(x,y);if(c.alpha()>30){++ink;if(c.blue()>c.green()+15&&c.blue()>c.red()+30)++blue;}}
-            messageIcon=QJsonObject{{"kind",message->property("studio_message_kind").toInt()},{"blue_pixels",blue},{"ink_pixels",ink}};
+            messageIcon=QJsonObject{{"kind",message?message->property("studio_message_kind").toInt():int(QMessageBox::Question)},{"blue_pixels",blue},{"ink_pixels",ink}};
         }
         if(scope=="project"||scope=="hydro-single"||scope=="plates")picture=true;
         QJsonArray tableSurfaces;
@@ -520,6 +524,8 @@ void MainWindow::auditCloseControls(){
         observe(layerDialog_,"layers",true);observe(linesDialog_,"lines-plan");
         const bool oldWorkflow=workflow_;workflow_=true;
         modal("point-groups",[this]{pointGroupsDialog();});
+        modal("appendage",[this]{modelingAction("appendage");},true);
+        modal("color-picker",[this]{studioChooseColor(Qt::white,this,uiText("选择颜色"));});
         layerProperties_->trigger();
         auto checkLayerHint = [&](const QString& field, const QString& label, const QString& tip) {
             const auto* box = layerDialog_->findChild<QCheckBox*>(field);
@@ -557,7 +563,7 @@ void MainWindow::auditCloseControls(){
                 QApplication::activeModalWidget()!=tutorial&&showTutorialGuide(this)==tutorial);
             observe(tutorial,"tutorial",true);
         }
-        {QMessageBox dialog(QMessageBox::Question,uiText("确认"),uiText("是否继续？"),QMessageBox::Yes|QMessageBox::No,this);observe(&dialog,"confirmation",true);}
+        {StudioQuestion dialog(uiText("确认"),uiText("是否继续？"),this);dialog.addChoice(uiText("确认"));observe(&dialog,"confirmation",true);}
         for(const auto& family:QList<QPair<QMessageBox::Icon,QString>>{{QMessageBox::Information,"information"},{QMessageBox::Warning,"warning"},{QMessageBox::Critical,"error"}}){
             QMessageBox dialog(family.first,uiText("提示"),uiText("操作结果"),QMessageBox::Ok,this);observe(&dialog,"message-"+family.second,true);
         }
@@ -573,25 +579,28 @@ void MainWindow::auditCloseControls(){
             bool observed=false;
             QTimer timer;timer.setSingleShot(true);
             connect(&timer,&QTimer::timeout,this,[&]{
-                auto* dialog=frontStudioDialog();
+                auto* dialog=dynamic_cast<StudioQuestion*>(frontStudioDialog());
                 if(!dialog)return;
                 const auto title=dialog->windowTitle();
-                auto* label=dialog->findChild<QLabel*>();
-                auto* buttons=dialog->findChild<QDialogButtonBox*>();
-                auto* cancel=buttons?buttons->button(QDialogButtonBox::No):nullptr;
-                if(!label||!cancel||title!=uiText("删除所选对象")){dialog->reject();return;}
+                auto* confirm=dialog->choice(QDialog::Accepted);
+                if(!confirm||title!=uiText("删除所选对象")){dialog->reject();return;}
                 const auto image=workflowOutput_+"/views/delete-confirm-"+id+".png";
                 dialog->grab().save(image);
                 const auto issues=clippedLabels(dialog);
                 const int titleWidth=QFontMetrics(QFontDatabase::systemFont(QFontDatabase::TitleFont)).horizontalAdvance(title);
                 const bool titleFits=dialog->width()>=titleWidth+72;
-                const bool localized=buttons->button(QDialogButtonBox::Yes)->text()==uiText("确认")&&cancel->text()==uiText("取消");
-                deletePrompts.append(QJsonObject{{"language",id},{"title",title},{"body",label->text()},
+                const bool localized=confirm->text()==uiText("确认");
+                deletePrompts.append(QJsonObject{{"language",id},{"title",title},{"body",dialog->text()},
                     {"width",dialog->width()},{"height",dialog->height()},{"title_fits",titleFits},
                     {"body_issues",issues},{"buttons_localized",localized},{"image",image}});
-                workflowCase("delete-prompt-readable-"+id,titleFits&&issues.isEmpty()&&localized&&cancel->isDefault());
+                workflowCase("delete-prompt-readable-"+id,titleFits&&issues.isEmpty()&&localized&&!confirm->isDefault()&&!confirm->autoDefault());
                 workflowCase("delete-prompt-default-width-"+id,dialog->width()>=400);
-                observed=true;cancel->click();
+                if(id=="zh"){
+                    QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                    QApplication::sendEvent(dialog,&enter);
+                    workflowCase("delete-prompt-enter-does-not-confirm",dialog->isVisible()&&session_.model()==original);
+                }
+                observed=true;dialog->close();
             });
             timer.start(0);delete_->trigger();timer.stop();
             if(!observed)throw std::runtime_error("The production delete prompt did not open");

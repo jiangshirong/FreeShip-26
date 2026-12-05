@@ -1,4 +1,5 @@
 // Production-action observer. All inputs/files/settings are owned by FreeShip-Tests.
+#include "studio_question.h"
 #include "main_window.h"
 #include "point_coordinate_popup.h"
 #include <QAction>
@@ -64,9 +65,10 @@ void MainWindow::verifyModeling(const QString& request,const QString& output){
                 return;
             }
             if(dialogOp=="delete"){
-                auto* buttons=dialog->findChild<QDialogButtonBox*>();
-                auto* button=buttons?buttons->button(command["cancel"].toBool()?QDialogButtonBox::No:QDialogButtonBox::Yes):nullptr;
                 modelingDialogTimer_->stop();
+                if(command["cancel"].toBool()){dialog->close();return;}
+                auto* question=dynamic_cast<StudioQuestion*>(dialog);
+                auto* button=question?question->choice(QDialog::Accepted):nullptr;
                 if(!button){dialog->reject();finishWorkflow("Delete confirmation role not found");return;}
                 button->click();
                 return;
@@ -138,7 +140,11 @@ void MainWindow::verifyModeling(const QString& request,const QString& output){
             for(auto it=values.begin();it!=values.end();++it)if(!used.contains(it.key())){modelingDialogTimer_->stop();dialog->reject();finishWorkflow("Parameter not discovered: "+it.key());return;}
             workflowArtifacts_[modelingPhase_+"_fields"]=discovered;
             if(!dialog->grab().save(workflowOutput_+"/views/"+modelingPhase_+"-dialog.png")){dialog->reject();finishWorkflow("Cannot save dialog evidence");return;}
-            auto* buttons=dialog->findChild<QDialogButtonBox*>();const bool accept=!command["cancel"].toBool();auto* button=buttons?buttons->button(accept?QDialogButtonBox::Ok:QDialogButtonBox::Cancel):nullptr;
+            auto* buttons=dialog->findChild<QDialogButtonBox*>();
+            if(dialogOp=="appendage")workflowCase("appendage-has-one-window-exit",dialog->windowFlags().testFlag(Qt::WindowCloseButtonHint)&&
+                buttons&&buttons->buttons().size()==1&&buttons->button(QDialogButtonBox::Ok));
+            if(command["cancel"].toBool()){modelingDialogTimer_->stop();dialog->close();return;}
+            auto* button=buttons?buttons->button(QDialogButtonBox::Ok):nullptr;
             if(!button){modelingDialogTimer_->stop();dialog->reject();finishWorkflow("Confirmation role not found");return;}
             modelingDialogTimer_->stop();button->click();return;
         }
@@ -215,11 +221,20 @@ void MainWindow::modelingStep(const QString& method){
             auto* name=pointPopup_?pointPopup_->findChild<QLineEdit*>("PointName"):nullptr;
             auto* type=pointPopup_?pointPopup_->findChild<QComboBox*>():nullptr;
             if(!name||name->isHidden()||!type||!pointPropertiesPage_)throw std::runtime_error("Missing point property fields");
-            auto fields=command["fields"].toObject();if(fields.contains("name"))name->setText(fields["name"].toString());
-            if(fields.contains("vertex_type"))type->setCurrentIndex(fields["vertex_type"].toInt());
-            if(command["cancel"].toBool())pointPopup_->hide();
-            else if(auto* apply=pointPopup_->findChild<QPushButton*>())apply->click();
-            if(!session_.busy())QTimer::singleShot(0,this,[this]{modelingStep("local");});return;
+            const auto fields=command["fields"].toObject();
+            bool changed=false;
+            if(fields.contains("name")&&name->text()!=fields["name"].toString()){
+                name->setText(fields["name"].toString());
+                name->textEdited(name->text());
+                changed=true;
+            }
+            if(fields.contains("vertex_type")&&type->currentIndex()!=fields["vertex_type"].toInt()){
+                type->setCurrentIndex(fields["vertex_type"].toInt());
+                type->activated(type->currentIndex());
+                changed=true;
+            }
+            if(!changed)QTimer::singleShot(0,this,[this]{modelingStep("local");});
+            return;
         }
         QList<QAction*> matches;for(auto* action:findChildren<QAction*>())if(action->property("operation").toString()==op)matches.append(action);
         if(matches.size()==1&&matches[0]->property("model_check_targets").toBool()){

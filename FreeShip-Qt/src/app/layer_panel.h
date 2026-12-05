@@ -16,6 +16,8 @@ public:
     void setEditingEnabled(bool enabled,bool allowList=false);
     bool canDelete(fs::EntityId id) const;
     void previewDelete(fs::EntityId id);
+    bool setLinesPlanIncluded(fs::EntityId id,bool included);
+    bool linesPlanIncluded(const fs::Layer& layer) const;
     bool previewHistory(bool redo);
     void discardPredictions();
     QSet<fs::EntityId> projectedVisibilityChanges() const;

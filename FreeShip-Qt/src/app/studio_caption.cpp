@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "studio_caption.h"
+#include "app/studio_theme.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include <QAbstractNativeEventFilter>
@@ -78,8 +79,8 @@ public:
 protected:
     void paintEvent(QPaintEvent*)override{
         QPainter painter(this);painter.setRenderHint(QPainter::Antialiasing);
-        if(underMouse()||isDown())painter.fillRect(rect(),close_?QColor(isDown()?"#bd353b":"#d94a50"):QColor(isDown()?"#c5dbd2":"#d7e7e0"));
-        painter.setPen(QPen(close_&&(underMouse()||isDown())?Qt::white:QColor("#274b45"),1.3,Qt::SolidLine,Qt::RoundCap));
+        if(underMouse()||isDown())painter.fillRect(rect(),close_?QColor(isDown()?"#bd353b":"#d94a50"):studioColor(isDown()?0xc5dbd2:0xd7e7e0));
+        painter.setPen(QPen(close_&&(underMouse()||isDown())?Qt::white:studioColor(0x274b45),1.3,Qt::SolidLine,Qt::RoundCap));
         const QPointF c=QRectF(rect()).center();
         if(close_){painter.drawLine(c+QPointF(-4.5,-4.5),c+QPointF(4.5,4.5));painter.drawLine(c+QPointF(-4.5,4.5),c+QPointF(4.5,-4.5));}
         else painter.drawLine(c+QPointF(-5,0),c+QPointF(5,0));
@@ -91,8 +92,8 @@ private:
 class StudioCaption final : public QWidget {
 public:
     StudioCaption(QWidget* window,QWidget* tabs):QWidget(window),window_(window){
-        setObjectName("StudioWindowCaption");setFixedHeight(36);setAutoFillBackground(true);
-        auto colors=palette();colors.setColor(QPalette::Window,QColor("#e0ece7"));setPalette(colors);
+        setObjectName("StudioWindowCaption");setFixedHeight(36);setAttribute(Qt::WA_StyledBackground);
+        setStudioStyle(this,"#StudioWindowCaption{background:#e0ece7;}");
         auto* row=new QHBoxLayout(this);row->setContentsMargins(10,0,0,0);row->setSpacing(8);
         icon_=new QLabel(this);icon_->setFixedSize(18,18);icon_->setAttribute(Qt::WA_TransparentForMouseEvents);row->addWidget(icon_);
         title_=new QLabel(this);title_->setMinimumWidth(0);title_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);

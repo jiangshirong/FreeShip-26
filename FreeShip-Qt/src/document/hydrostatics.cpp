@@ -170,6 +170,9 @@ struct Hydrostatics::Impl {
     // Exact stored plane / rotation values only; never quantize a solver key.
     std::map<std::array<float,6>,Volume> balanceVolumes;
     std::map<QByteArray,QJsonArray> crossResults;
+    // One recent draft series, separate from the bounded single-row cache.
+    QByteArray draftTableKey;
+    QJsonArray draftTable;
     std::map<std::pair<std::array<float,4>,std::array<float,4>>,double> auxiliaryAreas;
     std::vector<std::vector<size_t>> layerFaces;
     bool scoped=false;
@@ -334,14 +337,17 @@ struct Hydrostatics::Impl {
                 auto point=[&](size_t i) {auto p=mesh.points[face.points[i>0?piece+i:i]].position;return CutPoint{p.x,mirror?-double(p.y):p.y,p.z};};
                 const std::array<CutPoint,3> points{point(0),point(1),point(2)};
                 const std::array<double,3> sides{evaluate(plane,points[0]),evaluate(plane,points[1]),evaluate(plane,points[2])};
-                if(!detailed) {
-                    if(sides[0]>1e-7 && sides[1]>1e-7 && sides[2]>1e-7)continue;
-                    if(sides[0]<=1e-7 && sides[1]<=1e-7 && sides[2]<=1e-7) {
-                        for(double side:sides)out.draft=std::min(out.draft,float(side));
-                        submerged=true;
-                        if(mirror)triangle(points[0],points[2],points[1]);else triangle(points[0],points[1],points[2]);
-                        continue;
+                if(sides[0]>1e-7 && sides[1]>1e-7 && sides[2]>1e-7)continue;
+                if(sides[0]<=1e-7 && sides[1]<=1e-7 && sides[2]<=1e-7) {
+                    // The polygon clip would emit the same three vertices in
+                    // this order. Keep the identical integration and bounds.
+                    for(size_t i=0;i<size;++i){
+                        out.draft=std::min(out.draft,float(sides[i]));
+                        if(detailed)check(points[i],sides[i]);
                     }
+                    submerged=true;
+                    if(mirror)triangle(points[0],points[2],points[1]);else triangle(points[0],points[1],points[2]);
+                    continue;
                 }
                 polygon.clear();auto a=points[size-1];double sa=sides[size-1];
                 for(size_t i=0;i<size;++i) {
@@ -414,9 +420,13 @@ struct Hydrostatics::Impl {
             }
         };
         size_t count=0;
+        // With no transverse component in the cutting plane or the
+        // projection, both sides produce the same quantized XZ polygon.
+        const bool identicalProjection=water.coefficients()[1]==0&&(!rotation||rotation->sh==0);
         for(auto f:faces) {
             if(++count%256==0)job.check();const auto& face=mesh.faces[f];
-            for(int mirror=0;mirror<(input.layers[face.layer].symmetric?2:1);++mirror) {
+            const int copies=!identicalProjection&&input.layers[face.layer].symmetric?2:1;
+            for(int mirror=0;mirror<copies;++mirror) {
                 auto point=[&](size_t i){const auto v=mesh.points[face.points[i]].position;return CutPoint{v.x,mirror?-double(v.y):v.y,v.z};};
                 for(size_t i=2;i<face.points.size();++i) {
                     const std::array<CutPoint,3> triangle{point(0),point(i-1),point(i)};
@@ -1150,6 +1160,7 @@ double Hydrostatics::longitudinalSpan() const {return double(impl_->maximum.x)-i
 void Hydrostatics::updateSectionDefinitions(const Fbm& source){
     const Settings next(source);impl_->settings.stations=next.stations;impl_->settings.waterlines=next.waterlines;
     impl_->presentationResult={};impl_->singleResults.clear();impl_->auxiliaryResults.clear();
+    impl_->draftTableKey.clear();impl_->draftTable={};
 }
 bool Hydrostatics::updateCompatibleSource(const Fbm &source,const QJsonObject &bindings) {
     auto &h=*impl_;
@@ -1161,8 +1172,10 @@ bool Hydrostatics::updateCompatibleSource(const Fbm &source,const QJsonObject &b
         h.presentationRow={};h.presentationResult={};h.fullCuts.clear();h.fullCutSegments=0;h.projections.clear();
         h.singleResults.clear();h.auxiliaryResults.clear();h.auxiliaryVolumes.clear();h.auxiliaryAreas.clear();
         h.balanceVolumes.clear();h.crossResults.clear();
+        h.draftTableKey.clear();h.draftTable={};
     }else if(planes(next.stations)!=planes(h.settings.stations)||planes(next.waterlines)!=planes(h.settings.waterlines)){
         h.presentationResult={};h.singleResults.clear();h.auxiliaryResults.clear();
+        h.draftTableKey.clear();h.draftTable={};
     }
     if(h.encoding!=bindings.value("fbm_encoding").toString("cp1252"))h.auxiliaryResults.clear();
     h.principalDimensions=source.calculationParameters()["principal_dimensions"].toObject();
@@ -1280,19 +1293,22 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
     QJsonArray rows;double primaryMs=0,auxiliaryMs=0;
     const int total=mode=="cross"?int(angles.size()*masses.size()):int(drafts.size());
     const QByteArray crossKey=mode=="cross"?QJsonDocument(named?QJsonObject{{"inputs",inputs},{"perpendiculars",h.principalDimensions}}:inputs).toJson(QJsonDocument::Compact):QByteArray{};
+    const auto draftKey=mode=="table"?QJsonDocument(inputs).toJson(QJsonDocument::Compact):QByteArray{};
     if(progress)progress(0,total);
     if(mode=="cross") {
         const auto cached=h.crossResults.find(crossKey);
         if(cached!=h.crossResults.end()) {
-            job.check();
             rows=cached->second;
             for(qsizetype i=0;i<rows.size();++i){auto row=rows[i].toObject();row["evaluations"]=0;rows[i]=row;}
-            out["rows"]=rows;out["elapsed_ms"]=double(job.clock.elapsed());out["mesh_build_ms"]=h.buildMs;
-            out["volume_evaluations"]=0;out["section_evaluations"]=0;out["cache_hits"]=rows.size();out["result_cache_hit"]=true;
-            out["auxiliary_area_evaluations"]=0;out["auxiliary_family_ms"]=QJsonObject{};
-            out["primary_ms"]=job.clock.nsecsElapsed()/1e6;out["auxiliary_ms"]=0;
-            if(progress)progress(total,total);return out;
         }
+    }else if(mode=="table"&&draftKey==h.draftTableKey)rows=h.draftTable;
+    if(!rows.isEmpty()){
+        job.check();
+        out["rows"]=rows;out["elapsed_ms"]=double(job.clock.elapsed());out["mesh_build_ms"]=h.buildMs;
+        out["volume_evaluations"]=0;out["section_evaluations"]=0;out["cache_hits"]=rows.size();out["result_cache_hit"]=true;
+        out["auxiliary_area_evaluations"]=0;out["auxiliary_family_ms"]=QJsonObject{};
+        out["primary_ms"]=job.clock.nsecsElapsed()/1e6;out["auxiliary_ms"]=0;
+        if(progress)progress(total,total);return out;
     }
     try {
         if(mode=="cross")for(size_t ci=0;ci<masses.size();++ci) {
@@ -1361,9 +1377,16 @@ QJsonObject Hydrostatics::calculate(const QJsonObject &request,const QString &ca
         }
         auxiliaryMs=job.clock.nsecsElapsed()/1e6-primaryMs;
     } catch(const Cancelled &e) {out["cancelled"]=true;out["message"]=QString::fromUtf8(e.what());}
-    if(mode=="cross" && !out["cancelled"].toBool() && rows.size()==total) {
+    if((mode=="cross"||mode=="table")&&!out["cancelled"].toBool()&&rows.size()==total){
         const bool complete=std::all_of(rows.cbegin(),rows.cend(),[](const QJsonValue &row){return row.toObject()["status"]=="ok";});
-        if(complete){if(h.crossResults.size()>=16)h.crossResults.clear();h.crossResults[crossKey]=rows;}
+        if(complete&&mode=="cross"){
+            if(h.crossResults.size()>=16)h.crossResults.clear();
+            h.crossResults[crossKey]=rows;
+        }
+        if(complete&&mode=="table"&&drafts.size()*(1+h.settings.stations.size())<=20000){
+            h.draftTableKey=draftKey;
+            h.draftTable=rows;
+        }
     }
     out["result_cache_hit"]=false;
     out["rows"]=rows;out["elapsed_ms"]=double(job.clock.elapsed());out["mesh_build_ms"]=h.buildMs;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "studio_ui.h"
+#include "app/studio_theme.h"
 #include "studio_motion.h"
 #include "ui_language.h"
 #include <QCheckBox>
@@ -79,7 +80,7 @@ private:
 class PdfExportDialog final : public QDialog {
 public:
     explicit PdfExportDialog(QWidget* parent):QDialog(parent),preview(this),
-        fit(uiText("适合单页"),this),buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,this) {
+        fit(uiText("适合单页"),this),buttons(QDialogButtonBox::Ok,this) {
         setWindowIcon(studioFormatWindowIcon("PDF"));setProperty("studio_window_icon","format:PDF");
         resize(840,530);
         auto* box=new QVBoxLayout(this);
@@ -89,7 +90,7 @@ public:
         scaleOptions.setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         settings->addLayout(&pageOptions);
         divider=new QFrame(this);divider->setFrameShape(QFrame::HLine);
-        divider->setStyleSheet("color:#d8e2dc;");settings->addWidget(divider);
+        setStudioStyle(divider,"color:#d8e2dc;");settings->addWidget(divider);
         settings->addLayout(&scaleOptions);settings->addStretch();
         columns->setSpacing(20);
         auto* right=previewColumn_=new QVBoxLayout;columns->addLayout(right,1);
@@ -100,10 +101,8 @@ public:
         right->addWidget(&preview,1);
         box->addWidget(&buttons);
         buttons.button(QDialogButtonBox::Ok)->setText(uiText("确定"));
-        buttons.button(QDialogButtonBox::Cancel)->setText(uiText("取消"));
         fit.setObjectName("PdfFitSinglePage");
         connect(&buttons,&QDialogButtonBox::accepted,this,&QDialog::accept);
-        connect(&buttons,&QDialogButtonBox::rejected,this,&QDialog::reject);
     }
     void addScale(QWidget* fields,bool showFit=true) {
         divider->setVisible(pageOptions.rowCount()>0);

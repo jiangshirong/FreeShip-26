@@ -11,6 +11,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QElapsedTimer>
+#include <QThread>
+#include <future>
 #include <QCryptographicHash>
 #include <QFontMetrics>
 #include <algorithm>
@@ -785,6 +787,19 @@ class Builder {
                 }
     }
     LinesplanOutput run(const QString& cacheDirectory,const QByteArray& engine,const DisplayReady& displayReady,bool displayOnly) {
+        // The display envelope only reads the immutable refined mesh. Its
+        // serialization can overlap section indexing and spline sampling.
+        const auto buildDisplay=[&]{
+            QElapsedTimer clock;
+            clock.start();
+            auto output=buildSurfaceDisplay(d,mesh);
+            return std::pair{std::move(output),clock.nsecsElapsed()/1e6};
+        };
+        std::future<std::pair<QByteArray,double>> surfaceJob;
+        if(d.surfaceDisplay&&mesh.faces.size()>=8192&&!d.sections.empty()&&QThread::idealThreadCount()>=4){
+            try{surfaceJob=std::async(std::launch::async,buildDisplay);}
+            catch(const std::system_error&){/* Keep the serial route if no worker can start. */}
+        }
         QElapsedTimer timer;
         timer.start();
         // Current upper layer simplifies only rebuilt curves. The surface's
@@ -837,9 +852,8 @@ class Builder {
         }
         out.sectionDisplay = QJsonDocument(QJsonObject{{"format","FreeShipSectionDisplay"},
                                   {"version",1},{"sections",viewSections}}).toJson(QJsonDocument::Compact);
-        QElapsedTimer displayTimer;displayTimer.start();
-        out.surfaceDisplay=buildSurfaceDisplay(d,mesh);
-        const double displayMs=displayTimer.nsecsElapsed()/1e6;
+        auto [surface,displayMs]=surfaceJob.valid()?surfaceJob.get():buildDisplay();
+        out.surfaceDisplay=std::move(surface);
         // Four-view data has no dependency on the sheet layout, fills or DXF.
         // Publish it before doing any of those operations, from the same mesh.
         if(displayReady)displayReady(out.sectionDisplay,out.surfaceDisplay);

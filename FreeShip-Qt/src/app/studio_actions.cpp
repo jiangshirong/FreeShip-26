@@ -1,11 +1,15 @@
+#include "studio_question.h"
 #include "about_dialog.h"
+#include "developer_mode.h"
 #include "shortcuts_dialog.h"
 #include "tutorial_dialog.h"
 #include "update_controller.h"
 #include "app/ui_language.h"
 #include "core/model_checks.h"
 #include "main_window.h"
+#include "modeling_length_unit.h"
 #include "point_coordinate_popup.h"
+#include "render/hull_line_palette.h"
 #include "studio_view_grid.h"
 #include "section_dialog.h"
 #include "station_template_dialog.h"
@@ -35,6 +39,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QStatusBar>
@@ -49,6 +54,31 @@
 #include <utility>
 
 namespace {
+QIcon paletteSample(const fs::presentation::HullReviewPalette& palette) {
+    QIcon icon;
+    for (const int scale : {1,2,3}) {
+        QPixmap image(16*scale,16*scale);
+        image.setDevicePixelRatio(scale);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(QColor::fromRgb(palette.lines.edge),.7));
+        painter.setBrush(QColor::fromRgb(palette.canvas));
+        painter.drawRoundedRect(QRectF(.6,.6,14.8,14.8),3,3);
+        painter.setPen(QPen(QColor::fromRgb(palette.lines.section),1.2,Qt::SolidLine,Qt::RoundCap));
+        painter.drawLine(QPointF(3.5,10.6),QPointF(12.5,10.6));
+        painter.setPen(QPen(QColor::fromRgb(palette.lines.crease),1.6,Qt::SolidLine,Qt::RoundCap));
+        painter.drawLine(QPointF(7.5,6.4),QPointF(8.8,6.4));
+        painter.drawLine(QPointF(11.1,6.4),QPointF(12.5,6.4));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor::fromRgb(palette.points.regular));
+        painter.drawEllipse(QPointF(4.5,6.4),1.45,1.45);
+        painter.end();
+        icon.addPixmap(image);
+    }
+    return icon;
+}
+
 using DisplayFlag=bool fs::ModelSnapshot::*;
 const QHash<QString,DisplayFlag> DisplayFlags{
     {"both_sides",&fs::ModelSnapshot::bothSides},
@@ -89,9 +119,8 @@ fs::EntityId chooseLayer(const fs::ModelSnapshot& model,QWidget* parent,const QS
     dialog.setAttribute(Qt::WA_DontShowOnScreen,hidden);
     auto* layout=new QVBoxLayout(&dialog);auto* field=new QComboBox;
     for(const auto& layer:model.layers)field->addItem(layerDisplayName(layer),QVariant::fromValue(layer.id));
-    layout->addWidget(field);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
-    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    layout->addWidget(field);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok);
+    QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);layout->addWidget(buttons);
     return runStudioDialog(dialog)==QDialog::Accepted?field->currentData().toULongLong():0;
 }
 }
@@ -188,7 +217,8 @@ void MainWindow::updateDisplayControls() {
     const bool enabled=canEditDisplay();
     for(auto* toggle:displayToggles_){
         const auto key=toggle->property("operation").toString();
-        toggle->setEnabled(enabled&&hasDisplayData(model.get(),key));
+        const bool placingFlowlines=key=="show_flowlines"&&addFlow_&&addFlow_->isChecked();
+        toggle->setEnabled(enabled&&!placingFlowlines&&hasDisplayData(model.get(),key));
         toggle->setChecked(model&&displaySetting(*model,key).toBool());
     }
     for(auto* action:findChildren<QAction*>()){
@@ -196,7 +226,11 @@ void MainWindow::updateDisplayControls() {
         if(operation=="section_visibility"){
             const int kind=action->property("section_kind").toInt();
             action->setEnabled(model&&std::any_of(model->sections.cbegin(),model->sections.cend(),[kind](const auto& section){return section.kind==kind;}));
-        }else if(operation=="overlay_hydro")action->setEnabled(model&&model->overlay.hydroAvailable);
+        }else if(operation=="hydro_display_menu")action->setEnabled(bool(model));
+        else if(const auto feature=action->property("hydro_display_feature");feature.isValid()){
+            action->setEnabled(model&&session_.ready()&&!session_.busy());
+            action->setChecked(model&&model->hydroFeatures[feature.toInt()]);
+        }
     }
     const bool canScale=enabled&&hasDisplayData(model.get(),"curvature_scale")&&model->showCurvature;
     if(increaseCurvature_)increaseCurvature_->setEnabled(canScale&&model->curvatureScale*1.1<=1e9);
@@ -292,20 +326,40 @@ void MainWindow::buildStudioShell() {
     connect(increaseCurvature_,&QAction::triggered,this,[this]{requestDisplayChange("curvature_scale",double(float(displayModel()->curvatureScale*1.1)));});
     connect(decreaseCurvature_,&QAction::triggered,this,[this]{requestDisplayChange("curvature_scale",double(float(displayModel()->curvatureScale/1.1)));});
     auto* grid=action(uiText("网格"),"Grid","overlay_grid");grid->setProperty("viewPreference","overlay_grid");grid->setCheckable(true);grid->setChecked(true);visibilityMenu->addAction(grid);
-    auto* hydro=action(uiText("静水力数据"),"Hydrostatics","overlay_hydro");hydro->setProperty("viewPreference","overlay_hydro");hydro->setCheckable(true);hydro->setChecked(true);visibilityMenu->addAction(hydro);
+    auto* hydroMenu=visibilityMenu->addMenu(studioIcon("Hydrostatics"),uiText("静水力数据"));
+    bindUiText(hydroMenu,"title","静水力数据");
+    hydroMenu->menuAction()->setProperty("operation","hydro_display_menu");
+    hydroMenu->setProperty("studio_menu_has_help",true);
+    // Indices follow the FBM hydrostatic feature flags in ModelSnapshot.
+    constexpr struct {const char* field;const char* label;const char* icon;int index;} features[]{
+        {"hydro_displacement","排水量和浮心","HydroDisplacement",0},
+        {"hydro_sectional_areas","横剖面面积曲线","HydroSectionalAreas",2},
+        {"hydro_metacentric_height","稳心高度 KM","HydroMetacentre",3},
+        {"hydro_lcf","纵向漂心","HydroFlotation",4},
+        {"hydro_lateral_area","侧投影面积和形心","HydroLateralArea",1},
+    };
+    for(const auto& entry:features){
+        auto* option=hydroMenu->addAction(studioIcon(entry.icon),uiText(entry.label));
+        bindUiText(option,"text",entry.label);
+        if(entry.index==3)bindUiText(option,"studio_menu_help","以船体最低点为基准");
+        option->setProperty("operation",entry.field);
+        option->setProperty("hydro_display_feature",entry.index);
+        option->setCheckable(true);
+        connect(option,&QAction::triggered,this,[this,field=QString::fromLatin1(entry.field)](bool checked){
+            if(!session_.ready()||session_.busy()||!session_.updateProject({{field,checked}}))
+                updateDisplayControls();
+        });
+    }
     auto* curveVisible=action(uiText("控制曲线"),"NewCurve","show_control_curves");bindDisplayToggle(curveVisible);visibilityMenu->addAction(curveVisible);
-    auto* flowMenu=visibilityMenu->addMenu(uiText("流线"));
-    flowMenu->setIcon(studioIcon("Flowlines"));
-    auto* flowVisible=action(uiText("显示流线"),"Flowlines","show_flowlines");bindDisplayToggle(flowVisible);flowMenu->addAction(flowVisible);
-    addFlow_=action(uiText("添加流线"),"Flowlines","create_flowline");addFlow_->setCheckable(true);flowMenu->addAction(addFlow_);
-    connect(addFlow_,&QAction::triggered,this,[this](bool checked){if(checked)beginFlowline();else endFlowline();});
+    auto* flowVisible=action({},"Flowlines","show_flowlines");
+    bindUiText(flowVisible,"text","流线");
+    bindDisplayToggle(flowVisible);
+    visibilityMenu->addAction(flowVisible);
     auto* markers=action(uiText("参考曲线"),"Markers","show_markers");bindDisplayToggle(markers);
     connect(grid,&QAction::toggled,this,[this](bool value){for(auto* view:views_)view->setGridVisible(value);});
-    connect(hydro,&QAction::toggled,this,[this](bool value){for(auto* view:views_)view->setHydroVisible(value);});
-    connect(visibilityMenu,&QMenu::aboutToShow,this,[this,grid,hydro]{
-        QSignalBlocker a(grid),b(hydro);
+    connect(visibilityMenu,&QMenu::aboutToShow,this,[this,grid]{
+        const QSignalBlocker guard(grid);
         grid->setChecked(views_.front()->gridVisible());
-        hydro->setChecked(views_.front()->hydroVisible());
     });
     const QStringList operations{"translate","scale","rotate","extrude","mirror"};
     const QStringList transformNames{uiText("移动所选对象…"),uiText("缩放所选对象…"),uiText("旋转所选对象…"),uiText("挤出所选边…"),uiText("镜像所选面…")};
@@ -320,6 +374,14 @@ void MainWindow::buildStudioShell() {
     checksMenu->addAction(checkModel);modelingActions_.append(checkModel);
     connect(checkModel,&QAction::triggered,this,&MainWindow::modelCheckDialog);
     auto* tools=group("工具","Tools",toolsMenu_);
+    addFlow_=action({},"Flowlines","create_flowline");
+    bindUiText(addFlow_,"text","添加流线");
+    addFlow_->setCheckable(true);
+    toolsMenu_->addAction(addFlow_);
+    connect(addFlow_,&QAction::triggered,this,[this](bool checked){
+        if(checked)beginFlowline();
+        else addFlow_->setChecked(true);
+    });
     compareModels_=action(uiText("比较船模…"),"Sections","compare_models");
     compareModels_->setObjectName("StudioCompareModels");
     connect(compareModels_,&QAction::triggered,this,[this]{openHullComparison();});
@@ -333,6 +395,37 @@ void MainWindow::buildStudioShell() {
     connect(stationEditorAction_,&QAction::triggered,this,&MainWindow::openStationEditor);
     buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,checksMenu);
     visibilityMenu->addActions({markers,normals,curvature,decreaseCurvature_,increaseCurvature_});
+    auto* paletteMenu=visibilityMenu->addMenu(QString{});
+    bindUiText(paletteMenu,"title","点线配色审阅");
+    paletteMenu->setIcon(studioIcon("FillColor"));
+    auto* paletteAction=paletteMenu->menuAction();
+    paletteAction->setProperty("operation","viewport_palette_review");
+    auto* paletteChoices=new QActionGroup(paletteMenu);
+    const auto addPalette=[&](const char* label,const char* key,fs::presentation::HullPalettePreview mode,
+                              const QIcon& icon={}){
+        auto* item=paletteMenu->addAction(icon,QString{});
+        bindUiText(item,"text",label);
+        item->setProperty("palette_preview",QString::fromLatin1(key));
+        item->setCheckable(true);
+        paletteChoices->addAction(item);
+        connect(item,&QAction::triggered,this,[this,mode]{
+            for(auto* canvas:views_)canvas->setPalettePreview(mode);
+        });
+        return item;
+    };
+    auto* currentPalette=addPalette("当前配色","current",fs::presentation::HullPalettePreview::Current);
+    currentPalette->setChecked(true);
+    for(const auto& palette:fs::presentation::hullReviewPalettes)
+        addPalette(palette.label,palette.key,palette.id,paletteSample(palette));
+    auto& developerMode=DeveloperMode::toggle();
+    paletteAction->setVisible(developerMode.isChecked());
+    connect(&developerMode,&QAction::toggled,this,[paletteMenu,currentPalette](bool enabled){
+        if(!enabled){
+            paletteMenu->hide();
+            currentPalette->trigger();
+        }
+        paletteMenu->menuAction()->setVisible(enabled);
+    });
     for(auto* view:views_){
         view->onPopulateContextMenu=[](QMenu& menu){
             for(auto* item:menu.actions()){
@@ -375,9 +468,11 @@ void MainWindow::buildStudioShell() {
         connect(a,&QAction::toggled,this,[this,i](bool value){for(auto* view:views_)view->setSectionVisible(i+1,value);});}
     auto* lines=action(uiText("型线图"),"LinesPlan","lines_window");linesAction_=lines;connect(lines,&QAction::triggered,this,&MainWindow::openLinesWindow);
     lines->setProperty("studio_opens_dialog",true);
+    auto* recent=action(uiText("最近打开"),"History","recent_files");
+    recent->setProperty("studio_opens_dialog",true);
+    connect(recent,&QAction::triggered,this,&MainWindow::openRecentFiles);
     auto* net=action(uiText("控制网格"),"ControlNet");net->setProperty("viewPreference","control_net");net->setCheckable(true);net->setChecked(true);
     connect(net,&QAction::toggled,this,[this](bool value){for(auto* view:views_)view->setControlNetVisible(value);});
-    for(auto* view:views_)view->onShowControlNet=[net]{if(!net->isChecked())net->trigger();};
     const std::array<QString,4> names{uiText("纵剖面"),uiText("横剖面"),uiText("俯视图"),uiText("透视图")};
     const std::array<QString,4> icons{"ViewProfile","ViewBody","ViewPlan","ViewPerspective"};
     for(size_t i=0;i<4;++i){
@@ -402,11 +497,11 @@ void MainWindow::buildStudioShell() {
         while(showShortcutGuide(this,languageShortcut_,[this]{switchUiLanguage();},&activeTab)){}
     });
     bar->addGroup({menu,points,edges,faces,visibility,checks,tools,calculations},QColor(237,244,248));
-    bar->addGroup({project_,sections,lines},QColor(248,243,232));
+    bar->addGroup({project_,sections,lines,recent},QColor(248,243,232));
     bar->addGroup({net,viewActions_[1],viewActions_[0],viewActions_[2],viewActions_[3]},QColor(229,239,223));
     auto* tutorial=action(uiText("教程"),"Tutorial","tutorial");tutorial->setProperty("studio_opens_dialog",true);
     connect(tutorial,&QAction::triggered,this,[this]{
-        showTutorialGuide(this,[this]{requestRotationGuide(true);},session_.ready());
+        showTutorialGuide(this);
     });
     bar->addGroup({tutorial,shortcuts,about},QColor(241,235,243));
     auto* header=new QWidget(this);auto* headerLayout=new QVBoxLayout(header);
@@ -542,19 +637,12 @@ void MainWindow::deleteSelection() {
     const auto selected=kind==HullEntity::Point?selection_:entitySelection_;
     if(!session_.ready()||session_.busy()||selected.isEmpty())return;
     const auto model=session_.model();
-    QDialog question(this);setStudioWindowIcon(&question,"DeleteSelected");question.setWindowTitle(uiText("删除所选对象"));
+    const bool auxiliary=kind==HullEntity::Curve||kind==HullEntity::Flowline;
+    StudioQuestion question(uiText("删除所选对象"),auxiliary?uiText("删除所选曲线？船体控制网会保留。"):uiText("删除所选对象及依赖它们的边、面？"),this);
+    setStudioWindowIcon(&question,"DeleteSelected");
     question.setProperty("modeling_operation","delete");
     question.setAttribute(Qt::WA_DontShowOnScreen,workflow_);
-    auto* layout=new QVBoxLayout(&question);
-    const bool auxiliary=kind==HullEntity::Curve||kind==HullEntity::Flowline;
-    layout->addWidget(new StudioMessage(StudioMessageRole::Warning,auxiliary?uiText("删除所选曲线？船体控制网会保留。"):uiText("删除所选对象及依赖它们的边、面？")));
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Yes|QDialogButtonBox::No);
-    buttons->button(QDialogButtonBox::Yes)->setText(uiText("确认"));
-    buttons->button(QDialogButtonBox::Yes)->setAutoDefault(false);
-    buttons->button(QDialogButtonBox::No)->setText(uiText("取消"));
-    buttons->button(QDialogButtonBox::No)->setDefault(true);
-    connect(buttons,&QDialogButtonBox::accepted,&question,&QDialog::accept);
-    connect(buttons,&QDialogButtonBox::rejected,&question,&QDialog::reject);layout->addWidget(buttons);
+    question.addChoice(uiText("确认"));
     if(runStudioDialog(question)!=QDialog::Accepted)return;
     if(!session_.ready()||session_.busy()||session_.model()!=model){showError(uiText("船模已更改，请重新打开此窗口。"));return;}
     if(auxiliary)session_.editAuxiliary("delete",{{"kind",kind==HullEntity::Curve?"curve":"flow"},{"ids",ids(selected)}});
@@ -563,12 +651,21 @@ void MainWindow::deleteSelection() {
 void MainWindow::beginFlowline(){
     if(!session_.ready()||session_.busy())return;
     endPointPlacement();
-    tabs_->setCurrentIndex(0);for(auto* view:views_){view->setFillVisible(false);view->setFlowPlacement(true);}
-    showStatusMessage(uiText("在横剖、纵剖或俯视图连续点击流线起点；Esc 或右键结束。"),StudioMessageRole::Explanation);
+    tabs_->setCurrentIndex(0);
+    const QJsonObject visibility{{"show_flowlines",true}};
+    rememberDisplayChanges(visibility);
+    restoredDisplay_["show_flowlines"]=true;
+    for(auto* view:views_)view->setFlowPlacement(true);
+    updateDisplayControls();
+    showStatusMessage(uiText("在横剖、纵剖或俯视图连续点击流线起点。按 Esc 退出。"),StudioMessageRole::Explanation);
 }
 void MainWindow::endFlowline(){
     for(auto* view:views_)if(view&&view->flowPlacement())view->setFlowPlacement(false);
-    if(addFlow_){QSignalBlocker block(addFlow_);addFlow_->setChecked(false);}
+    if(addFlow_&&addFlow_->isChecked()){
+        QSignalBlocker block(addFlow_);
+        addFlow_->setChecked(false);
+        updateDisplayControls();
+    }
 }
 void MainWindow::openStationEditor(){
     if(!session_.ready()||session_.busy())return;
@@ -731,7 +828,6 @@ void MainWindow::openStationEditor(){
     stationEditor_->raise();
     stationEditor_->activateWindow();
     stationCanvas_->setFocus();
-    if(!session_.scene())session_.ensureDrawing();
 }
 void MainWindow::refreshStationEditor(){
     if(!stationEditor_)return;
@@ -746,8 +842,10 @@ void MainWindow::refreshStationEditor(){
     {
         const QSignalBlocker block(stationTable_);
         const QString label=uiText("站");
-        const QString heading=model&&model->units=="imperial"?QStringLiteral("X (ft)"):QStringLiteral("X (m)");
+        const auto unit=modelingLengthUnit(model?model->units:QString{});
+        const QString heading=QStringLiteral("X (%1)").arg(unit.symbol);
         const bool firstLayout=!stationTable_->horizontalHeaderItem(0);
+        const bool changedUnit=firstLayout||stationTable_->horizontalHeaderItem(1)->text()!=heading;
         if(firstLayout||stationTable_->horizontalHeaderItem(0)->text()!=label||
            stationTable_->horizontalHeaderItem(1)->text()!=heading)
             stationTable_->setHorizontalHeaderLabels({label,heading});
@@ -758,17 +856,17 @@ void MainWindow::refreshStationEditor(){
                 selected=row;
             const auto number=QString::number(station->index+1);
             auto* id=stationTable_->item(row,0);
-            if(id&&id->text()==number&&id->data(Qt::UserRole).toDouble()==station->distance)continue;
+            if(!changedUnit&&id&&id->text()==number&&id->data(Qt::UserRole).toDouble()==station->distance)continue;
             id=new QTableWidgetItem(number);
             id->setData(Qt::UserRole,station->distance);
             id->setData(Qt::UserRole+1,station->index);
             id->setTextAlignment(Qt::AlignCenter);
             stationTable_->setItem(row,0,id);
-            auto* coordinate=new QTableWidgetItem(QString::number(station->distance,'f',3));
+            auto* coordinate=new QTableWidgetItem(QString::number(unit.display(station->distance),'f',3));
             coordinate->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
             stationTable_->setItem(row,1,coordinate);
         }
-        if(firstLayout)stationTable_->resizeColumnsToContents();
+        if(changedUnit)stationTable_->resizeColumnsToContents();
         if(!stations.isEmpty()&&stationTable_->currentRow()!=selected)stationTable_->selectRow(selected);
     }
     const auto* station=stations.isEmpty()?nullptr:stations[selected];
@@ -824,7 +922,7 @@ void MainWindow::beginPointPlacement(){
     setSelectionKind(HullEntity::Point);
     if(placePoint_){QSignalBlocker block(placePoint_);placePoint_->setChecked(true);}
     tabs_->setCurrentIndex(0);
-    for(auto* view:views_){view->setFillVisible(false);view->setControlNetVisible(true);view->setPointPlacement(true);}
+    for(auto* view:views_){view->setFillVisible(false);view->setPointPlacement(true);}
     showStatusMessage(uiText("主视图的横剖面在 X = 0 放点。Esc 或右键结束。"),StudioMessageRole::Explanation);
 }
 void MainWindow::endPointPlacement(){
@@ -860,22 +958,25 @@ void MainWindow::ensurePointPopup(HullView* view){
     auto* host=view==stationCanvas_?static_cast<QWidget*>(view):workspaceOverlayHost();
     if(!pointPopup_){
         pointPopup_=new PointCoordinatePopup(host);
-        pointPopup_->canUndoPlacement=[this]{return canUndoPlacement();};
-        pointPopup_->undoPlacement=[this]{undoPlacement();};
-        pointPopup_->onCancelPlacement=[this]{endPointPlacement();};
+        pointPopup_->onHistory=[this](bool redo){(redo?redo_:undo_)->trigger();};
+        pointPopup_->onClose=[this]{endPointPlacement();};
         pointPopup_->onProperties=[this](fs::EntityId id,const QString& name,int type){
             auto m=session_.model();if(!session_.ready()||session_.busy()||!m||m->documentId!=pointPopupDocument_||m->revision!=pointPopupRevision_||id!=selected_)return;
             const auto* p=m->point(id);if(!p)return;
-            if((p->name==name&&p->vertexType==type)||session_.editModeling("point_properties",{{"ids",QJsonArray{double(id)}},{"name",name},{"vertex_type",type}}))pointPopup_->hide();
+            if(p->name==name&&p->vertexType==type)return;
+            pointPopup_->editBase=m;
+            if(!session_.editModeling("point_properties",{{"ids",QJsonArray{double(id)}},{"name",name},{"vertex_type",type}}))
+                pointPopup_->editBase.reset();
         };
         pointPopup_->onApply=[this](fs::EntityId pointId,fs::Vec3 position){
             const auto model=session_.model();
             if(!session_.ready()||session_.busy()||!model||model->documentId!=pointPopupDocument_||model->revision!=pointPopupRevision_)return;
             const auto* point=model->point(pointId);if(!point||point->locked||pointId!=selected_)return;
             const bool unchanged=point->position.x==position.x&&point->position.y==position.y&&point->position.z==position.z;
-            if(selectedPointView_&&!selectedPointView_->pointPlacement()){
-                if(!unchanged)selectedPointView_->onPointsMoved({{pointId,position}});
-            }else if(unchanged||session_.movePoint(pointId,position))pointPopup_->hide();
+            if(unchanged||!selectedPointView_)return;
+            pointPopup_->editBase=model;
+            selectedPointView_->onPointsMoved({{pointId,position}});
+            if(!session_.busy())pointPopup_->editBase.reset();
         };
     }else if(pointPopup_->parentWidget()!=host){
         pointPopup_->setParent(host);

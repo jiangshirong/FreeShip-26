@@ -378,7 +378,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
 
         setSelectionKind(HullEntity::Edge);
         auto* view=views_[1];
-        view->selectDisplayMode("inspect_lines");
+        view->selectDisplayMode("wireframe");
         QSet<fs::EntityId> edges;
         for(const auto& edge:original->edges)if(edge.id%8!=0)edges.insert(edge.id);
         const auto paint=[&]{
@@ -406,7 +406,7 @@ void MainWindow::auditViewGridResize(bool frameTiming,bool shaded){
         metrics["selected_four_view_ms"]=selectedAll;
         view->grab().save(workflowOutput_+"/views/dense-selected-edges.png");
         auto* plan=views_[2];
-        plan->selectDisplayMode("inspect_lines");
+        plan->selectDisplayMode("wireframe");
         selectEntities(HullEntity::Edge,edges);
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         workflowCase("dense-viewport.plan-keeps-selection",plan->selectedEntities()==edges);

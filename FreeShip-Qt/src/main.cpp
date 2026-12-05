@@ -8,6 +8,7 @@
 #include "app/preferences_dialog.h"
 #include "app/preferences_store.h"
 #include "app/studio_caption.h"
+#include "app/spreadsheet_transfer.h"
 #include <QAbstractScrollArea>
 #include <QApplication>
 #include <QDoubleSpinBox>
@@ -59,6 +60,7 @@ class NumericWheelFilter final : public QObject {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    spreadsheet::installClipboard();
     applyStudioToolTipPolicy();
     NumericWheelFilter numericWheelFilter;
     app.installEventFilter(&numericWheelFilter);

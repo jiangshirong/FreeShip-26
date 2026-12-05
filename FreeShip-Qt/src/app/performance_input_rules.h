@@ -27,12 +27,17 @@ inline void checkPerformanceInputs(const QString& method,const QMap<QString,doub
     };
     const auto number=[](double v){return QString::number(v,'g',8);};
     const auto visibleValue=[&](const QString& key,double v,const QString& unit){
-        const auto text=hollenbachFeedback::entryText(v,editors.value(key).decimals);
-        return unit.isEmpty()?text:text+" "+unit;
+        const auto editor=editors.value(key);
+        const auto text=hollenbachFeedback::entryText(v*editor.displayScale,editor.decimals);
+        const auto symbol=editor.displayUnit.isEmpty()?unit:editor.displayUnit;
+        return symbol.isEmpty()?text:text+" "+symbol;
     };
     const auto entryLimit=[&](const QString& key,double value,const QString& unit,bool lower,bool open=false){
-        const auto boundary=hollenbachFeedback::entryBound({value,"范围",open},1.,editors.value(key).decimals,lower);
-        return visibleValue(key,boundary,unit);
+        const auto editor=editors.value(key);
+        const auto boundary=hollenbachFeedback::entryBound({value,"范围",open},1./editor.displayScale,editor.decimals,lower);
+        const auto text=hollenbachFeedback::entryText(boundary,editor.decimals);
+        const auto symbol=editor.displayUnit.isEmpty()?unit:editor.displayUnit;
+        return symbol.isEmpty()?text:text+" "+symbol;
     };
     const auto ordered=[&](const QString& lowerKey,const QString& upperKey,const QString& lowerName,
                            const QString& upperName,const QString& unit,bool strict){
@@ -113,8 +118,11 @@ inline void checkPerformanceInputs(const QString& method,const QMap<QString,doub
         for(int n=from;n<=to;++n)positive({edit(n)});
     };
     const auto range=[&](const QString& key,double lower,double upper){
-        if(value(key)<lower||value(key)>upper)
+        if(value(key)>=lower&&value(key)<=upper)return;
+        if(editors.value(key).displayUnit.isEmpty())
             mark(key,QString(uiText("允许范围为 %1 至 %2。")).arg(lower).arg(upper));
+        else
+            allow(key,"",lower,upper,"方法适用范围",true);
     };
     const auto start=value("StartSpeedBox"),end=value("EndSpeedBox"),step=value("StepSpeedBox");
     if(method=="delft"){
@@ -175,15 +183,16 @@ inline void checkPerformanceInputs(const QString& method,const QMap<QString,doub
             const float cp=value("CpBox");
             if(fs::legacyUnitCoefficientInvalid(cp,false))
                 maximum({"CpBox"},"Cp",cp,1,false);
-            minimum({"DraftTotalBox"},QString(uiText("吃水"))+" (m)",float(value("DraftTotalBox")),.02,false);
+            const double unit=imperial?.3048:1.;
+            allow("DraftTotalBox",lengthUnit,.02/unit,infinity,"最小吃水",
+                  float(value("DraftTotalBox")*unit)<=.02f,true);
         }
         if(legacyHollenbach||legacyFung)positive({legacyHollenbach?"Losbox":"LoSbox"});
         if(legacyHollenbach||legacyOort)positive({"NpBox","DpBox"});
         if(legacyOort){
-            const float length=value("LwlBox");
-            const auto lengthLabel=QString(uiText("水线长"))+" (m)";
-            minimum({"LwlBox"},lengthLabel,length,4,false);
-            maximum({"LwlBox"},lengthLabel,length,90);
+            const double unit=imperial?.3048:1.;
+            const float length=value("LwlBox")*unit;
+            allow("LwlBox",lengthUnit,4/unit,90/unit,"旧阻力方法的水线长范围",length<=4||length>90,true);
             minimum({"StartSpeedBox"},QString(uiText("起始速度"))+" (kn)",float(start),.5);
         }
         // The built-in Hollenbach branch derives Cb from the displacement.

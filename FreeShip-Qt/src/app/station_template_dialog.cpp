@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "station_template_dialog.h"
+#include "length_presentation.h"
+#include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
 #include "solve_status_table.h"
@@ -11,6 +13,7 @@
 #include "render/curve_edit_motion.h"
 #include "render/label_layout.h"
 #include <QCheckBox>
+#include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDialogButtonBox>
@@ -24,8 +27,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
-#include <QListView>
-#include <QMouseEvent>
 #include <QPainter>
 #include <QPromise>
 #include <QPushButton>
@@ -36,7 +37,6 @@
 #include <QTableWidget>
 #include <QThreadPool>
 #include <QTimer>
-#include <QToolTip>
 #include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -46,32 +46,6 @@
 
 namespace frames=fs::frames;
 namespace {
-class PdfLayoutList final : public QListView {
-protected:
-    bool eventFilter(QObject* watched,QEvent* event) override {
-        if(watched!=viewport())return QListView::eventFilter(watched,event);
-        if(event->type()==QEvent::MouseMove){
-            const auto* mouse=static_cast<QMouseEvent*>(event);
-            const auto item=indexAt(mouse->position().toPoint());
-            const auto tip=item.data(Qt::ToolTipRole).toString();
-            if(tip!=shownTip_||(!tip.isEmpty()&&!QToolTip::isVisible())){
-                clearTip();
-                shownTip_=tip;
-                if(!tip.isEmpty())QToolTip::showText(mouse->globalPosition().toPoint(),tip,viewport(),visualRect(item));
-            }
-        }else if(event->type()==QEvent::Leave||event->type()==QEvent::Hide){
-            clearTip();
-        }
-        return QListView::eventFilter(watched,event);
-    }
-private:
-    void clearTip(){
-        if(!shownTip_.isEmpty()&&QToolTip::text()==shownTip_)QToolTip::hideText();
-        shownTip_.clear();
-    }
-    QString shownTip_;
-};
-
 constexpr int maximumStations=200;
 constexpr double maximumStationCoordinate=1e8;
 constexpr int modelStationRole=Qt::UserRole+1;
@@ -406,13 +380,17 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     resize(790,530);
     auto* root=new QVBoxLayout(this);
     auto* settings=new QHBoxLayout;root->addLayout(settings);
-    type_=new QComboBox;type_->setObjectName("FrameContourType");
+    type_=new StudioOptionButtons;type_->setObjectName("FrameContourType");
     addUiItem(type_,"船体横剖线");addUiItem(type_,"造模样板");addUiItem(type_,"插接模架");
     settings->addWidget(type_);
     settings->addWidget(new QLabel(uiText("图层")));
     layer_=new QComboBox;layer_->setObjectName("FrameLayer");addUiItem(layer_,"参与剖切的图层",-1);
     for(int i=0;i<model_->layers.size();++i) layer_->addItem(model_->layers[i].name,i);
     settings->addWidget(layer_,1);
+    const auto nativeLength=lengthPresentation::nativeUnit(model_->units=="imperial");
+    auto* lengthLabel=new QLabel;bindUiText(lengthLabel,"text","长度单位");
+    auto* lengthUnit=lengthPresentation::selector(this,nativeLength,"FrameStationLengthUnit");
+    lengthLabel->setBuddy(lengthUnit);settings->addWidget(lengthLabel);settings->addWidget(lengthUnit);
     auto* thicknessLabel=new QLabel(uiText("外板厚度 (mm)"));settings->addWidget(thicknessLabel);
     thickness_=new QDoubleSpinBox;thickness_->setObjectName("FrameThickness");
     thickness_->setRange(.01,1000);thickness_->setDecimals(2);thickness_->setValue(6);thickness_->setKeyboardTracking(false);
@@ -436,8 +414,9 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     stations_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     stations_->setItemDelegateForColumn(2,new SolveStatusDelegate(stations_));
     stations_->verticalHeader()->hide();
-    const auto unit=QStringLiteral("X (%1)").arg(model_->units=="imperial"?"ft":"m");
-    const auto stationHeaders=[this,unit]{stations_->setHorizontalHeaderLabels({uiText("站"),unit,uiText("状态")});};
+    const auto stationHeaders=[this,lengthUnit]{
+        stations_->setHorizontalHeaderLabels({uiText("站"),QStringLiteral("X (%1)").arg(lengthUnit->currentData().toString()),uiText("状态")});
+    };
     stationHeaders();bindUiRefresh(stations_,stationHeaders);
     applyStudioScrollbars(stations_);middle->addWidget(stations_);
     int first=-1;
@@ -448,11 +427,14 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
         const int row=stations_->rowCount();
         stations_->insertRow(row);
         auto* item=new QTableWidgetItem(QString::number(s.index+1));
+        item->setData(spreadsheet::ValueRole,s.index+1);
         item->setData(Qt::UserRole,s.index);
         const bool checked=selected.isEmpty()||selected.contains(s.index);
         item->setCheckState(checked?Qt::Checked:Qt::Unchecked);
         stations_->setItem(row,0,item);
         auto* position=new QTableWidgetItem(QString::number(s.distance,'f',3));
+        position->setData(Qt::UserRole,s.distance);
+        position->setData(spreadsheet::ValueRole,s.distance);
         position->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
         stations_->setItem(row,1,position);
         stations_->setItem(row,2,new QTableWidgetItem);
@@ -489,10 +471,22 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     createStationTable(kit_,QStringLiteral("Kit"),modelStations);
     middle->addWidget(mould_.panel);
     middle->addWidget(kit_.panel);
-    auto updateType=[this,thicknessLabel]{
+    connect(lengthUnit,&QComboBox::currentIndexChanged,this,[this,lengthUnit,nativeLength,stationHeaders]{
+        const QSignalBlocker block(stations_);
+        stationHeaders();
+        const double scale=lengthPresentation::scale(nativeLength,lengthPresentation::inMillimetres(lengthUnit));
+        for(int row=0;row<stations_->rowCount();++row){
+            auto* item=stations_->item(row,1);
+            const double display=item->data(Qt::UserRole).toDouble()*scale;
+            item->setText(QString::number(display,'f',3));
+            item->setData(spreadsheet::ValueRole,display);
+        }
+        stations_->resizeColumnsToContents();
+    });
+    auto updateType=[this,thicknessLabel,lengthLabel,lengthUnit]{
         const int mode=type_->currentIndex();
         const bool kit=mode==2;
-        stations_->setVisible(mode==0);
+        stations_->setVisible(mode==0);lengthLabel->setVisible(mode==0);lengthUnit->setVisible(mode==0);
         mould_.panel->setVisible(mode==1);
         kit_.panel->setVisible(kit);
         kitSettings_->setVisible(kit);
@@ -594,6 +588,7 @@ void StationTemplateDialog::insertStation(StationTable& table,int row,double x,i
     auto* rows=table.rows;
     rows->insertRow(row);
     auto* number=new QTableWidgetItem(QString::number(order+1));
+    number->setData(spreadsheet::ValueRole,order+1);
     number->setFlags(Qt::ItemIsSelectable|Qt::ItemIsEnabled);
     number->setTextAlignment(Qt::AlignCenter);
     number->setData(Qt::UserRole,order);
@@ -641,7 +636,7 @@ void StationTemplateDialog::schedule(bool animate) {
     cancel_=std::make_shared<std::atomic_bool>(false);sheets_.clear();error_.clear();stationWarnings_.clear();pending_=true;
     animatePreview_=animate;
     updateStationStatuses();
-    refresh();timer_->start(80);
+    refresh();timer_->start(40);
 }
 void StationTemplateDialog::generate() {
     frames::Options options;
@@ -749,6 +744,7 @@ void StationTemplateDialog::generate() {
                 const auto fingerprint=QCryptographicHash::hash(QJsonDocument(geometry).toJson(QJsonDocument::Compact),QCryptographicHash::Sha256).toHex();
                 sample.append(QJsonObject{{"station",s.number},{"x",s.x},{"error",s.error},{"geometry_sha256",QString::fromLatin1(fingerprint)},
                     {"triangles",double(p.triangles)},{"bands",double(p.bands)},{"vertices",double(p.vertices)},
+                    {"fully_covered",p.fullyCovered},
                     {"envelope_ms",p.envelopeMs},{"union_ms",p.unionMs},{"difference_ms",p.differenceMs}});
             }
             setProperty("station_shell_profile",sample);
@@ -829,12 +825,8 @@ void StationTemplateDialog::configurePdf() {
     options.setWindowTitle(QString::fromUtf8(uiText("导出横剖面图"))+QStringLiteral(" · PDF"));
     if(testAttribute(Qt::WA_DontShowOnScreen)) options.setAttribute(Qt::WA_DontShowOnScreen);
 
-    QComboBox layout;
+    StudioOptionButtons layout;
     layout.setObjectName("StationPdfLayout");
-    auto* layoutList=new PdfLayoutList;
-    layoutList->setMouseTracking(true);
-    layout.setView(layoutList);
-    layoutList->viewport()->installEventFilter(layoutList);
     const bool chinese=uiLanguage()=="zh";
     const auto tiledLabel=[chinese](const char* trim,const char* chineseLabel){
         return chinese?QString::fromUtf8(chineseLabel):QStringLiteral("%1 (%2)").arg(uiText("A4 拼页"),uiText(trim));
@@ -868,7 +860,6 @@ void StationTemplateDialog::configurePdf() {
         const bool fits=count<=frames::maximumPdfPages;
         pages.setText(fits?options.locale().toString(count):uiText("超过 500 页"));
         options.confirm()->setEnabled(fits);
-        layout.setToolTip(layout.currentData(Qt::ToolTipRole).toString());
         if(!fits){options.setPageDimensions({});options.preview.clearPage();return;}
         const auto labels=sheetLabels(mode);
         const bool guide=frames::firstPdfIsGuide(sheets.front(),mode,divisor);

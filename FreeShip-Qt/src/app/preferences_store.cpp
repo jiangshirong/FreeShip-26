@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "preferences_store.h"
 #include "document/preferences.h"
+#include "render/hull_line_palette.h"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -16,6 +17,27 @@
 #include <cmath>
 #include <stdexcept>
 namespace {
+QJsonObject drawingPresetGraphics(const fs::presentation::HullReviewPalette& palette) {
+    using fs::presentation::hullLineBgr;
+    const auto& p=palette.points;
+    const auto& l=palette.lines;
+    const auto& g=palette.guides;
+    const auto section=hullLineBgr(l.section);
+    return {{"viewportcolor",hullLineBgr(palette.canvas)},{"regularpointcolor",hullLineBgr(p.regular)},
+        {"creasepointcolor",hullLineBgr(p.crease)},{"cornerpointcolor",hullLineBgr(p.corner)},
+        {"dartpointcolor",hullLineBgr(p.dart)},{"leakpointcolor",hullLineBgr(p.leak)},
+        {"selectcolor",hullLineBgr(p.selected)},{"edgecolor",hullLineBgr(l.edge)},
+        {"creaseedgecolor",hullLineBgr(l.crease)},{"creasecolor",hullLineBgr(l.outline)},
+        {"stationcolor",section},{"buttockcolor",section},{"waterlinecolor",section},{"diagonalcolor",section},
+        {"controlcurvecolor",hullLineBgr(l.controlCurve)},{"markercolor",hullLineBgr(l.reference)},
+        {"gridcolor",hullLineBgr(g.grid)},{"gridfontcolor",hullLineBgr(g.label)},
+        {"hydrostaticsfontcolor",hullLineBgr(g.hydro)}};
+}
+void applyControlCurveDefault(QJsonObject& graphic,const QJsonObject& explicitFields){
+    constexpr auto color=fs::presentation::hullControlCurve;
+    const auto key=QLatin1String(color.key);
+    if(!explicitFields.contains(key))graphic[key]=fs::presentation::hullLineBgr(color.rgb);
+}
 [[noreturn]] void bad(const QString &s){throw std::runtime_error(s.toStdString());}
 QString resources(){return QCoreApplication::applicationDirPath()+"/bridge";}
 QByteArray readBytes(const QString &path){
@@ -47,31 +69,53 @@ void PreferencesStore::save(const QJsonObject &values){
     observed_=hash(bytes);envelope_=root;
 }
 QJsonObject nativePreferenceOptions(const QJsonObject &values){
-    QJsonObject out;for(const QString key:{"theme","fbm_encoding","undo_memory_mb","graphic","underwater_display"})if(values.contains(key))out[key]=values[key];return out;
+    QJsonObject out;for(const QString key:{"theme","fbm_encoding","undo_memory_mb","graphic","underwater_display"})if(values.contains(key))out[key]=values[key];
+    const auto* preset=fs::presentation::hullDrawingPreset(out.value("theme").toString().toStdString());
+    if(preset){
+        out["theme"]="StudioLight";
+        if(!out.contains("graphic")||out["graphic"].isObject()){
+            auto graphics=drawingPresetGraphics(*preset);
+            const auto overrides=out["graphic"].toObject();
+            for(auto it=overrides.begin();it!=overrides.end();++it)graphics[it.key()]=it.value();
+            out["graphic"]=graphics;
+        }
+    }
+    return out;
 }
 QJsonObject effectivePreferences(const QJsonObject &values){
-    auto result=fs::document::preferenceValues(resources(),nativePreferenceOptions(values));
+    const auto native=nativePreferenceOptions(values);
+    auto result=fs::document::preferenceValues(resources(),native);
     auto graphic=result["graphic"].toObject();
     // Match the accepted Qt appearance until a theme or individual color is
     // explicitly selected. The old bridge's unused control colors were not the
     // colors actually painted by the Qt renderer.
-    if(!values.contains("theme")){
+    if(!values.contains("theme")||values["theme"]=="StudioLight"){
         const QJsonObject displayed{{"viewportcolor",0xecefe8},{"edgecolor",0x7d8566},
             {"regularpointcolor",0x555d31},{"creasepointcolor",0x324d62},{"cornerpointcolor",0x3a4152},
             {"dartpointcolor",0xff00ff},{"leakpointcolor",0x99ff00},{"selectcolor",0x1965e0},{"normalcolor",0xc0c0c0}};
         const auto explicitFields=values["graphic"].toObject();
         for(auto it=displayed.begin();it!=displayed.end();++it)if(!explicitFields.contains(it.key()))graphic[it.key()]=it.value();
     }
+    applyControlCurveDefault(graphic,native["graphic"].toObject());
+    if(values.contains("theme"))result["theme"]=values["theme"];
     result["graphic"]=graphic;result["tool_icon_size"]=values.value("tool_icon_size").toInt(20);
     result["directories"]=values["directories"].toObject();return result;
 }
 QJsonObject preferenceAppearance(const QJsonObject &values){
-    auto fields=values.contains("theme")?effectivePreferences(values)["graphic"].toObject():values["graphic"].toObject();
-    return fs::document::resolvedPreferenceColors(fields);
+    const auto theme=values["theme"].toString();
+    const auto explicitFields=values["graphic"].toObject();
+    auto fields=values.contains("theme")?effectivePreferences(values)["graphic"].toObject():explicitFields;
+    if(!values.contains("theme"))applyControlCurveDefault(fields,explicitFields);
+    auto colors=fs::document::resolvedPreferenceColors(fields);
+    if(const auto* preset=fs::presentation::hullDrawingPreset(theme.toStdString()))
+        colors["drawing_palette"]=int(preset->id);
+    return colors;
 }
 QString validatePreferences(const QJsonObject &values){
     try{
         effectivePreferences(values);
+        if(values.contains("metric_modeling_length")&&values["metric_modeling_length"]!="m"&&
+           values["metric_modeling_length"]!="mm")bad("建模长度单位须为米或毫米。");
         for(const QString key:{"ui_language","quick_language_first","quick_language_second"})if(values.contains(key)){
             if(!values[key].isString()||!QRegularExpression("^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$").match(values[key].toString()).hasMatch())bad("语言设置格式无效。");
         }

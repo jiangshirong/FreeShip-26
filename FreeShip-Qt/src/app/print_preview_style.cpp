@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "print_preview_style.h"
+#include "app/studio_theme.h"
+#include "studio_sliding_choice.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include <QAction>
@@ -23,9 +25,8 @@
 
 namespace {
 QDialogButtonBox* confirmation(QDialog& dialog,QFormLayout& form){
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok);
     form.addRow(buttons);
-    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
     return buttons;
 }
@@ -39,9 +40,9 @@ void previewPaper(QPrintPreviewDialog* preview,QPrintPreviewWidget* view,QPrinte
     if(!sizes.contains(layout.pageSize()))sizes.prepend(layout.pageSize());
     for(const auto& size:sizes)paper->addItem(size.name());
     paper->setCurrentIndex(sizes.indexOf(layout.pageSize()));form->addRow(uiText("纸张"),paper);
-    auto* orientation=new QComboBox;
+    auto* orientation=new StudioOptionButtons;
     orientation->setObjectName("PrintPageOrientation");
-    orientation->addItems({uiText("纵向"),uiText("横向")});orientation->setCurrentIndex(layout.orientation()==QPageLayout::Landscape?1:0);
+    addUiItems(orientation,{QStringLiteral("纵向"),QStringLiteral("横向")});orientation->setCurrentIndex(layout.orientation()==QPageLayout::Landscape?1:0);
     form->addRow(uiText("方向"),orientation);
     const auto margins=layout.margins();
     QList<QDoubleSpinBox*> fields;
@@ -65,7 +66,7 @@ void previewPrint(QPrintPreviewDialog* preview,QPrintPreviewWidget* view,QPrinte
     printers->addItems(names);printers->setCurrentIndex(std::max(0,int(names.indexOf(printer.printerName()))));
     form->addRow(uiText("打印机"),printers);
     auto* copies=new QSpinBox;copies->setRange(1,999);copies->setValue(printer.copyCount());form->addRow(uiText("份数"),copies);
-    auto* color=new QComboBox;color->addItems({uiText("彩色"),uiText("灰度")});color->setCurrentIndex(printer.colorMode()==QPrinter::GrayScale?1:0);
+    auto* color=new StudioOptionButtons;addUiItems(color,{QStringLiteral("彩色"),QStringLiteral("灰度")});color->setCurrentIndex(printer.colorMode()==QPrinter::GrayScale?1:0);
     form->addRow(uiText("颜色"),color);
     auto* button=confirmation(dialog,*form)->button(QDialogButtonBox::Ok);
     button->setText(uiText("打印"));button->setEnabled(!names.isEmpty());
@@ -191,7 +192,7 @@ void styleStudioPrintPreview(QPrintPreviewDialog* dialog,bool allowMultiPage,QPr
     for(auto* bar:dialog->findChildren<QToolBar*>()){
         bar->setObjectName("StudioPrintToolbar");bar->setIconSize({22,22});bar->setMovable(false);bar->setFloatable(false);
         bar->setContentsMargins(10,6,10,6);bar->setMinimumHeight(52);
-        bar->setStyleSheet(
+        setStudioStyle(bar,
             "QToolBar#StudioPrintToolbar{background:#f6f9f7;border:0;border-bottom:1px solid #d8e4dd;spacing:4px;padding:6px 10px;}"
             "QToolBar#StudioPrintToolbar QToolButton{background:transparent;border:1px solid transparent;border-radius:6px;min-width:32px;min-height:32px;padding:1px;color:#244b43;}"
             "QToolBar#StudioPrintToolbar QToolButton:hover{background:#edf3ef;border-color:#cfdfd5;}"

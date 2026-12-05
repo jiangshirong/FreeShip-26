@@ -2,6 +2,7 @@
 #pragma once
 
 #include "studio_motion.h"
+#include "app/studio_theme.h"
 #include "ui_language.h"
 #include <QEvent>
 #include <QHBoxLayout>
@@ -22,7 +23,7 @@ public:
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(6);
-        setStyleSheet(
+        setStudioStyle(this,
             "QToolButton,QLineEdit{color:#315d57;background:transparent;"
             "border:1px solid #d7e3dd;border-radius:5px;padding:5px 10px;}"
             "QToolButton:focus,QLineEdit:focus{border-color:#739f90;}"
@@ -114,8 +115,8 @@ protected:
         const QRectF a = automatic->geometry(), b = value->geometry();
         const QRectF highlight(a.topLeft() + (b.topLeft() - a.topLeft()) * phase_,
                                a.size() + (b.size() - a.size()) * phase_);
-        painter.setPen(QColor("#82b3a3"));
-        painter.setBrush(QColor("#d5e9df"));
+        painter.setPen(studioColor(0x82b3a3));
+        painter.setBrush(studioColor(0xd5e9df));
         painter.drawRoundedRect(highlight.adjusted(.5, .5, -.5, -.5), 5, 5);
     }
 

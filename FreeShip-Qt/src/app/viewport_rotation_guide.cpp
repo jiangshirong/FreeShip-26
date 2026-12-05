@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "main_window.h"
+#include "app/studio_theme.h"
+#include "rotation_spotlight.h"
 #include "shortcuts_dialog.h"
 #include "studio_motion.h"
 #include "ui_language.h"
 
 #include <QApplication>
+#include <QDialog>
 #include <QEventLoop>
 #include <QGraphicsOpacityEffect>
 #include <QKeyEvent>
@@ -20,29 +23,32 @@ constexpr auto resultKey = "tutorial/perspective_rotation";
 
 class RotationGuide final : public QWidget {
 public:
-    RotationGuide(QWidget* owner, HullView* target, std::function<void()> skip)
+    RotationGuide(QWidget* owner, QWidget* target, RotationSpotlightTarget kind, std::function<void()> skip)
         : QWidget(owner), target_(target), skip_(std::move(skip)) {
-        setObjectName("ViewportRotationVeil");
+        const bool plate = kind == RotationSpotlightTarget::Plate;
+        setObjectName(plate ? "PlateRotationVeil" : "ViewportRotationVeil");
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setProperty("studio_overlay", true);
         card_ = new QFrame(owner);
-        card_->setObjectName("ViewportRotationGuide");
+        card_->setObjectName(plate ? "PlateRotationGuide" : "ViewportRotationGuide");
         card_->setProperty("studio_overlay", true);
-        card_->setStyleSheet("QFrame#ViewportRotationGuide{background:#f8fbf9;"
-                             "border:1px solid #8fb4a6;border-radius:8px;}");
+        setStudioStyle(card_,QString("QFrame#%1{background:#f8fbf9;"
+                                     "border:1px solid #8fb4a6;border-radius:8px;}").arg(card_->objectName()));
         auto* layout = new QVBoxLayout(card_);
         layout->setContentsMargins(14, 10, 14, 10);
         layout->setSpacing(5);
         auto* caption = new QLabel(card_);
         caption->setWordWrap(true);
-        bindUiText(caption,"text","按住鼠标中键拖曳即可旋转视角");
+        bindUiText(caption,"text",plate ? "按住 Ctrl，用鼠标左键拖动板片即可旋转" : "按住鼠标中键拖曳即可旋转视角");
         layout->addWidget(caption);
         auto* footer = new QHBoxLayout;
-        preview_ = new ShortcutGesturePreview(ShortcutGesture::Orbit, uiText("鼠标中键拖动"));
+        if (plate) footer->addWidget(new StudioKeycap("Ctrl",card_));
+        preview_ = new ShortcutGesturePreview(plate ? ShortcutGesture::Rotate : ShortcutGesture::Orbit,
+                                               uiText(plate ? "Ctrl + 左键拖动" : "鼠标中键拖动"));
         footer->addWidget(preview_);
         footer->addStretch();
         auto* skipButton = new QPushButton(card_);
-        skipButton->setObjectName("SkipRotationGuide");
+        skipButton->setObjectName(plate ? "SkipPlateRotationGuide" : "SkipRotationGuide");
         bindUiText(skipButton,"text","跳过");
         footer->addWidget(skipButton);
         layout->addLayout(footer);
@@ -151,7 +157,7 @@ private:
         if (studio_motion::enabled()&&!frames_.isActive()) frames_.start();
     }
 
-    QPointer<HullView> target_;
+    QPointer<QWidget> target_;
     QPointer<QFrame> card_;
     ShortcutGesturePreview* preview_=nullptr;
     QGraphicsOpacityEffect* cardOpacity_=nullptr;
@@ -163,6 +169,19 @@ private:
     qreal opacity_=1.;
     bool ending_=false,layoutQueued_=false;
 };
+}
+
+QWidget* showRotationSpotlight(QWidget* owner, QWidget* target, RotationSpotlightTarget kind,
+                               std::function<void()> skip) {
+    return new RotationGuide(owner, target, kind, std::move(skip));
+}
+
+bool rotationSpotlightActive(const QWidget* guide) {
+    return guide && static_cast<const RotationGuide*>(guide)->running();
+}
+
+void finishRotationSpotlight(QWidget* guide) {
+    static_cast<RotationGuide*>(guide)->finish();
 }
 
 QString MainWindow::rotationGuideResult() const {
@@ -199,17 +218,16 @@ void MainWindow::tryShowRotationGuide() {
         if(doc!=this && doc->rotationGuide_)delete doc->rotationGuide_.data();
     }
     delete rotationGuide_.data();
-    rotationGuide_=new RotationGuide(this,views_[3],[this]{finishRotationGuide(false);});
+    rotationGuide_=showRotationSpotlight(this,views_[3],RotationSpotlightTarget::Perspective,[this]{finishRotationGuide(false);});
 }
 
 void MainWindow::finishRotationGuide(bool completed) {
-    auto* guide=dynamic_cast<RotationGuide*>(rotationGuide_.data());
-    if(!guide||!guide->running())return;
+    if(!rotationSpotlightActive(rotationGuide_))return;
     if(rotationGuideResult().isEmpty()){
         QSettings settings(preferencesStore_->filename()+".views.ini",QSettings::IniFormat);
         settings.setValue(resultKey,completed?"completed":"skipped");
     }
-    guide->finish();
+    finishRotationSpotlight(rotationGuide_);
 }
 
 void MainWindow::showEvent(QShowEvent* event) {
@@ -220,8 +238,7 @@ void MainWindow::showEvent(QShowEvent* event) {
 void MainWindow::auditRotationGuide(const QJsonObject& command) {
     const auto phase=command["phase"].toString();
     const auto active=[this]{
-        const auto* guide=dynamic_cast<RotationGuide*>(rotationGuide_.data());
-        return guide && guide->running();
+        return rotationSpotlightActive(rotationGuide_);
     };
     const auto waitUntil=[](const auto& ready,int timeout){
         QElapsedTimer timer;timer.start();
@@ -248,9 +265,13 @@ void MainWindow::auditRotationGuide(const QJsonObject& command) {
         QAction* tutorial=nullptr;
         for(auto* action:findChildren<QAction*>())if(action->property("operation")=="tutorial"){tutorial=action;break;}
         if(tutorial)tutorial->trigger();
-        auto* button=findChild<QPushButton*>("TutorialRotationGuide");
-        if(button)button->click();
-        workflowCase("rotation-guide-replays-from-tutorial",button&&waitUntil(active,2400));
+        auto* tutorialDialog=findChild<QDialog*>("TutorialGuide");
+        workflowCase("tutorial-has-only-demo-replay",tutorialDialog&&tutorialDialog->isVisible()&&
+            !tutorialDialog->findChild<QPushButton*>("TutorialRotationGuide")&&
+            tutorialDialog->findChild<QPushButton*>("TutorialMenuReplay"));
+        if(tutorialDialog)tutorialDialog->close();
+        requestRotationGuide(true);
+        workflowCase("rotation-guide-probe-replays",waitUntil(active,2400));
         workflowCase("rotation-guide-replay-with-hidden-view",active()&&
             !hiddenView->isVisibleTo(this)&&hiddenView->presentationActive());
         const auto original=rotationGuideResult();

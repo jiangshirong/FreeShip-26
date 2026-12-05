@@ -572,6 +572,13 @@ bool LayerPanel::previewValue(fs::EntityId id,const QJsonObject& value){
     if(sent&&value.contains("visible")&&onVisibilityPreview)onVisibilityPreview();
     return sent;
 }
+bool LayerPanel::setLinesPlanIncluded(fs::EntityId id,bool included){
+    return previewValue(id,{{"show_in_linesplan",included}});
+}
+bool LayerPanel::linesPlanIncluded(const fs::Layer& layer) const{
+    const auto* projected=state_->layer(layer.id);
+    return projected?projected->showInLinesplan:layer.showInLinesplan;
+}
 void LayerPanel::submitProperty(const QString& field,const QJsonValue& value){
     auto& s=*state_;
     if(s.loading||!s.selected)return;

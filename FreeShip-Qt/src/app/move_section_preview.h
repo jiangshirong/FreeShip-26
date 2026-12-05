@@ -62,7 +62,8 @@ private:
     using Publish=std::function<void(Model,Sections,DragSections,DragShell,const QJsonObject&,const RasterLayers&,std::optional<int>)>;
     Publish show;
     std::function<RasterJobs(bool)> prepareRaster;
-    static RasterLayers rasterize(const RasterJobs& jobs,const DragShell& shell,const RasterLayers& original){
+    static RasterLayers rasterize(const RasterJobs& jobs,const DragShell& shell,const RasterLayers& original,
+                                  const std::atomic_bool* cancelled=nullptr){
         using Layer=RasterLayers::value_type;
         struct RasterPool:QThreadPool{RasterPool(){setMaxThreadCount(std::clamp(QThread::idealThreadCount()-2,1,3));}};
         static RasterPool pool;
@@ -71,8 +72,10 @@ private:
         // The large projected views get the helper threads; the section worker
         // can draw the shorter profile. Do not wait on the global worker pool.
         for(int i=int(jobs.size())-1;i>=0;--i){
-            if(!jobs[i])continue;
-            auto task=std::make_shared<std::packaged_task<Layer()>>([job=jobs[i],shell,before=original[i]]{return job(shell,before,nullptr);});
+            if(!jobs[i]||(cancelled&&cancelled->load(std::memory_order_relaxed)))continue;
+            auto task=std::make_shared<std::packaged_task<Layer()>>([job=jobs[i],shell,before=original[i],cancelled]{
+                return job(shell,before,cancelled);
+            });
             futures[i]=task->get_future();
             if(i==0||QThread::idealThreadCount()<=2||!pool.tryStart([task]{(*task)();}))(*task)();
         }
@@ -252,7 +255,7 @@ private:
             if(temporary&&req.full&&!originals.isEmpty())current.removeLast(); // synthetic geometry is overlay-only
             if(!req.full){auto display=model.sections;for(auto& s:display)for(const auto& after:current)if(s.kind==after.kind&&s.index==after.index){s=after;break;}current=std::move(display);}
             if(req.profile){timings.insert("worker_ms",total.nsecsElapsed()/1e6);timer.start();}
-            auto raster=isCancelled(req.cancelled)?RasterLayers{}:rasterize(req.rasterJobs,shell,req.originalRaster);
+            auto raster=isCancelled(req.cancelled)?RasterLayers{}:rasterize(req.rasterJobs,shell,req.originalRaster,req.cancelled.get());
             if(req.profile)timings.insert("raster_wall_ms",timer.nsecsElapsed()/1e6);
             return {std::make_shared<const QVector<fs::Section>>(std::move(current)),req.baseline?req.baseline:std::make_shared<const QVector<fs::Section>>(std::move(originals)),pairs,shell,std::move(timings),std::move(raster)};
         }catch(const std::exception&){return {};}
@@ -331,10 +334,8 @@ private:
         auto promise=std::make_shared<QPromise<RasterLayers>>();promise->start();originalWatcher.setFuture(promise->future());
         pool.start([jobs=std::move(jobs),shell=std::move(shell),token=originalCancelled,promise]{
             RasterLayers layers;
-            try{
-                for(size_t i=0;i<jobs.size()&&!isCancelled(token);++i)
-                    if(jobs[i])layers[i]=jobs[i](shell,{},token.get());
-            }catch(const std::exception&){}
+            try{layers=rasterize(jobs,shell,{},token.get());}
+            catch(const std::exception&){}
             promise->addResult(std::move(layers));promise->finish();
         });
     }

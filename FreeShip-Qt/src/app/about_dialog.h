@@ -1,6 +1,7 @@
 // Layout and credits preserved from Forms/FreeAboutDlg.pas (local FreeShip 26).
 #pragma once
 #include "message_motion.h"
+#include "app/studio_theme.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include "studio_read_ui.h"
@@ -75,7 +76,7 @@ inline void showFreeShipAbout(QWidget* parent){
     dialog.setMinimumSize(QSize(840,620).boundedTo(available.size()));
     dialog.resize(QSize(1040,900).boundedTo(available.size()));
     dialog.move(available.center()-QPoint(dialog.width()/2,dialog.height()/2));
-    dialog.setStyleSheet("QDialog{background:#f7f8f4;color:#213b36} QLabel{color:#213b36} QTableWidget{background:white;color:#213b36;border:0;gridline-color:#e1e8e3} QHeaderView::section{background:#ebf0e9;color:#213b36;border:0;padding:12px;font-weight:bold}");
+    setStudioStyle(&dialog,"QDialog{background:#f7f8f4;color:#213b36} QLabel{color:#213b36} QTableWidget{background:white;color:#213b36;border:0;gridline-color:#e1e8e3} QHeaderView::section{background:#ebf0e9;color:#213b36;border:0;padding:12px;font-weight:bold}");
     auto font=QApplication::font();font.setPointSizeF(12);dialog.setFont(font);
     auto* layout=new QVBoxLayout(&dialog);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);
     auto* masthead=new QWidget;auto* mastheadLayout=new QHBoxLayout(masthead);
@@ -83,7 +84,7 @@ inline void showFreeShipAbout(QWidget* parent){
     mastheadLayout->setContentsMargins(24,20,24,20);mastheadLayout->setSpacing(16);mastheadLayout->addStretch();
     auto* logo=new QLabel;logo->setObjectName("AboutProductLogo");logo->setFixedSize(56,56);
     logo->setPixmap(QIcon(":/brand/freeship26.png").pixmap(QSize(56,56),dialog.devicePixelRatioF()));
-    auto* title=new QLabel("FreeShip 26");title->setObjectName("AboutProductName");title->setStyleSheet("font-size:40px;color:#1e5349");
+    auto* title=new QLabel("FreeShip 26");title->setObjectName("AboutProductName");setStudioStyle(title,"font-size:40px;color:#1e5349");
     mastheadLayout->addWidget(logo);mastheadLayout->addWidget(title);mastheadLayout->addStretch();layout->addWidget(masthead);
     auto* body=new QWidget;auto* bodyLayout=new QVBoxLayout(body);bodyLayout->setContentsMargins(32,0,32,20);bodyLayout->setSpacing(0);layout->addWidget(body,1);
     const QString authorSource=QStringLiteral("蒋世融(Jiang Shirong)");
@@ -172,7 +173,7 @@ inline void showFreeShipAbout(QWidget* parent){
                     label->setPixmap(icon.pixmap(QSize(28,28),dialog.devicePixelRatioF()));
                 }else{
                     label->setText(value);label->setFont(credits->item(row,2)->font());
-                    label->setStyleSheet("color:#213b36");label->setWordWrap(role=="name");
+                    setStudioStyle(label,"color:#213b36");label->setWordWrap(role=="name");
                 }
                 line->addWidget(label,role=="name"&&!joint?1:0,Qt::AlignVCenter);
                 return label;
@@ -211,11 +212,11 @@ inline void showFreeShipAbout(QWidget* parent){
     const auto eraCell=[&](int row,int count,bool post){
         credits->setSpan(row,0,count,1);
         auto* band=new QWidget;band->setProperty("era_id",post?"post":"pre");
-        band->setStyleSheet(post?"background:#1e6255;color:#f5fff9;border-radius:6px":"background:#eaf0eb;color:#49685b;border-radius:6px");
+        setStudioStyle(band,post?"background:#1e6255;color:#f5fff9;border-radius:6px":"background:#eaf0eb;color:#49685b;border-radius:6px");
         auto* line=new QVBoxLayout(band);line->setContentsMargins(12,16,12,16);
         auto* title=new QLabel(uiText(post?"后 AI 时代":"前 AI 时代"));title->setProperty("era_title",true);
         auto face=font;face.setPointSizeF(12);face.setWeight(QFont::DemiBold);title->setFont(face);title->setWordWrap(true);title->setAlignment(Qt::AlignCenter);
-        title->setStyleSheet(post?"color:#f5fff9;background:transparent":"color:#49685b;background:transparent");
+        setStudioStyle(title,post?"color:#f5fff9;background:transparent":"color:#49685b;background:transparent");
         band->setAccessibleName(title->text());line->addStretch();line->addWidget(title);line->addStretch();
         credits->setCellWidget(row,0,band);
     };
@@ -223,11 +224,11 @@ inline void showFreeShipAbout(QWidget* parent){
     for(int row=0;row<credits->rowCount();++row)if(credits->item(row,1)->text()=="2026"){transition=row;break;}
     if(transition>0){eraCell(0,transition-1,false);eraCell(transition,credits->rowCount()-transition,true);}
     bodyLayout->addWidget(credits,1);
-    auto* footer=new QWidget;footer->setStyleSheet("background:#ebf0e9");auto* buttons=new QHBoxLayout(footer);buttons->setContentsMargins(24,16,24,16);footer->setFixedHeight(72);
+    auto* footer=new QWidget;setStudioStyle(footer,"background:#ebf0e9");auto* buttons=new QHBoxLayout(footer);buttons->setContentsMargins(24,16,24,16);footer->setFixedHeight(72);
     auto* version=new QPushButton(studioIcon("Info"),uiText("版本信息"));version->setObjectName("AboutVersionToggle");auto* legal=new QPushButton(studioIcon("Legal"),uiText("许可证信息"));legal->setObjectName("AboutCopyrightToggle");
     for(auto* b:{version,legal}){
         b->setMinimumSize(qMin(220,qMax(1,(available.width()-80)/3)),40);b->setAutoDefault(false);b->setDefault(false);
-        b->setStyleSheet("QPushButton{background:#f7f9f5;color:#244d43;border:1px solid #c4d6ce;border-radius:5px;padding:6px 14px}"
+        setStudioStyle(b,"QPushButton{background:#f7f9f5;color:#244d43;border:1px solid #c4d6ce;border-radius:5px;padding:6px 14px}"
             "QPushButton:hover{background:#edf4ef;border-color:#9cbdb0}"
             "QPushButton:pressed{background:#e1eee6;border-color:#79a895}"
             "QPushButton:focus{background:#edf5f0;border-color:#4d8f7d}"
@@ -274,13 +275,13 @@ inline void showFreeShipAbout(QWidget* parent){
             item->setForeground(QColor(isVersion&&c==0?"#49695c":"#213f37"));item->setToolTip(values[r][c]);table->setItem(r,c,item);}
         l->addWidget(table,1);
         if(!isVersion){
-            auto* footer=new QHBoxLayout;auto* license=new QLabel("GPL v3+");license->setStyleSheet("background:#e0eee5;color:#245c48;border-radius:6px;padding:8px 12px;font-weight:500");footer->addWidget(license);footer->addStretch();
+            auto* footer=new QHBoxLayout;auto* license=new QLabel("GPL v3+");setStudioStyle(license,"background:#e0eee5;color:#245c48;border-radius:6px;padding:8px 12px;font-weight:500");footer->addWidget(license);footer->addStretch();
             auto* feedback=new StudioMessage(StudioMessageRole::Feedback);feedback->setObjectName("LicenseCopyFeedback");feedback->setMinimumWidth(150);footer->addWidget(feedback);l->addLayout(footer);
             const QStringList years{"2005","2007–2012","2015","2026"};
             const QStringList names{"Martijn van Engeland","Timoshenko Victor F.","Mark Malakanov",authorName};
             for(int row=0;row<values.size();++row){
                 auto* identity=new QWidget;auto* content=new QVBoxLayout(identity);content->setContentsMargins(12,8,12,8);content->setSpacing(5);
-                auto* notice=new QLabel("Copyright © "+years[row]);notice->setStyleSheet("color:#49695c");content->addWidget(notice);
+                auto* notice=new QLabel("Copyright © "+years[row]);setStudioStyle(notice,"color:#49695c");content->addWidget(notice);
                 auto* person=new QHBoxLayout;person->setSpacing(9);auto* mark=new QLabel;mark->setProperty("person_icon",true);mark->setFixedSize(20,20);mark->setPixmap(studioIcon("Person").pixmap(QSize(20,20),child.devicePixelRatioF()));
                 auto* name=new QLabel(names[row]);name->setFont(readFont);name->setProperty("person_name",true);name->setWordWrap(true);name->setMinimumHeight(name->fontMetrics().height()+2);
                 name->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Minimum);name->setTextInteractionFlags(Qt::TextSelectableByMouse);person->addWidget(mark);person->addWidget(name,1);content->addLayout(person);

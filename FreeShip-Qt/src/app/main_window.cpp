@@ -1,7 +1,10 @@
+#include "studio_question.h"
 #include "move_section_preview.h"
+#include "app/studio_theme.h"
 #include "app/ui_language.h"
 #include "feedback_text.h"
 #include "main_window.h"
+#include "modeling_length_unit.h"
 #include "document_workspace.h"
 #include "section_dialog.h"
 #include "history_shortcuts.h"
@@ -81,17 +84,6 @@ SelectionLimits selectionLimits(const fs::ModelSnapshot* model,const QSet<fs::En
     else for(const auto& p:model->points)if(ids.contains(p.id))visit(p);
     return result;
 }
-class CoordinateEditor final : public QDoubleSpinBox {
-protected:
-    QString textFromValue(double value) const override {
-        QString text = QDoubleSpinBox::textFromValue(value);
-        if (text.contains(locale().decimalPoint())) {
-            while (text.endsWith('0')) text.chop(1);
-            if (text.endsWith(locale().decimalPoint())) text.chop(locale().decimalPoint().size());
-        }
-        return text;
-    }
-};
 }
 
 // Canvas notices use the same layout for every message role. The height
@@ -231,10 +223,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     for(auto* action:{open_,saveAs_})action->setProperty("studio_opens_dialog",true);
     open_->setProperty("file_operation","open");save_->setProperty("file_operation","save");saveAs_->setProperty("file_operation","save_as");
     for(auto* action:{open_,save_,saveAs_})action->setProperty("shortcut_target","当前船模");
-    recentMenu_=file->addMenu(uiText("最近打开"));
-    recentMenu_->setIcon(studioIcon("History"));saveAs_->setIcon(studioIcon("SaveAs"));
-    connect(recentMenu_,&QMenu::aboutToShow,this,&MainWindow::refreshRecentFiles);
-    refreshRecentFiles();
+    saveAs_->setIcon(studioIcon("SaveAs"));
     if(!workspace_)installWindowMenu(file);
     auto* recover=file->addAction(uiText("恢复未保存的船模…"),this,[this]{showRecoveries();});
     recover->setProperty("studio_opens_dialog",true);
@@ -262,8 +251,22 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     connect(quit,&QShortcut::activated,this,[this]{window()->close();});
     undo_ = new QAction(uiText("撤销"), this);
     redo_ = new QAction(uiText("重做"), this);
-    connect(undo_, &QAction::triggered, this, [this] { if(layerDialog_&&QApplication::activeWindow()==layerDialog_&&layers_->previewHistory(false))return; if(sections_&&QApplication::activeWindow()==sections_)sections_->previewHistory(false);else if(!undoPlacement())session_.undo(); });
-    connect(redo_, &QAction::triggered, this, [this] { if(layerDialog_&&QApplication::activeWindow()==layerDialog_&&layers_->previewHistory(true))return; if(sections_&&QApplication::activeWindow()==sections_)sections_->previewHistory(true);else session_.redo(); });
+    const auto previewLayerHistory=[this](bool redo){
+        auto* active=QApplication::activeWindow();
+        const bool linesEditing=active==linesDialog_&&session_.editingLayerList();
+        if(!active||(active!=layerDialog_&&!linesEditing)||!layers_->previewHistory(redo))return false;
+        if(linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
+        return true;
+    };
+    connect(undo_, &QAction::triggered, this, [this,previewLayerHistory] {
+        if(previewLayerHistory(false))return;
+        if(sections_&&QApplication::activeWindow()==sections_){sections_->previewHistory(false);return;}
+        if(session_.busy()&&pointPopup_&&pointPopup_->editBase){
+            pointPopup_->undoQueued=true;
+            updateState();
+        }else if(!undoPlacement())session_.undo();
+    });
+    connect(redo_, &QAction::triggered, this, [this,previewLayerHistory] { if(previewLayerHistory(true))return; if(sections_&&QApplication::activeWindow()==sections_)sections_->previewHistory(true);else session_.redo(); });
     bindHistoryShortcut(this, undo_, QKeySequence(Qt::CTRL | Qt::Key_Z));
     bindHistoryShortcut(this, redo_, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z));
     project_ = new QAction(studioIcon("ProjectSettings"), uiText("工程设置"), this);
@@ -318,6 +321,8 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         auto* layout = new QVBoxLayout(frame); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(0);
         auto* view = new HullView; views_[i] = view; view->setProjection(projections[i]); view->setMinimumSize(200, 160);
         view->setStudioAppearance(true);view->setFillVisible(false);
+        // The five document flags now govern hydrostatic labels in the main views.
+        view->setHydroVisible(true);
         view->installDisplayModeButton(studioIcon);
         view->installSelectionModeButton(studioIcon);
         layout->addWidget(view, 1); grid->addWidget(frame, int(i / 2), int(i % 2));
@@ -340,9 +345,10 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     linesContent->addWidget(linesLayers_);
     lines_=new LinesView(linesDialog_);linesContent->addWidget(lines_,1);
     linesLayout->addLayout(linesContent,1);
+    linesLayers_->linesPlanIncluded=[this](const fs::Layer& layer){return layers_->linesPlanIncluded(layer);};
     linesLayers_->linesPlanChanged=[this](fs::EntityId id,bool checked){
-        if(!session_.updateLayer(id,{{"show_in_linesplan",checked}}))
-            linesLayers_->restoreLinesPlanChecks();
+        layers_->setLinesPlanIncluded(id,checked);
+        linesLayers_->restoreLinesPlanChecks();
     };
     bindHistoryShortcut(linesDialog_,undo_,QKeySequence(Qt::CTRL | Qt::Key_Z));
     bindHistoryShortcut(linesDialog_,redo_,QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z));
@@ -352,7 +358,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     if(auto* button=qobject_cast<QToolButton*>(linesTools->widgetForAction(fill))){
         button->setObjectName("LinesFillToggle");
         button->setIconSize(QSize(24,24));
-        button->setStyleSheet(
+        setStudioStyle(button,
             "QToolButton#LinesFillToggle {background:transparent; border:1px solid transparent; border-radius:5px; padding:3px 6px;}"
             "QToolButton#LinesFillToggle:hover {background:#f0f7f3;}"
             "QToolButton#LinesFillToggle:checked {background:#e5f2ec; border-color:#a2c5b4;}"
@@ -386,8 +392,8 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     pointLabel_ = new StudioMessage(StudioMessageRole::Explanation,uiText("在视图中点击一个控制点"));pointLabel_->setObjectName("PointSelectionNotice");properties->addWidget(pointLabel_);
     auto* form = new QFormLayout;
     for (size_t i = 0; i < coordinates_.size(); ++i) {
-        auto* number = new CoordinateEditor; coordinates_[i] = number;
-        number->setRange(-1e9, 1e9); number->setDecimals(12); number->setSingleStep(0.01);
+        auto* number = new QDoubleSpinBox; coordinates_[i] = number;
+        number->setRange(-1e9, 1e9); number->setDecimals(3); number->setSingleStep(0.01);
         number->setKeyboardTracking(false); number->setMinimumWidth(150);
         auto* label = new QLabel(QString(QChar('X' + int(i)))); coordinateLabels_[i] = label;
         form->addRow(label, number);
@@ -437,6 +443,8 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         curveEditMotion_.reset();
         for(auto* view:views_){view->setEditingEnabled(false);view->setCurveEditMotion({});view->setSnapshot(historyPreview_,withDisplayDefaults(historyPreview_),false,layers_->projectedVisibilityChanges());}
     };
+    session_.drawingOnDemand=[this,rememberFiles]{return (rememberFiles||property("defer_edit_drawing").toBool())&&
+        !linesDialog_->isVisible();};
     session_.onUpdated = [this,sectionPreview] {
         if(suspendedExitUi_){deferredExitRefresh_=true;return;}
         if(session_.waitingForMoveUndo()&&historyPreview_)return;
@@ -455,6 +463,12 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
             QTimer::singleShot(0,this,&MainWindow::continueDocumentExit);
     };
     session_.onError = [this,sectionPreview](const QString& message) {
+        if(pointPopup_&&std::exchange(pointPopup_->editBase,{})){
+            pointPopup_->undoQueued=false;
+            if(const auto model=session_.model())
+                if(const auto* point=model->point(pointPopup_->pointId()))
+                    pointPopup_->refreshProperties(point->name,point->vertexType);
+        }
         appendageSource_.reset();
         if(auto done=std::exchange(faceRepairResult_,{}))done(false);
         if(historyPreview_){updateModel();}
@@ -467,7 +481,9 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         placedTail_.clear();placementUndos_=0;placementUndoRunning_=false;
         cancelDocumentExit();pendingNewPointAfter_=0;placementSource_.reset();pendingPointView_.clear();waitingPlacements_.clear();submittingPlacement_.reset();updatePlacementPreview();
         if(restoreUndoPopup&&selectedPointView_&&selected_&&session_.ready()&&!pointPopup_->isVisible())showPointPopup(selectedPointView_,selected_);
-        if(layers_)layers_->discardPredictions();if(sections_)sections_->discardPending();showError(message,true);
+        if(layers_)layers_->discardPredictions();
+        if(linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
+        if(sections_)sections_->discardPending();showError(message,true);
     };
     session_.onCompleted = [this](const QString& method) { operationCompleted(method); };
     session_.onFileCommitted=[this](const QString& path){if(!workflow_)rememberFile(path);};
@@ -638,9 +654,12 @@ void MainWindow::updateModel() {
         if(pointPopupDocument_!=model->documentId||!model->point(pointPopup_->pointId()))pointPopup_->hide();
         else if(pointPopupRevision_!=model->revision){
             const auto before=views_.front()->snapshot();
-            if(selectedPointView_&&pointPopup_->pointId()==selected_&&before&&before->revision==pointPopupRevision_&&session_.publishingPointEdit())
+            if(selectedPointView_&&pointPopup_->pointId()==selected_&&before&&before->revision==pointPopupRevision_&&
+               (session_.publishingPointEdit()||pointPopup_->editBase)){
                 pointPopupRevision_=model->revision;
-            else pointPopup_->hide();
+                const auto* point=model->point(selected_);
+                pointPopup_->refreshProperties(point->name,point->vertexType);
+            }else pointPopup_->hide();
         }
     }
     if (fresh) {loadDisplayDefaults();selection_.clear();selectionOrder_.clear();pointSelectionHasBatchOrder_=false;hiddenControlLayers_.clear();endFlowline();endPointPlacement();clearDisplayChanges();}
@@ -701,7 +720,6 @@ void MainWindow::updateModel() {
     if(startCurveMotion)curveEditMotion_->start();
 }
 void MainWindow::updateState() {
-    if(auto* replay=findChild<QPushButton*>("TutorialRotationGuide"))replay->setEnabled(session_.ready());
     save_->setProperty("studio_opens_dialog",session_.sourcePath().isEmpty());
     for (auto* action : findChildren<QAction*>()) {
         if (action->property("file_operation") == "resume_current") {
@@ -729,7 +747,7 @@ void MainWindow::updateState() {
     if(activeProject_){
         const auto model=session_.model();
         if(model&&!activeProject_->matchesDocument(*model)){
-            activeProject_->setEditingEnabled(false);activeProject_->reject();
+            activeProject_->QDialog::reject();
         }else if(ready&&idle){
             if(!activeProject_->matchesRevision(*model)||activeProject_->property("project_waiting").toBool()){
                 activeProject_->refreshSnapshot(*model);activeProject_->setEditingEnabled(true);
@@ -749,12 +767,13 @@ void MainWindow::updateState() {
     for(int i=0;i<5;++i)if(auto* action=advancedActions_[i])action->setEnabled(
         ready&&idle&&group.movableCount>0&&(i<3||(group.movableCount==transformed.size()&&
         ((i==3&&selectionKind_==HullEntity::Edge)||(i==4&&selectionKind_==HullEntity::Face)))));
-    undo_->setEnabled(session_.canUndoMovingBatch()||canUndoPlacement()||(idle&&session_.canUndo())||session_.editingSections()||session_.editingLayerList());
+    undo_->setEnabled((!idle&&pointPopup_&&pointPopup_->editBase&&!pointPopup_->undoQueued)||session_.canUndoMovingBatch()||
+                      canUndoPlacement()||(idle&&session_.canUndo())||session_.editingSections()||session_.editingLayerList());
     redo_->setEnabled((idle&&session_.canRedo())||session_.editingSections()||session_.editingLayerList());
     if(linesAction_)linesAction_->setEnabled(bool(session_.model()));
     linesPng_->setEnabled(ready&&idle); dxf_->setEnabled(ready && idle);
-    linesLayers_->setEnabled(ready&&idle);
-    if(ready&&idle&&linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
+    linesLayers_->setEnabled(ready&&(idle||session_.editingLayerList()));
+    if(idle&&linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
     const bool editable=ready&&idle&&(selection_.size()==1?limits.found==1&&!limits.locked:limits.movableCount>0);
     for (auto* coordinate : coordinates_) coordinate->setEnabled(editable);
     if(pointPopup_){const auto* p=ready?session_.model()->point(pointPopup_->pointId()):nullptr;pointPopup_->setEditingEnabled(idle&&p,p&&!p->locked,p&&p->batchMovable);}
@@ -777,6 +796,7 @@ QString MainWindow::documentDisplayPath() const {
     if(!session_.sourcePath().isEmpty())return session_.sourcePath();
     if(!session_.recoveryOrigin().isEmpty())return session_.recoveryOrigin();
     if(!session_.pendingFilePath().isEmpty())return session_.pendingFilePath();
+    if(encodingDialog_)return encodingDialog_->property("fbm_path").toString();
     return documentPathHint_;
 }
 void MainWindow::updateDocumentTitle(){
@@ -842,10 +862,44 @@ void MainWindow::editProject() {
     dialog.setAttribute(Qt::WA_DontShowOnScreen,workflow_||startupProbe_);
     activeProject_=&dialog;dialog.setEditingEnabled(!session_.busy());
     dialog.onApply=[this,&dialog](const QJsonObject& patch){
-        if(session_.ready()&&!session_.busy()&&dialog.matchesRevision(*session_.model()))session_.updateProject(patch);
+        return session_.ready()&&!session_.busy()&&dialog.matchesRevision(*session_.model())&&session_.updateProject(patch);
     };
+    dialog.onMetricDisplayUnit=[this](const QString& symbol){return saveMetricModelingLengthUnit(symbol);};
     runStudioDialog(dialog);
     activeProject_.clear();
+}
+QString MainWindow::saveMetricModelingLengthUnit(const QString& symbol){
+    if(!preferencesStore_)return uiText("偏好设置的保存位置不可用。");
+    try{
+        PreferencesStore store(preferencesStore_->filename());
+        auto values=store.read();
+        values["metric_modeling_length"]=symbol;
+        store.save(values);
+        activatePreferences(values);
+        preferences_["metric_modeling_length"]=symbol;
+        refreshModelingLengthUnit();
+        if(workspace_)for(auto* document:workspace_->documents()){
+            if(document==this||!document->preferencesStore_||
+               document->preferencesStore_->filename()!=store.filename())continue;
+            document->preferences_["metric_modeling_length"]=symbol;
+            document->refreshModelingLengthUnit();
+        }
+        return {};
+    }catch(const std::exception& error){
+        return QString::fromUtf8(error.what());
+    }
+}
+void MainWindow::refreshModelingLengthUnit(){
+    updateCoordinates();
+    if(activeProject_)activeProject_->refreshLengthUnit();
+    if(sections_)sections_->refreshLengthUnit();
+    for(auto* dialog:findChildren<QDialog*>(QString{},Qt::FindDirectChildrenOnly)){
+        if(auto* hydro=dynamic_cast<HydroDialog*>(dialog))hydro->refreshLengthUnit();
+        else if(auto* performance=dynamic_cast<PerformanceDialog*>(dialog))performance->refreshLengthUnit();
+    }
+    if(stationEditor_&&stationEditor_->isVisible())refreshStationEditor();
+    if(pointPopup_&&pointPopup_->isVisible()&&selectedPointView_&&pointPopup_->pointId()==selected_&&selected_)
+        showPointPopup(selectedPointView_,selected_);
 }
 void MainWindow::updateCoordinates() {
     const auto model = session_.model(); const auto* point = model ? model->point(selected_) : nullptr;
@@ -858,11 +912,14 @@ void MainWindow::updateCoordinates() {
         locked||constrained?StudioMessageRole::Warning:point||multiple?StudioMessageRole::Feedback:StudioMessageRole::Explanation);
     apply_->setText(multiple ? uiText("移动所选控制点") : uiText("应用坐标"));
     const auto pos = point ? point->position : fs::Vec3{}; const std::array<double, 3> values{pos.x, pos.y, pos.z};
+    const auto unit=modelingLengthUnit(model?model->units:QString{});
     fillingCoordinates_ = true;
     for (size_t i = 0; i < coordinates_.size(); ++i) {
         coordinateLabels_[i]->setText((multiple ? QString("Δ") : QString()) + QChar('X' + int(i)));
-        coordinates_[i]->setSuffix(model && model->units == "imperial" ? " ft" : " m");
-        coordinates_[i]->setValue(values[i]); coordinatesChanged_[i] = false;
+        coordinates_[i]->setRange(unit.display(-1e9),unit.display(1e9));
+        coordinates_[i]->setSingleStep(unit.display(.01));
+        coordinates_[i]->setSuffix(unit.suffix());
+        coordinates_[i]->setValue(unit.display(values[i])); coordinatesChanged_[i] = false;
     }
     fillingCoordinates_ = false;
     QStringList identity;auto sorted=selection_.values();std::sort(sorted.begin(),sorted.end());for(auto id:sorted)identity.append(QString::number(id));
@@ -871,14 +928,15 @@ void MainWindow::updateCoordinates() {
 void MainWindow::applyCoordinates() {
     if (!session_.ready() || session_.busy()) return;
     for (auto* coordinate : coordinates_) coordinate->interpretText();
+    const auto unit=modelingLengthUnit(session_.model()->units);
     if (selection_.size() > 1) {
         QVector<fs::PointMove> moves; auto ids = selection_.values(); std::sort(ids.begin(), ids.end());
         for (auto id : ids) {
             const auto* p = session_.model()->point(id); if (!p || p->locked || !p->batchMovable) continue;
             auto position = p->position;
-            if (coordinatesChanged_[0]) position.x += coordinates_[0]->value();
-            if (coordinatesChanged_[1]) position.y += coordinates_[1]->value();
-            if (coordinatesChanged_[2]) position.z += coordinates_[2]->value();
+            if (coordinatesChanged_[0]) position.x += unit.model(coordinates_[0]->value());
+            if (coordinatesChanged_[1]) position.y += unit.model(coordinates_[1]->value());
+            if (coordinatesChanged_[2]) position.z += unit.model(coordinates_[2]->value());
             moves.append({id, position});
         }
         if(!moves.isEmpty())session_.movePoints(moves); return;
@@ -886,21 +944,17 @@ void MainWindow::applyCoordinates() {
     const auto* point = session_.model()->point(selected_); if (!point || point->locked) return;
     auto position = point->position;
     // Decimal display must not round any coordinate the user did not edit.
-    if (coordinatesChanged_[0]) position.x = coordinates_[0]->value();
-    if (coordinatesChanged_[1]) position.y = coordinates_[1]->value();
-    if (coordinatesChanged_[2]) position.z = coordinates_[2]->value();
+    if (coordinatesChanged_[0]) position.x = unit.model(coordinates_[0]->value());
+    if (coordinatesChanged_[1]) position.y = unit.model(coordinates_[1]->value());
+    if (coordinatesChanged_[2]) position.z = unit.model(coordinates_[2]->value());
     session_.movePoint(selected_, position);
 }
 int MainWindow::askSaveChanges(bool exitingBusy) {
-    QMessageBox question(QMessageBox::Question,uiText("保存修改"),exitingBusy ? uiText("退出前要保存船模吗？") : uiText("当前船模有未保存的修改，要先保存吗？"),
-        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,this);
-    question.setOption(QMessageBox::Option::DontUseNativeDialog);
+    StudioQuestion question(uiText("保存修改"),exitingBusy ? uiText("退出前要保存船模吗？") : uiText("当前船模有未保存的修改，要先保存吗？"),this);
     question.setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
     if(testAttribute(Qt::WA_DontShowOnScreen)){question.setWindowOpacity(0);question.setAttribute(Qt::WA_ShowWithoutActivating);}
-    question.setDefaultButton(QMessageBox::Save);
-    question.button(QMessageBox::Save)->setText(uiText("保存"));
-    question.button(QMessageBox::Discard)->setText(uiText("不保存"));
-    question.button(QMessageBox::Cancel)->setText(uiText("取消"));
+    question.addChoice(uiText("保存"),QMessageBox::Save);
+    question.addChoice(uiText("不保存"),QMessageBox::Discard);
     if(documentExit_==DocumentExit::Choosing)exitQuestion_=&question;
     return runStudioDialog(question);
 }
@@ -909,7 +963,7 @@ void MainWindow::withSavedChanges(std::function<void()> next) {
     if (!session_.modified()&&calculationDrafts().isEmpty()) { next(); return; }
     const auto model=session_.model();
     const auto result=askSaveChanges();
-    if(result==QMessageBox::Cancel||result==QDialog::Rejected)return;
+    if(result==QDialog::Rejected)return;
     if(session_.busy()||model!=session_.model()){
         showError(uiText("船模已更改，请重新打开此窗口。"));return;
     }
@@ -957,6 +1011,7 @@ void MainWindow::saveModel(bool saveAs) {
 void MainWindow::openLinesWindow() {
     if(!session_.model())return;
     linesLayers_->setModel(session_.model());
+    linesLayers_->restoreLinesPlanChecks();
     if(linesDialog_->isMinimized())linesDialog_->showNormal();else linesDialog_->show();
     linesDialog_->raise();linesDialog_->activateWindow();lines_->setFocus();
     if(!session_.scene()&&!session_.busy())session_.ensureDrawing();
@@ -1004,7 +1059,7 @@ void MainWindow::showError(const QString& sourceMessage,bool sessionError) {
     pendingNewPointAfter_=0;
     if(!restoringFile_.isEmpty()){
         if(fileHistory_)fileHistory_->stopRestore(restoringFile_);
-        restoringFile_.clear();afterSave_={};refreshRecentFiles();
+        restoringFile_.clear();afterSave_={};
         showStartupRestoreWarning(QString::fromUtf8(uiText("上次的船模未能打开，请从“打开模型”重新选择。"))+"\n"+message);
         if(startupProbe_)startupStep("error",message);
         return;
@@ -1070,6 +1125,14 @@ void MainWindow::operationCompleted(const QString& method) {
         releasedCurvePositions_.clear();
         for(auto* view:views_){view->setPendingPointMoves({});view->setMoveSectionPreview({});}
     }
+    if(pointPopup_&&pointPopup_->editBase){
+        const auto base=std::exchange(pointPopup_->editBase,{});
+        if(std::exchange(pointPopup_->undoQueued,false)){
+            const auto current=session_.model();
+            if(current&&current->documentId==base->documentId&&current->revision==base->revision+1&&session_.undo())
+                return;
+        }
+    }
     if(method=="display"){
         rememberDisplayChanges(submittedDisplay_);
         submittedDisplay_={};
@@ -1125,6 +1188,8 @@ void MainWindow::operationCompleted(const QString& method) {
     if(shadingWorkflow_){shadingStep();return;}
     if (workflow_) { if(exchangeWorkflow_)exchangeStep(method);else if(platesWorkflow_)platesStep(method);else if(performanceWorkflow_)performanceStep(method);else if(hydroWorkflow_)hydroStep(method);else if(modelingWorkflow_)modelingStep(method);else if(advancedWorkflow_)advancedStep(method);else if(auxiliaryWorkflow_)auxiliaryStep(method);else if(displayWorkflow_)displayStep(method);else if(backgroundWorkflow_)backgroundStep(method);else if(overlayWorkflow_)overlayStep(method);else if(sectionsWorkflow_)sectionsStep(method);else if(topologyWorkflow_)topologyStep(method);else if (editingWorkflow_) editingStep(method); else workflowStep(method); return; }
     if(method=="snapshot"&&afterDrawing_){auto next=std::move(afterDrawing_);afterDrawing_={};QTimer::singleShot(0,this,std::move(next));}
+    else if(method!="snapshot"&&linesDialog_->isVisible()&&!session_.scene()&&!session_.busy())
+        session_.ensureDrawing();
 }
 ModelSession* MainWindow::calculationSession(const QString& key)const{
     const auto task=calculationWindows_.value(key);return task?task->session.data():nullptr;
@@ -1415,13 +1480,11 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if(calculationExitPending_||calculationClosePrompt_||documentExit_!=DocumentExit::None||closingAfterRecoveryDiscard_){event->ignore();return;}
     if(calculationsBusy()||session_.recordingCalculationParameters()){
         event->ignore();QScopedValueRollback<bool> prompting(calculationClosePrompt_,true);
-        QMessageBox question(QMessageBox::Question,uiText("退出软件"),
-            uiText("退出将取消正在运行和排队的计算，未完成的结果不会保留。是否退出？"),QMessageBox::Yes|QMessageBox::Cancel,this);
+        StudioQuestion question(uiText("退出软件"),
+            uiText("退出将取消正在运行和排队的计算，未完成的结果不会保留。是否退出？"),this);
         question.setObjectName("CalculationExitConfirmation");
-        question.setOption(QMessageBox::Option::DontUseNativeDialog);
-        question.setDefaultButton(QMessageBox::Cancel);
-        question.button(QMessageBox::Yes)->setText(uiText("退出"));question.button(QMessageBox::Cancel)->setText(uiText("取消"));
-        if(runStudioDialog(question)==QMessageBox::Yes)stopCalculationsAndClose();
+        question.addChoice(uiText("退出"));
+        if(runStudioDialog(question)==QDialog::Accepted)stopCalculationsAndClose();
         return;
     }
     if(session_.busy()||session_.modified()||!calculationDrafts().isEmpty()){

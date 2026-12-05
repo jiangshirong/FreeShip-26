@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Small, round-ended vector masters matching the existing StudioLight family.
 #include "studio_menu_icons.h"
+#include "app/studio_theme.h"
 #include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
@@ -9,7 +10,8 @@
 QStringList studioSupplementIconKeys(){return {"History","Tools","Wireframe","InspectControlFaces","InspectLineTypes","GaussianCurvature","Developability","Zebra",
     "BackgroundImage","CropFrame","PickColor","Blend","Tolerance","Coordinates","CoordinateX","CoordinateY","CoordinateZ","CoordinateOff","Resistance","Propeller","Person","Copy",
     "MessageQuestion","MessageInformation","MessageWarning","MessageCritical","MessageSuccess",
-    "LayerVisible","LayerHidden","PlatePiece","ResultsTable",
+    "LayerVisible","LayerHidden","PlatePiece","ResultsTable","AdjacentFaces","EdgeCrease","FaceVertices","PointType",
+    "HydroDisplacement","HydroSectionalAreas","HydroMetacentre","HydroFlotation","HydroLateralArea",
     "PrintPreviewFitWidth","PrintPreviewFitPage","PrintPreviewZoomIn","PrintPreviewZoomOut",
     "PrintPreviewPrevious","PrintPreviewNext","PrintPreviewOverview","PrintPreviewSetup","PrintPreviewPrint"};}
 namespace {
@@ -25,9 +27,37 @@ public:
     void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
         p->save();p->setRenderHint(QPainter::Antialiasing);const qreal side=qMin(rect.width(),rect.height());
         p->translate(QRectF(rect).center()-QPointF(side/2,side/2));p->scale(side/24,side/24);
-        const QColor ink(mode==QIcon::Disabled?"#91a29b":"#315f56");p->setPen(QPen(ink,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
+        const auto ink=studioColor(mode==QIcon::Disabled?0x91a29b:0x315f56);p->setPen(QPen(ink,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
         auto line=[&](qreal x,qreal y,qreal xx,qreal yy){p->drawLine(QPointF(x,y),QPointF(xx,yy));};
-        if(key_.startsWith("PrintPreview")){
+        if(key_=="HydroDisplacement"){
+            QPainterPath section;section.moveTo(3,5);section.cubicTo(4,11,6,20,12,20);
+            section.cubicTo(18,20,20,11,21,5);
+            p->drawPath(section);line(2,10,22,10);
+            p->setBrush(ink);p->drawEllipse(QPointF(12,15),1.7,1.7);
+        }else if(key_=="HydroSectionalAreas"){
+            p->drawPolyline(QPolygonF{{3.5,4},{3.5,20},{22,20}});
+            QPainterPath curve;curve.moveTo(5,17);
+            curve.cubicTo(9,17,8,6,13.5,6);curve.cubicTo(18,6,18,15,22,17);
+            p->drawPath(curve);
+        }else if(key_=="HydroMetacentre"){
+            QPainterPath keel;keel.moveTo(3,13);keel.quadTo(5,17,9,20);keel.quadTo(13,17,15,13);
+            p->drawPath(keel);line(9,20,21,20);
+            line(17.5,6,17.5,19);
+            p->drawPolyline(QPolygonF{{14.7,8.2},{17.5,5.4},{20.3,8.2}});
+            p->setBrush(ink);p->drawEllipse(QPointF(9,6),1.6,1.6);
+        }else if(key_=="HydroFlotation"){
+            QPainterPath plan;plan.moveTo(3,7);plan.quadTo(16,6,22,12);
+            plan.quadTo(16,18,3,17);plan.closeSubpath();p->drawPath(plan);
+            line(2,12,7.5,12);line(15.5,12,20,12);
+            p->setBrush(ink);
+            p->drawPolygon(QPolygonF{{11.5,8.8},{14.7,12},{11.5,15.2},{8.3,12}});
+        }else if(key_=="HydroLateralArea"){
+            QPainterPath profile;profile.moveTo(2.5,7);profile.lineTo(21.5,5);
+            profile.cubicTo(20.5,12,17.5,17,13,18.5);
+            profile.lineTo(5,18.5);profile.closeSubpath();
+            p->setBrush(studioColor(0xe4f0e9));p->drawPath(profile);
+            line(8,12.5,14,12.5);line(11,9.5,11,15.5);
+        }else if(key_.startsWith("PrintPreview")){
             const auto role=key_.mid(12);
             const auto page=[&](QRectF r){p->drawRoundedRect(r,1.4,1.4);};
             if(role=="FitWidth"){
@@ -62,6 +92,24 @@ public:
                 page({6,2,12,7});page({3,8,18,10});p->fillRect(QRectF(6,14,12,8),mode==QIcon::Disabled?QColor("#f1f4f2"):QColor("#f6f9f7"));
                 page({6,14,12,8});line(9,18,15,18);p->drawPoint(QPointF(17.5,11.5));
             }
+        }else if(key_=="PointType"){
+            p->drawEllipse(QPointF(4.5,12),2.6,2.6);
+            p->drawPolygon(QPolygonF{{12,8.6},{15.4,12},{12,15.4},{8.6,12}});
+            p->drawRect(QRectF(17.2,9.4,5.2,5.2));
+        }else if(key_=="AdjacentFaces"){
+            p->setBrush(studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
+            p->drawPolygon(QPolygonF{{2.5,7},{21.5,4.5},{21.5,17},{2.5,19.5}});
+            line(12,5.75,12,18.25);
+        }else if(key_=="EdgeCrease"){
+            p->drawPolygon(QPolygonF{{2.5,8},{12,3.5},{21.5,8},{21.5,20},{12,16},{2.5,20}});
+            p->setPen(QPen(ink,2.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            line(12,3.5,12,16);
+        }else if(key_=="FaceVertices"){
+            const QPolygonF face{{4.5,7},{18.5,4.5},{20,17},{6,19.5}};
+            p->drawPolygon(face);
+            p->setPen(Qt::NoPen);
+            p->setBrush(ink);
+            for(const auto& vertex:face)p->drawEllipse(vertex,2.15,2.15);
         }else if(key_=="PlatePiece"){
             QPainterPath plate;
             plate.moveTo(2.5,14.5);
@@ -69,18 +117,18 @@ public:
             plate.lineTo(19.5,14.2);
             plate.cubicTo(13.1,14.4,7.1,15.9,3.5,18.4);
             plate.closeSubpath();
-            p->setBrush(QColor(mode==QIcon::Disabled?"#edf1ee":"#e4f0e9"));
+            p->setBrush(studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
             p->drawPath(plate);
         }else if(key_=="ResultsTable"){
-            p->fillRect(QRectF(3.5,5,17,4.5),QColor(mode==QIcon::Disabled?"#edf1ee":"#e4f0e9"));
+            p->fillRect(QRectF(3.5,5,17,4.5),studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
             p->drawRoundedRect(QRectF(3,4.5,18,15),1.2,1.2);
             line(3,9.5,21,9.5);
             line(3,14.5,21,14.5);
             line(10,9.5,10,19.5);
         }else if(key_=="LayerVisible"||key_=="LayerHidden"){
             const bool hidden=key_=="LayerHidden";
-            const QColor stroke(mode==QIcon::Disabled?"#888888":mode==QIcon::Selected?"#173b34":
-                                mode==QIcon::Active?"#234b42":"#315f56");
+            const auto stroke=studioColor(mode==QIcon::Disabled?0x888888:mode==QIcon::Selected?0x173b34:
+                                          mode==QIcon::Active?0x234b42:0x315f56);
             p->setPen(QPen(stroke,1.8,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
             // Leave a gap either side of the slash so the icon works on hover and selection backgrounds.
             if(hidden){

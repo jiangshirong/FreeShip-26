@@ -1,6 +1,7 @@
 // Production menu input and tutorial observations in an explicitly private run.
 // No global input, personal files/settings, or user-owned HWND access.
 #include "main_window.h"
+#include "developer_mode.h"
 #include "layer_panel.h"
 #include "studio_ui.h"
 #include "ui_language.h"
@@ -331,7 +332,8 @@ void MainWindow::auditMenuInteraction(){
                 dialogClicks.append(QJsonObject{{"dialog",name},{"found",false}});continue;
             }
             const auto global=target->mapToGlobal(target->rect().center());
-            for(const QString& gesture:{QStringLiteral("direct"),QStringLiteral("from_popup"),QStringLiteral("drag_out")}){
+            for(const QString& gesture:{QStringLiteral("direct"),QStringLiteral("from_popup"),
+                                        QStringLiteral("popup_grab_release"),QStringLiteral("drag_out")}){
                 const bool withPopup=gesture!="direct";
                 QMenu* grabbed=nullptr;
                 if(withPopup){
@@ -358,9 +360,10 @@ void MainWindow::auditMenuInteraction(){
                 if(!withPopup||grabbed){
                     QMouseEvent press(QEvent::MouseButtonPress,receiver->mapFromGlobal(global),global,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
                     const auto releasePosition=gesture=="drag_out"?host->mapToGlobal(host->rect().center()):global;
-                    QMouseEvent release(QEvent::MouseButtonRelease,host->mapFromGlobal(releasePosition),releasePosition,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                    auto* releaseReceiver=gesture=="popup_grab_release"?receiver:host;
+                    QMouseEvent release(QEvent::MouseButtonRelease,releaseReceiver->mapFromGlobal(releasePosition),releasePosition,Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
                     QApplication::sendEvent(receiver->windowHandle(),&press);
-                    QApplication::sendEvent(host->windowHandle(),&release);
+                    QApplication::sendEvent(releaseReceiver->windowHandle(),&release);
                     waitForClick(45);
                 }
                 disconnect(connection);
@@ -433,6 +436,10 @@ void MainWindow::auditMenuInteraction(){
         }
         workflowArtifacts_["background_popup"]=backgroundPopups;
         auto* grid=findAction("overlay_grid");const bool checked=grid->isChecked();auto path=pathFor(grid);
+        // The View menu's remaining submenu is a developer review tool.
+        auto& developerMode=DeveloperMode::toggle();
+        const bool wasInDeveloperMode=developerMode.isChecked();
+        developerMode.setChecked(true);
         // Only move over actual production submenu rows. No mouse button or
         // QAction activation is used to obtain the visible child menu.
         QJsonArray hoverRows;auto* root=path.last();int hoverActivations=0;
@@ -449,6 +456,7 @@ void MainWindow::auditMenuInteraction(){
                 {"parent_stays_open",root->isVisible()},{"activation_count",hoverActivations},{"elapsed_ms",elapsed.elapsed()}});previous=child;
         }
         if(previous)previous->hide();for(auto* menu:path)menu->hide();disconnect(hoverBinding);workflowArtifacts_["submenu_hover"]=hoverRows;
+        developerMode.setChecked(wasInDeveloperMode);
         popup(path);
         int calls=0;auto binding=connect(grid,&QAction::triggered,this,[&]{++calls;});QJsonArray toggles;
         for(int i=0;i<3;++i){

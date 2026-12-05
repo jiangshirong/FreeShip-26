@@ -5,8 +5,10 @@
 #include <QJsonArray>
 #include <memory>
 struct CalculationChartState;
-class QLabel;class QPushButton;class QTableWidget;class QTableView;class QTabWidget;
-namespace report {class Browser;struct PdfTableLayout;}
+class QComboBox;class QLabel;class QPushButton;class QTableWidget;class QTableView;class QTabWidget;
+class HydroReportPage;
+struct HydroReportTable;
+namespace report {struct PdfTableLayout;}
 namespace loadingEditor {class Workspace;}
 class StudioMessage;
 class QStackedWidget;class QButtonGroup;
@@ -24,6 +26,7 @@ public:
     void showFailure(const QString& error,bool finished=true);
     QJsonObject savedInputs()const;
     void refreshState();
+    void refreshLengthUnit();
     void showProgress(const QJsonObject& progress);
     std::function<void()> onBackground;
     void reject()override;
@@ -42,7 +45,9 @@ private:
     void translateLoadingInputs();
     void calculate(const QString& report={});
     bool refreshInputValidity();
-    void render();
+    void render(bool updateStatus=true);
+    void refreshFieldLabels();
+    bool lengthInMillimetres_=false;
     void refreshOutputTabs();
     void renderCurve(const QJsonArray& rows,const QString& lengthUnit,const QString& massUnit);
     void renderSingleResult(const QJsonObject& row);
@@ -50,11 +55,12 @@ private:
     int currentAuxiliaryIndex()const;
     QByteArray csv()const;
     QString reportText(bool html,const report::PdfTableLayout* pdf=nullptr)const;
-    QString draftReport(bool html,const report::PdfTableLayout* pdf)const;
+    QList<HydroReportTable> reportTables(bool printLayout)const;
+    QList<HydroReportTable> draftReportTables(bool printLayout)const;
     ModelSession& session_;QString mode_;bool closing_=false;
     QMap<QString,QWidget*> fields_;QMap<QString,QLabel*> fieldLabels_;QJsonObject result_;
     StudioMessage* status_;QPushButton *run_,*cancel_;
-    QVector<QPushButton*> exports_;QTableWidget* table_;report::Browser* text_;QTabWidget* tabs_;QWidget* plot_=nullptr;
+    QVector<QPushButton*> exports_;QTableWidget* table_;HydroReportPage* reportPage_;QTabWidget* tabs_;QWidget* plot_=nullptr;
     std::shared_ptr<CalculationChartState> stabilityChart_;
     QVector<QPair<QString,QString>> columns_;
     QWidget *parameterPage_=nullptr,*loadingPage_=nullptr,*auxiliaryPage_=nullptr;

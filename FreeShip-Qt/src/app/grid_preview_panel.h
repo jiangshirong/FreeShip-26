@@ -16,7 +16,6 @@ public:
     bool pending()const{return dirty_||running_;}
     bool current()const{return current_;}
     QJsonObject evidence()const;
-    std::function<void(const QJsonObject&)> onReady;
     GridPreviewView* view()const{return view_;}
 protected:
     void showEvent(QShowEvent*)override;

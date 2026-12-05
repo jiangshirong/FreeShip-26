@@ -26,6 +26,7 @@ public:
     void receive(const QJsonObject& result,bool defaults);
     void showFailure(const QString& error);
     void refreshState();
+    void refreshLengthUnit();
     void syncPrincipalDimensions(const QJsonObject& principal);
     std::function<void()> onBackground;
     void reject()override;
@@ -51,6 +52,7 @@ private:
     StudioMessage* status_;QPushButton *run_,*cancel_;
     QPushButton* sampleButton_=nullptr;
     QVector<QPushButton*> exports_;QTableView* table_;report::Browser* text_;QTabWidget* tabs_;
+    QString lengthUnit_;
     QWidget* plot_;QComboBox *series_;QScrollArea* parameters_;
     QWidget *parameterPage_=nullptr,*resultPage_=nullptr;
     QScrollArea* additional_=nullptr;report::Browser* help_=nullptr;

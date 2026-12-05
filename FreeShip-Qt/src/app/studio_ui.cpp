@@ -1,5 +1,9 @@
 #include "app/ui_language.h"
 #include "studio_ui.h"
+#include "studio_question.h"
+#include <QDialogButtonBox>
+#include <QGridLayout>
+#include "studio_theme.h"
 #include "text_style.h"
 #include "studio_numeric.h"
 #include "studio_motion.h"
@@ -42,6 +46,7 @@
 #include <QMouseEvent>
 #include <QToolTip>
 #include <QPointer>
+#include <QPixmapCache>
 #include <QPersistentModelIndex>
 #include <QPainter>
 #include <QPainterPath>
@@ -310,7 +315,7 @@ void decorateStudioMenu(QMenu* menu){
 void styleStudioScrollbar(QScrollBar* bar){
     if(bar->property("studio_scrollbar").toBool())return;
     bar->setProperty("studio_scrollbar",true);
-    bar->setStyleSheet(QStringLiteral(
+    setStudioStyle(bar,QStringLiteral(
         "QScrollBar { background:#edf3f0; border:none; }"
         "QScrollBar:horizontal { height:20px; } QScrollBar:vertical { width:20px; }"
         "QScrollBar::handle { background:#8eaaa1; border:2px solid #edf3f0; border-radius:8px; }"
@@ -350,6 +355,50 @@ void groupMenuEntries(QMenu* menu) {
     for(auto* action:before)menu->removeAction(action);
     menu->addActions(ordered);
 }
+class StudioAssetIcon final : public QIconEngine {
+public:
+    StudioAssetIcon(QString key,QIcon source):key_(std::move(key)),source_(std::move(source)){}
+    QIconEngine* clone()const override{return new StudioAssetIcon(*this);}
+    QString iconName()override{return key_;}
+    QList<QSize> availableSizes(QIcon::Mode mode,QIcon::State state)override{return source_.availableSizes(mode,state);}
+    QSize actualSize(const QSize& size,QIcon::Mode mode,QIcon::State state)override{
+        return source_.actualSize(size,mode,state);
+    }
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{
+        return scaledPixmap(size,mode,state,1.);
+    }
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal dpr)override{
+        if(!studioHasCustomChrome())return source_.pixmap(size,dpr,mode,state);
+        const auto cacheKey=QStringLiteral("studio-asset:%1:%2:%3x%4:%5:%6:%7")
+            .arg(key_,QLatin1String(studioTheme().id)).arg(size.width()).arg(size.height())
+            .arg(dpr).arg(int(mode)).arg(int(state));
+        QPixmap pixmap;
+        if(QPixmapCache::find(cacheKey,&pixmap))return pixmap;
+        auto image=source_.pixmap(size,dpr,mode,state).toImage().convertToFormat(QImage::Format_ARGB32);
+        for(int y=0;y<image.height();++y){
+            auto* row=reinterpret_cast<QRgb*>(image.scanLine(y));
+            for(int x=0;x<image.width();++x){
+                const auto pixel=row[x];
+                if(!qAlpha(pixel))continue;
+                const auto color=studioColor(pixel);
+                row[x]=qRgba(color.red(),color.green(),color.blue(),qAlpha(pixel));
+            }
+        }
+        pixmap=QPixmap::fromImage(std::move(image));QPixmapCache::insert(cacheKey,pixmap);
+        return pixmap;
+    }
+    void paint(QPainter* painter,const QRect& rect,QIcon::Mode mode,QIcon::State state)override{
+        if(!studioHasCustomChrome()){source_.paint(painter,rect,Qt::AlignCenter,mode,state);return;}
+        const auto pixels=scaledPixmap(rect.size(),mode,state,painter->device()->devicePixelRatioF());
+        const auto topLeft=QRectF(rect).center()-QPointF(pixels.deviceIndependentSize().width()/2,
+                                                       pixels.deviceIndependentSize().height()/2);
+        painter->drawPixmap(topLeft,pixels);
+    }
+private:
+    QString key_;
+    QIcon source_;
+};
+
 class KeyboardIcon final : public QIconEngine {
 public:
     QIconEngine* clone()const override{return new KeyboardIcon;}
@@ -362,7 +411,7 @@ public:
     void paint(QPainter* p,const QRect& r,QIcon::Mode mode,QIcon::State)override{
         p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(r.center());
         const auto scale=qMin(r.width(),r.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
-        p->setPen(QPen(QColor(mode==QIcon::Disabled?"#88938f":"#2c6259"),1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x88938f:0x2c6259),1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
         p->drawRoundedRect(QRectF(2,5,20,14),2,2);
         for(int y:{9,12})for(int x:{6,10,14,18})p->drawPoint(QPointF(x,y));
         p->drawLine(QPointF(7,16),QPointF(17,16));p->restore();
@@ -379,7 +428,7 @@ public:
     void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
         p->save();p->setRenderHint(QPainter::Antialiasing);const auto side=qMin(rect.width(),rect.height());
         p->translate(QRectF(rect).center()-QPointF(side/2.,side/2.));p->scale(side/24.,side/24.);
-        p->setPen(QPen(QColor(mode==QIcon::Disabled?"#91a29b":"#315f56"),1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x91a29b:0x315f56),1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
         QPainterPath book;book.moveTo(12,6);book.cubicTo(9,3.5,5.5,3.5,2.5,4.5);book.lineTo(2.5,19);book.cubicTo(5.5,18,9,18,12,20.5);
         book.cubicTo(15,18,18.5,18,21.5,19);book.lineTo(21.5,4.5);book.cubicTo(18.5,3.5,15,3.5,12,6);book.lineTo(12,20.5);p->drawPath(book);
         p->drawLine(QPointF(5.5,8),QPointF(9,8.8));p->drawLine(QPointF(15,8.8),QPointF(18.5,8));p->restore();
@@ -398,7 +447,7 @@ public:
     void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
         p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
         const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
-        p->setPen(QPen(QColor(mode==QIcon::Disabled?"#8c9b96":"#2c6259"),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
         p->setBrush(Qt::NoBrush);p->drawPolyline(QPolygonF{{4,14},{4,20},{20,20},{20,14}});
         p->drawLine(QPointF(12,3),QPointF(12,15));p->drawPolyline(QPolygonF{{7.5,10.5},{12,15},{16.5,10.5}});p->restore();
     }
@@ -417,7 +466,7 @@ public:
     void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
         p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
         const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
-        p->setPen(QPen(QColor(mode==QIcon::Disabled?"#8c9b96":"#2c6259"),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
         const auto glyph=[&](qreal x){
             if(!remove_){const qreal arm=multiple_?4:7;p->drawLine(QPointF(x-arm,12),QPointF(x+arm,12));p->drawLine(QPointF(x,12-arm),QPointF(x,12+arm));return;}
             const qreal half=multiple_?3.4:5,top=multiple_?4:3,bottom=multiple_?20:21;
@@ -548,9 +597,14 @@ public:
         paper.quadTo(3, 21.5, 3, 18.5); paper.lineTo(3, 5.5); paper.quadTo(3, 2.5, 6, 2.5);
         }
         paper.closeSubpath();
-        const QColor outline=importing_?QColor(enabled?"#7197b3":"#a8b7c4"):QColor(enabled?"#559578":"#a5b7ae");
-        const QColor paperFill=importing_?QColor(enabled?"#e5eff8":"#f0f3f6"):QColor(enabled?"#e1f3e9":"#eff3f0");
-        const QColor lettering=importing_?QColor(enabled?"#245878":"#788895"):QColor(enabled?"#006447":"#71847b");
+        const auto& theme=studioTheme();
+        const auto outline=studioHasCustomChrome()?QColor::fromRgb(theme.border):
+            QColor(importing_?(enabled?"#7197b3":"#a8b7c4"):(enabled?"#559578":"#a5b7ae"));
+        const auto paperFill=studioHasCustomChrome()?QColor::fromRgb(enabled?
+            (importing_?theme.hover:theme.selected):theme.page):
+            QColor(importing_?(enabled?"#e5eff8":"#f0f3f6"):(enabled?"#e1f3e9":"#eff3f0"));
+        const auto lettering=studioHasCustomChrome()?QColor::fromRgb(enabled?theme.icon:theme.disabled):
+            QColor(importing_?(enabled?"#245878":"#788895"):(enabled?"#006447":"#71847b"));
         painter->setPen(QPen(outline, 1.15, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter->setBrush(paperFill);
         painter->drawPath(paper);
@@ -638,7 +692,7 @@ void widenStudioMessage(QMessageBox* message){
         message->resize(target,message->height());
     }
 }
-void centerStudioMessage(QMessageBox* message){
+void centerStudioMessage(QWidget* message){
     if(message->isMaximized()||message->isMinimized())return;
     auto* screen=studioDialogScreen(*message);
     if(!screen)return;
@@ -687,8 +741,20 @@ void prepareStudioWindow(QWidget* widget){
     }else setStudioWindowIcon(widget,"Info");
 }
 
+bool centeredFormatIcon(const QAction* action) {
+    return action&&action->property("studio_menu_icon_only").toBool()&&
+           action->icon().name().startsWith("studio-format:");
+}
+
 int menuTextInset(const QWidget* widget) {
-    return widget->property("studio_format_icons").toBool() ? 60 : MenuTextInset;
+    const auto* menu=qobject_cast<const QMenu*>(widget);
+    int inset=12;
+    for(const auto* action:menu->actions()){
+        if(!action->isVisible()||action->icon().isNull()||centeredFormatIcon(action))continue;
+        if(action->icon().name().startsWith("studio-format:"))return 60;
+        inset=MenuTextInset;
+    }
+    return inset;
 }
 
 bool isMenuRow(const QStyleOptionMenuItem* item, const QWidget* widget) {
@@ -762,9 +828,32 @@ public:
 
     void drawPrimitive(PrimitiveElement element,const QStyleOption* option,QPainter* painter,const QWidget* widget)const override{
         if(element==PE_FrameFocusRect||element==PE_FrameDefaultButton)return;
+        const bool check=element==PE_IndicatorCheckBox||element==PE_IndicatorItemViewItemCheck;
+        const bool radio=element==PE_IndicatorRadioButton;
+        if(studioHasCustomChrome()&&(check||radio)){
+            const auto& theme=studioTheme();
+            const bool enabled=option->state.testFlag(State_Enabled);
+            const bool on=option->state.testFlag(State_On);
+            const bool partial=option->state.testFlag(State_NoChange);
+            const auto center=QRectF(option->rect).center();
+            const qreal side=qMin(option->rect.width(),option->rect.height())-1.;
+            const QRectF box(center-QPointF(side/2,side/2),QSizeF(side,side));
+            const auto mark=QColor::fromRgb(enabled?theme.accent:theme.disabled);
+            painter->save();painter->setRenderHint(QPainter::Antialiasing);
+            painter->setPen(QColor::fromRgb(enabled?theme.accent:theme.border));
+            painter->setBrush(check&&(on||partial)?mark:QColor::fromRgb(theme.field));
+            if(check)painter->drawRoundedRect(box,3.,3.);
+            else painter->drawEllipse(box);
+            painter->setPen(QPen(Qt::white,1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            if(check&&on)painter->drawPolyline(QPolygonF{center+QPointF(-3.5,0),center+QPointF(-1,2.6),center+QPointF(4.,-3.)});
+            if(check&&partial)painter->drawLine(center-QPointF(3.5,0),center+QPointF(3.5,0));
+            if(radio&&on){painter->setPen(Qt::NoPen);painter->setBrush(mark);painter->drawEllipse(center,side*.28,side*.28);}
+            painter->restore();return;
+        }
         QProxyStyle::drawPrimitive(element,option,painter,widget);
         if(element!=PE_PanelMenu||!qobject_cast<const QMenu*>(widget))return;
-        const QColor background(widget->property("studio_menu_background").toString());
+        QColor background(widget->property("studio_menu_background").toString());
+        if(studioHasCustomChrome()&&!background.isValid())background=QColor::fromRgb(studioTheme().field);
         if(!background.isValid())return;
         // Windows' native menu panel can ignore palette colors. Paint the
         // interior here while retaining the native frame and shadow.
@@ -960,7 +1049,7 @@ public:
         }
         const auto* item = qstyleoption_cast<const QStyleOptionMenuItem*>(option);
         if(element==CE_MenuItem&&item&&qobject_cast<const QMenu*>(widget)&&item->menuItemType==QStyleOptionMenuItem::Separator){
-            painter->save();painter->setPen(QColor("#dde7e2"));
+            painter->save();painter->setPen(studioColor(0xdde7e2));
             painter->drawLine(item->rect.left()+8,item->rect.center().y(),item->rect.right()-8,item->rect.center().y());painter->restore();return;
         }
         if (element != CE_MenuItem || !isMenuRow(item, widget)) {
@@ -978,7 +1067,7 @@ public:
         const bool opensDialog=!submenu&&!checkable&&(action?studioMenuOpensDialog(action):dialogCaption(item->text));
         const QColor rowTint(action?action->property("studio_menu_tint").toString():QString{});
         const auto visual = [&](QRect rect) { return visualRect(item->direction, row, rect); };
-        const QColor ink(enabled ? "#143d34" : "#929b96");
+        const auto ink=studioColor(enabled?0x143d34:0x929b96);
 
         painter->save();
         // Full native popup geometry and input area exist from the first frame.
@@ -987,13 +1076,15 @@ public:
         painter->setRenderHint(QPainter::Antialiasing);
         if (active || rowTint.isValid()) {
             painter->setPen(Qt::NoPen);
-            painter->setBrush(rowTint.isValid()?(active?QColor("#d2e4ee"):rowTint):QColor("#e0efe9"));
+            painter->setBrush(rowTint.isValid()?(active?studioColor(0xd2e4ee):rowTint):studioColor(0xe0efe9));
             painter->drawRoundedRect(row.adjusted(4, 1, -4, -1), 5, 5);
         }
 
+        const bool iconOnly=centeredFormatIcon(action);
         if (!item->icon.isNull()) {
             const QSize size = item->icon.name().startsWith("studio-format:") ? FormatIconSize : QSize(16,16);
-            const QRect icon(row.left() + 9, row.center().y() - size.height()/2, size.width(), size.height());
+            const int left=row.left()+(iconOnly?(row.width()-size.width())/2:9);
+            const QRect icon(left,row.center().y()-size.height()/2,size.width(),size.height());
             painter->save();if(!enabled)painter->setOpacity(painter->opacity()*.72);
             item->icon.paint(painter, visual(icon), Qt::AlignCenter, enabled ? QIcon::Normal : QIcon::Disabled);painter->restore();
         }
@@ -1001,7 +1092,6 @@ public:
         auto font = item->font;
         if (item->menuItemType == QStyleOptionMenuItem::DefaultItem) font.setBold(true);
         painter->setFont(font);
-        const bool iconOnly=action&&action->property("studio_menu_icon_only").toBool()&&!item->icon.isNull();
         const bool hasHelp=action&&!action->property("studio_menu_help").toString().isEmpty();
         if(!iconOnly){
             const auto label=row.adjusted(menuTextInset(widget),0,-MenuStatusGutter-(hasHelp?MenuHelpWidth:0),0);
@@ -1029,8 +1119,8 @@ public:
             helpFont.setPixelSize(11);
             helpFont.setBold(true);
             painter->setFont(helpFont);
-            painter->setPen(QColor("#245c4b"));
-            painter->setBrush(QColor("#f7faf7"));
+            painter->setPen(studioColor(0x245c4b));
+            painter->setBrush(studioColor(0xf7faf7));
             painter->drawEllipse(QRectF(icon).adjusted(.5,.5,-.5,-.5));
             painter->drawText(icon,Qt::AlignCenter,QStringLiteral("?"));
         }
@@ -1048,14 +1138,14 @@ public:
             const double progress=studio_motion::checkProgress(menu,action,item->checked?1:0);
             const qreal opacity=painter->opacity();
             painter->setPen(Qt::NoPen);
-            painter->setBrush(QColor(enabled ? "#d6ebe2" : "#eef1ee"));
+            painter->setBrush(studioColor(enabled?0xd6ebe2:0xeef1ee));
             painter->setOpacity(opacity*progress);
             painter->drawEllipse(mark, 8, 8);
-            painter->setPen(QPen(QColor(enabled ? "#00675d" : "#a4ada7"), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->setPen(QPen(studioColor(enabled?0x00675d:0xa4ada7), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             painter->drawPolyline(QPolygonF{mark + QPointF(-3.4, 0), mark + QPointF(-1, 2.4), mark + QPointF(3.6, -2.5)});
             painter->setOpacity(opacity*(1-progress));
             painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(QColor(enabled?"#6f8b81":"#b0b8b2"),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            painter->setPen(QPen(studioColor(enabled?0x6f8b81:0xb0b8b2),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
             painter->drawEllipse(mark,6.5,6.5);
             painter->setOpacity(opacity);
         } else {
@@ -1088,29 +1178,32 @@ void applyStudioToolTipPolicy() {
     QApplication::setEffectEnabled(Qt::UI_FadeTooltip,false);
 }
 
-void applyStudioTheme() {
-    applyStudioToolTipPolicy();
-    QApplication::setEffectEnabled(Qt::UI_AnimateMenu,false);
-    QApplication::setEffectEnabled(Qt::UI_FadeMenu,false);
-    installStudioCaptionEvents();
-    qApp->installEventFilter(new CheckSweep(qApp));
-    const QIcon brand(":/brand/freeship26.png");if(!brand.isNull())QApplication::setWindowIcon(brand);
-    QFont face("Microsoft YaHei UI");face.setPointSizeF(10.5);
-    face.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias|QFont::PreferQuality));
-    QApplication::setFont(studioTextFont(face));
-    auto palette=QApplication::palette();
-    palette.setColor(QPalette::Window,QColor(246,249,247));
-    palette.setColor(QPalette::WindowText,QColor(30,53,50));
-    palette.setColor(QPalette::Base,QColor(250,252,250));
-    // A common fallback also prevents new views that enable alternation after polish
-    // from reintroducing green/white data stripes. Selection/header colors remain distinct.
+namespace {
+constexpr auto themedPixmap="studio_icon_pixmap";
+constexpr auto themedPixmapSize="studio_icon_pixmap_size";
+
+void refreshStudioTheme(){
+    static const auto systemPalette=QApplication::palette();
+    auto palette=systemPalette;
+    const auto& theme=studioTheme();
+    palette.setColor(QPalette::Window,QColor::fromRgb(theme.page));
+    palette.setColor(QPalette::WindowText,QColor::fromRgb(theme.text));
+    palette.setColor(QPalette::Base,QColor::fromRgb(theme.field));
     palette.setColor(QPalette::AlternateBase,palette.color(QPalette::Base));
-    palette.setColor(QPalette::Button,QColor(237,244,240));
-    palette.setColor(QPalette::Text,QColor(30,53,50));
-    palette.setColor(QPalette::Highlight,QColor(0,126,116));
+    palette.setColor(QPalette::Button,studioColor(0xedf4f0));
+    palette.setColor(QPalette::Text,QColor::fromRgb(theme.text));
+    palette.setColor(QPalette::Highlight,QColor::fromRgb(theme.accent));
     palette.setColor(QPalette::HighlightedText,Qt::white);
+    if(studioHasCustomChrome()){
+        palette.setColor(QPalette::ButtonText,QColor::fromRgb(theme.text));
+        palette.setColor(QPalette::PlaceholderText,QColor::fromRgb(theme.secondary));
+        palette.setColor(QPalette::ToolTipBase,QColor::fromRgb(theme.field));
+        palette.setColor(QPalette::ToolTipText,QColor::fromRgb(theme.text));
+        for(auto role:{QPalette::Text,QPalette::WindowText,QPalette::ButtonText})
+            palette.setColor(QPalette::Disabled,role,QColor::fromRgb(theme.disabled));
+    }
     QApplication::setPalette(palette);
-    qApp->setStyleSheet(qApp->styleSheet()+QStringLiteral(
+    const auto sheet=studioThemeStyleSheet(QStringLiteral(
         // Stylesheet-painted controls also share the focus-frame policy.
         "QWidget {outline:none;}"
         "QComboBox QAbstractItemView {selection-background-color:#dcebe3;selection-color:#1e3532;}"
@@ -1131,6 +1224,46 @@ void applyStudioTheme() {
         "QTabBar::tab:selected {background:#e2eee7;color:#007e74;border-bottom-color:#007e74;}"
         "QTabBar[studio_tab_motion=true]::tab:selected {border-bottom-color:transparent;}"
         "QTabBar::tab:disabled {color:#929b96;}"));
+    // The Windows push-button face can ignore QPalette::Button.
+    const QString controls=studioHasCustomChrome()?studioThemeStyleSheet(QStringLiteral(
+        "QPushButton:!flat {background:#edf3ef;color:#1e3532;border:1px solid #d5e2db;border-radius:5px;padding:3px 8px;}"
+        "QPushButton:!flat:enabled:hover {background:#e0efe9;}"
+        "QPushButton:!flat:enabled:focus {border-color:#007e74;}"
+        "QPushButton:!flat:pressed,QPushButton:!flat:checked {background:#d6ebe2;}"
+        "QPushButton:!flat:disabled {background:#f1f5f2;color:#929b96;}")):QString{};
+    static const auto baseSheet=qApp->styleSheet();
+    qApp->setStyleSheet(baseSheet+sheet+controls);
+
+    for(auto* widget:QApplication::allWidgets()){
+        const auto source=widget->property(studioStyleSource);
+        if(source.isValid())refreshStudioStyle(widget,source.toString());
+        if(const auto key=widget->property(themedPixmap).toString();!key.isEmpty())
+            setStudioIconPixmap(static_cast<QLabel*>(widget),key,widget->property(themedPixmapSize).toSize());
+        if(widget->isWindow()&&widget->property("studio_window_icon").isValid()){
+            // Operating-system window icons are materialized as pixmaps.
+            widget->setWindowIcon(widget->windowIcon());
+        }
+        widget->update();
+    }
+}
+}
+void applyStudioTheme() {
+    applyStudioToolTipPolicy();
+    QApplication::setEffectEnabled(Qt::UI_AnimateMenu,false);
+    QApplication::setEffectEnabled(Qt::UI_FadeMenu,false);
+    installStudioCaptionEvents();
+    qApp->installEventFilter(new CheckSweep(qApp));
+    const QIcon brand(":/brand/freeship26.png");if(!brand.isNull())QApplication::setWindowIcon(brand);
+    QFont face("Microsoft YaHei UI");face.setPointSizeF(10.5);
+    face.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias|QFont::PreferQuality));
+    QApplication::setFont(studioTextFont(face));
+    refreshStudioTheme();
+}
+void selectStudioTheme(const QString& preset){
+    const auto& next=studioThemeFor(preset);
+    if(&next==&studioTheme())return;
+    studioThemeStorage()=&next;
+    refreshStudioTheme();
 }
 void showStudioDialog(QDialog& dialog){
     bool nativeFile=false;
@@ -1219,14 +1352,55 @@ QString studioChooseDirectory(QWidget* parent,const QString& title,const QString
 }
 QColor studioChooseColor(const QColor& initial,QWidget* parent,const QString& title,QColorDialog::ColorDialogOptions options){
     QColorDialog dialog(initial,parent);
+    setStudioWindowIcon(&dialog,"PickColor");
     dialog.setWindowTitle(title);dialog.setOptions(options|QColorDialog::DontUseNativeDialog);
+    if(auto* buttons=dialog.findChild<QDialogButtonBox*>();buttons&&buttons->button(QDialogButtonBox::Cancel))
+        buttons->setStandardButtons(QDialogButtonBox::Ok);
     return runStudioDialog(dialog)==QDialog::Accepted?dialog.selectedColor():QColor{};
 }
+StudioQuestion::StudioQuestion(const QString& title,const QString& message,QWidget* parent):QDialog(parent),
+    body_(new QLabel(this)),icon_(new QLabel(this)),choices_(new QHBoxLayout){
+    setWindowTitle(title);
+    setStudioWindowIcon(this,"MessageQuestion");
+    icon_->setObjectName("StudioQuestionIcon");
+    setStudioIconPixmap(icon_,"MessageQuestion",QSize(40,40));
+    setMinimumWidth(400);
+    setAttribute(Qt::WA_DontShowOnScreen,parent&&parent->testAttribute(Qt::WA_DontShowOnScreen));
+    if(parent&&parent->window()->property("studio_probe_transparent_dialogs").toBool()){
+        setWindowOpacity(0);setAttribute(Qt::WA_ShowWithoutActivating);
+    }
+    body_->setObjectName("StudioQuestionText");
+    body_->setTextFormat(Qt::PlainText);body_->setText(message);body_->setWordWrap(true);
+    body_->setTextInteractionFlags(Qt::TextSelectableByMouse);body_->setFocusPolicy(Qt::StrongFocus);
+    auto* layout=new QGridLayout(this);
+    layout->setColumnStretch(1,1);
+    layout->addWidget(icon_,0,0,Qt::AlignTop);layout->addWidget(body_,0,1);
+    choices_->addStretch();layout->addLayout(choices_,1,0,1,2);
+    body_->setFocus();
+}
+QPushButton* StudioQuestion::addChoice(const QString& caption,int result){
+    auto* button=new QPushButton(caption,this);
+    button->setAutoDefault(false);
+    button->setProperty("studio_question_choice",result);
+    choices_->addWidget(button);
+    connect(button,&QPushButton::clicked,this,[this,result]{done(result);});
+    return button;
+}
+QPushButton* StudioQuestion::choice(int result)const{
+    for(auto* button:findChildren<QPushButton*>())
+        if(const auto value=button->property("studio_question_choice");value.isValid()&&value.toInt()==result)return button;
+    return nullptr;
+}
+QString StudioQuestion::text()const{return body_->text();}
+QPixmap StudioQuestion::iconPixmap()const{return icon_->pixmap();}
+void StudioQuestion::showEvent(QShowEvent* event){
+    QDialog::showEvent(event);
+    centerStudioMessage(this);
+}
 bool confirmStudioAction(QWidget* parent,const QString& title,const QString& question){
-    QMessageBox dialog(QMessageBox::Question,title,question,QMessageBox::Yes|QMessageBox::No,parent);
-    dialog.setAttribute(Qt::WA_DontShowOnScreen,parent&&parent->testAttribute(Qt::WA_DontShowOnScreen));
-    dialog.button(QMessageBox::Yes)->setText(uiText("确认"));dialog.button(QMessageBox::No)->setText(uiText("取消"));
-    dialog.setDefaultButton(QMessageBox::No);return runStudioDialog(dialog)==QMessageBox::Yes;
+    StudioQuestion dialog(title,question,parent);
+    dialog.addChoice(uiText("确认"));
+    return runStudioDialog(dialog)==QDialog::Accepted;
 }
 void applyStudioScrollbars(QAbstractScrollArea* area) {
     if(auto* table=qobject_cast<QTableView*>(area)) {
@@ -1265,7 +1439,12 @@ QIcon studioIcon(const QString& key) {
         const auto path=root+QString::number(size)+"/"+resolved+".png";
         if(QFile::exists(path))icon.addFile(path,QSize(size,size));
     }
-    return icon;
+    return icon.isNull()?QIcon{}:QIcon(new StudioAssetIcon(resolved,std::move(icon)));
+}
+void setStudioIconPixmap(QLabel* label,const QString& key,const QSize& size){
+    label->setProperty(themedPixmap,key);
+    label->setProperty(themedPixmapSize,size);
+    label->setPixmap(studioIcon(key).pixmap(size,label->devicePixelRatioF()));
 }
 QIcon studioVendorIcon(const QString& vendor){
     static QHash<QString,QIcon> cache;
@@ -1299,11 +1478,10 @@ void setStudioFormatButton(QAbstractButton* button, const QString& format, const
     button->setToolTip(description);
     button->setAccessibleName(description);
 }
-void setStudioFormatMenuAction(QMenu* menu, QAction* action, const QString& format,bool importing) {
+void setStudioFormatMenuAction(QMenu*, QAction* action, const QString& format,bool importing) {
     action->setProperty("studio_opens_dialog",true);
     const auto icon = studioFormatIcon(format,importing);
     if (icon.isNull()) return;
-    menu->setProperty("studio_format_icons", true);
     action->setIcon(icon);
 }
 StudioMessage::StudioMessage(StudioMessageRole role, const QString& text, QWidget* parent)
@@ -1384,13 +1562,13 @@ StudioBar::StudioBar(QWidget* parent):QWidget(parent) {
         "QToolButton:checked,QToolButton:pressed {background:#cce8ff;border-color:#8dcaff;}"
         "QToolButton:disabled {color:#88938f;} QToolButton::menu-indicator {image:none;}"
         "QToolButton[studio_motion_button=true],QToolButton[studio_motion_button=true]:hover,QToolButton[studio_motion_button=true]:checked,QToolButton[studio_motion_button=true]:pressed {background:transparent;border-color:transparent;}");
-    setStyleSheet("#StudioToolbar {background:#e0ece8;} "+buttonsStyle);
+    setStudioStyle(this,"#StudioToolbar {background:#e0ece8;} "+buttonsStyle);
     sideBar_=new QToolBar(parent);
     sideBar_->setObjectName("StudioSideToolbar");
     sideBar_->setAllowedAreas(Qt::RightToolBarArea);
     sideBar_->setMovable(false);
     sideBar_->setFloatable(false);
-    sideBar_->setStyleSheet("QToolBar#StudioSideToolbar {background:#e0ece8;border:0;margin:0;padding:0;spacing:0;} "
+    setStudioStyle(sideBar_,"QToolBar#StudioSideToolbar {background:#e0ece8;border:0;margin:0;padding:0;spacing:0;} "
         "QScrollArea#StudioSideScroll {background:#e0ece8;border:0;} "+buttonsStyle);
     sideScroll_=new QScrollArea(sideBar_);
     sideScroll_->setObjectName("StudioSideScroll");
@@ -1402,7 +1580,7 @@ StudioBar::StudioBar(QWidget* parent):QWidget(parent) {
     sideContents_=new QWidget;
     sideContents_->setObjectName("StudioSideContents");
     sideContents_->setAttribute(Qt::WA_StyledBackground);
-    sideContents_->setStyleSheet("#StudioSideContents {background:#e0ece8;}");
+    setStudioStyle(sideContents_,"#StudioSideContents {background:#e0ece8;}");
     sideScroll_->setWidget(sideContents_);
     sideBar_->addWidget(sideScroll_);
     sideBar_->hide();
@@ -1573,8 +1751,10 @@ bool StudioBar::eventFilter(QObject* watched,QEvent* event){
             const auto global=mouse->globalPosition().toPoint();
             if(type==QEvent::MouseButtonRelease&&pressedDirectButton_){
                 const auto target=pressedDirectButton_;
+                const bool activate=buttonAt(global)==target&&target->isEnabled();
                 clearDirectPress();
-                if(buttonAt(global)==target&&target->isEnabled())
+                if(openMenu_)openMenu_->close();
+                if(activate)
                     QTimer::singleShot(0,target.data(),[target]{
                         if(target&&target->isVisible()&&target->isEnabled())target->click();
                     });
@@ -1592,14 +1772,14 @@ bool StudioBar::eventFilter(QObject* watched,QEvent* event){
                         openButtonMenu(button);keepMenuRelease_=true;return true;
                     }
                     // A hover popup can receive the press over a direct
-                    // toolbar button. Retain the target until release so
-                    // dismissing the popup cannot swallow the click.
+                    // toolbar button. Keep the mouse grab through release so
+                    // Windows can deliver both halves of the same click.
                     auto* popup=QApplication::activePopupWidget();
                     if(openMenu_&&popup&&!openMenu_->frameGeometry().contains(global)&&
                        !popup->frameGeometry().contains(global)){
                         pressedDirectButton_=button;
-                        openMenu_->close();
-                        if(pressedDirectButton_)pressedDirectButton_->setDown(true);
+                        closeMenuTimer_->stop();
+                        button->setDown(true);
                         return true;
                     }
                 }
@@ -1658,7 +1838,7 @@ void StudioBar::addGroup(const QList<QAction*>& actions,QColor background) {
         panel->setProperty("studio_toolbar_group",groups_.size());
         panel->setObjectName("StudioToolbarGroup");
         panel->setAttribute(Qt::WA_StyledBackground);
-        panel->setStyleSheet("#StudioToolbarGroup {background:"+background.name()+";}");
+        setStudioStyle(panel,"#StudioToolbarGroup {background:"+background.name()+";}");
     }
     for(auto* action:actions) {
         auto* button=studio_motion::toolButton(group.top);

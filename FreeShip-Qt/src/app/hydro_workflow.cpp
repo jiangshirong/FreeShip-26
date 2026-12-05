@@ -1,21 +1,24 @@
+#include "studio_question.h"
 #include "core/loading_cases.h"
 // Hidden production action observer; no native desktop automation.
 #include "main_window.h"
 #include "hydro_dialog.h"
+#include "length_presentation.h"
 #include "hydro_number_list.h"
 #include "studio_table.h"
+#include "spreadsheet_transfer.h"
 #include "calculation_plot.h"
 #include <QAbstractAnimation>
 #include <QToolTip>
 #include "exchange_dialog.h"
 #include "performance_dialog.h"
 #include "plates_dialog.h"
-#include "report_message_probe.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include "core/cad_export.h"
 #include <QAction>
 #include <QApplication>
+#include <QContextMenuEvent>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QStackedWidget>
@@ -31,15 +34,10 @@
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QScrollBar>
-#include <QTextBrowser>
-#include "report_navigation_probe.h"
-#include <QTextDocument>
-#include <QAbstractTextDocumentLayout>
-#include <QTextBlock>
-#include <QTextTable>
 #include <QToolBar>
 #include <QToolButton>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFontInfo>
 #include <QFontMetricsF>
@@ -94,6 +92,8 @@ void MainWindow::verifyHydro(const QString& request,const QString& output){
     workflow_=true;hydroWorkflow_=true;workflowOutput_=QFileInfo(output).absoluteFilePath();workflowTimer_.start();
     QFile f(request);if(!f.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read hydro workflow");return;}
     hydroRequest_=QJsonDocument::fromJson(f.readAll()).object();
+    if(hydroRequest_["exercise_length_unit"].toBool())
+        loadPreferences(workflowOutput_+"/length-unit-preferences.json");
     if(hydroRequest_["language"].isString()){
         const auto error=setUiLanguage(hydroRequest_["language"].toString());
         if(!error.isEmpty()){finishWorkflow(error);return;}
@@ -426,11 +426,11 @@ void MainWindow::hydroStep(const QString& operation){
                 grid->item(0)->setText("keep my edit");
                 const auto edited=hydroDialog_->savedInputs();
                 bool prompted=false;
-                QTimer::singleShot(0,d,[&]{if(auto* m=qobject_cast<QMessageBox*>(frontStudioDialog())){prompted=true;m->button(QMessageBox::No)->click();}});
+                QTimer::singleShot(0,d,[&]{if(auto* m=dynamic_cast<StudioQuestion*>(frontStudioDialog())){prompted=true;m->close();}});
                 button->click();
                 workflowCase("decline-replacement-preserves-draft",prompted&&grid->item(0)->text()=="keep my edit");
                 workflowCase("template-edits-save-immediately",edited!=initial&&hydroDialog_->savedInputs()==edited);
-                QTimer::singleShot(0,d,[]{if(auto* m=qobject_cast<QMessageBox*>(frontStudioDialog()))m->button(QMessageBox::Yes)->click();});
+                QTimer::singleShot(0,d,[]{if(auto* m=dynamic_cast<StudioQuestion*>(frontStudioDialog()))m->choice(QDialog::Accepted)->click();});
                 button->click();
                 workflowCase("confirmed-replacement-reloads-template",grid->item(0)->text()!="keep my edit");
                 toggle();workflowCase("developer-tools-hide-again",!button->isVisible());
@@ -802,11 +802,21 @@ void MainWindow::hydroStep(const QString& operation){
             auto* inputPage=pageFor(hydroDialog_->savedInputs()["use_loading_book"].toBool());
             for(auto* widget:(inputPage?inputPage:hydroDialog_)->findChildren<QWidget*>()){
                 const auto key=widget->property("field").toString();if(key.isEmpty())continue;discovered.append(key);if(!values.contains(key))continue;used.insert(key);
-                if(auto* n=qobject_cast<QDoubleSpinBox*>(widget))n->setValue(values[key].toDouble());
+                if(auto* n=qobject_cast<QDoubleSpinBox*>(widget))n->setValue(values[key].toDouble()*lengthPresentation::editorScale(*n));
                 else if(auto* n=qobject_cast<QCheckBox*>(widget))n->setChecked(values[key].toBool());
                 else if(auto* n=dynamic_cast<HydroNumberList*>(widget))n->setValues(values[key]);
             }
             workflowArtifacts_["discovered_fields"]=discovered;
+            if(hydroRequest_["exercise_length_unit"].toBool()){
+                workflowCase("hydro.no-length-unit-selector",!hydroDialog_->findChild<QWidget*>("HydroLengthUnit"));
+                const auto original=hydroDialog_->savedInputs();
+                const auto problem=saveMetricModelingLengthUnit(QStringLiteral("mm"));
+                if(!problem.isEmpty()){unavailable(problem);return;}
+                const auto updated=hydroDialog_->savedInputs();
+                workflowCase("hydro.millimetres-preserve-solver-inputs",original==updated);
+                for(auto* field:hydroDialog_->findChildren<QDoubleSpinBox*>())if(field->property("field")=="start")
+                    workflowArtifacts_["start_display_mm"]=field->value();
+            }
             for(auto it=values.begin();it!=values.end();++it)if(it.key()!="mode"&&!used.contains(it.key())){unavailable("Hydro input not discovered: "+it.key());return;}
             if(hydroRequest_["exercise_stability_inputs"].toBool()){
                 QMap<QString,QWidget*> controls;
@@ -1261,7 +1271,7 @@ void MainWindow::hydroStep(const QString& operation){
         }
         if(hydroRequest_["observe_tab_clicks"].toBool()){
             auto* curves=hydroDialog_->findChild<QWidget*>("HydroCurvePage");
-            auto* report=hydroDialog_->findChild<QTextBrowser*>("HydroReport");
+            auto* report=hydroDialog_->findChild<QScrollArea*>("HydroReport");
             auto* tabs=hydroDialog_->findChild<QTabWidget*>();
             QToolButton* coveredButton=nullptr;
             for(auto* button:studioBar_->buttons())
@@ -1572,30 +1582,118 @@ void MainWindow::hydroStep(const QString& operation){
             for(const auto& format:{QString("json"),QString("csv"),QString("txt"),QString("pdf")}){
                 const auto path=workflowOutput_+"/hydro-report."+format;auto error=hydroDialog_->exportReport(path,format);workflowCase("export-"+format,error.isEmpty(),error);workflowArtifacts_["report_"+format]=path;
             }
+            if(hydroRequest_["spreadsheet_export"].toBool()){
+                const auto path=workflowOutput_+"/hydro-report.xlsx";
+                const auto error=hydroDialog_->exportReport(path,"xlsx");
+                workflowCase("export-xlsx",error.isEmpty(),error);workflowArtifacts_["report_xlsx"]=path;
+            }
             if(hydroRequest_["observe_report"].toBool()){
-                auto* browser=hydroDialog_->findChild<QTextBrowser*>("HydroReport");QJsonArray tables;
-                if(browser){
-                    for(auto* tabs:hydroDialog_->findChildren<QTabWidget*>())if(tabs->indexOf(browser)>=0)tabs->setCurrentWidget(browser);
-                    QApplication::sendPostedEvents(nullptr,QEvent::LayoutRequest);
-                    for(auto* frame:browser->document()->rootFrame()->childFrames())
-                        if(auto* table=qobject_cast<QTextTable*>(frame);table&&report::messageRole(table).isEmpty()){
-                            const auto bounds=browser->document()->documentLayout()->frameBoundingRect(table);
-                            tables.append(QJsonObject{{"rows",table->rows()},{"columns",table->columns()},
-                                {"width",bounds.width()},{"viewport_width",browser->viewport()->width()},
-                                {"heading",table->cellAt(0,0).firstCursorPosition().block().text()}});
+                auto* page=hydroDialog_->findChild<QScrollArea*>("HydroReport");
+                QJsonArray tables;
+                if(page){
+                    for(auto* tabs:hydroDialog_->findChildren<QTabWidget*>())if(tabs->indexOf(page)>=0)tabs->setCurrentWidget(page);
+                    settleLayout();
+                    const auto views=page->findChildren<QTableView*>("HydroReportTable");
+                    QStringList previewText;
+                    QJsonArray mathematicalLabels;
+                    const bool collectText=hydroRequest_["language"].isString();
+                    for(auto* table:views){
+                        const auto* model=table->model();
+                        tables.append(QJsonObject{{"rows",model->rowCount()+1},{"columns",model->columnCount()},
+                            {"width",table->width()},{"viewport_width",page->viewport()->width()},{"native_table",true},
+                            {"heading",studioSpreadsheetHeading(table,0)}});
+                        if(collectText){
+                            previewText.append(table->accessibleName());
+                            for(int col=0;col<model->columnCount();++col)
+                                previewText.append(studioSpreadsheetHeading(table,col));
                         }
-                    for(auto* tabs:hydroDialog_->findChildren<QTabWidget*>())
-                        if(tabs->indexOf(browser)>=0)tabs->setCurrentWidget(browser);
+                        for(int row=0;row<model->rowCount();++row)
+                            for(int col=0;col<(collectText?model->columnCount():1);++col){
+                                const auto label=model->index(row,col).data().toString();
+                                if(collectText)previewText.append(label);
+                                if(notation::contains(label))mathematicalLabels.append(label);
+                            }
+                    }
                     workflowCase("report-preview",hydroDialog_->grab().save(workflowOutput_+"/views/report.png"));
-                    browser->verticalScrollBar()->setValue(browser->verticalScrollBar()->maximum());
+                    page->verticalScrollBar()->setValue(page->verticalScrollBar()->maximum());
                     workflowCase("report-message-preview",hydroDialog_->grab().save(workflowOutput_+"/views/report-messages.png"));
-                    if(hydroRequest_["language"].isString())
-                        workflowArtifacts_["report_plain_text"]=browser->toPlainText();
-                    if(hydroRequest_["observe_report_navigation"].toBool())
-                        workflowArtifacts_["report_navigation"]=probeReportNavigation(*browser);
+                    workflowArtifacts_["report_plain_text"]=previewText.join('\n');
+                    workflowArtifacts_["report_math_labels"]=mathematicalLabels;
+                    if(hydroRequest_["observe_report_navigation"].toBool()&&!views.isEmpty()){
+                        auto* view=views.last();
+                        auto* vertical=page->verticalScrollBar();
+                        vertical->setValue(0);
+                        const auto count=view->model()->rowCount();
+                        const auto original=view->font().pointSizeF();
+                        const auto wheel=[](QWidget* viewport,int direction,Qt::KeyboardModifiers modifier){
+                            const auto point=viewport->rect().center();
+                            QWheelEvent event(point,viewport->mapToGlobal(point),{},QPoint(0,120*direction),
+                                              Qt::NoButton,modifier,Qt::NoScrollPhase,false);
+                            QApplication::sendEvent(viewport,&event);
+                        };
+                        wheel(page->viewport(),-1,Qt::NoModifier);
+                        const bool scrolled=vertical->value()>0;
+                        wheel(view->viewport(),1,Qt::ControlModifier);
+                        settleLayout();
+                        const auto enlarged=view->font().pointSizeF();
+                        wheel(view->viewport(),-1,Qt::ControlModifier);
+                        settleLayout();
+                        workflowArtifacts_["report_navigation"]=QJsonObject{{"native_tables",true},
+                            {"scrolled",scrolled},{"vertical_range",vertical->maximum()},
+                            {"same_row_count",count==view->model()->rowCount()},
+                            {"original_font",original},{"enlarged_font",enlarged},{"restored_font",view->font().pointSizeF()}};
+                    }
+                    if(hydroRequest_["observe_report_selection"].toBool()&&!views.isEmpty()){
+                        auto* table=views.last();
+                        page->ensureWidgetVisible(table);
+                        settleLayout();
+                        const auto* model=table->model();
+                        const auto a=model->index(0,0),b=model->index(1,1);
+                        if(a.isValid()&&b.isValid()){
+                            auto* selection=table->selectionModel();
+                            selection->select(QItemSelection(a,b),QItemSelectionModel::ClearAndSelect);
+                            table->setFocus();
+                            const auto local=table->visualRect(model->index(0,2)).center();
+                            QContextMenuEvent context(QContextMenuEvent::Mouse,local,table->viewport()->mapToGlobal(local));
+                            QApplication::sendEvent(table->viewport(),&context);
+                            QPointer<QMenu> menu;
+                            for(auto* child:table->findChildren<QMenu*>(Qt::FindDirectChildrenOnly))
+                                if(child->isVisible()){menu=child;break;}
+                            auto* dataOnly=menu?menu->findChild<QAction*>("SpreadsheetCopyData"):nullptr;
+                            auto* excel=menu?menu->findChild<QAction*>("SpreadsheetExportSelection"):nullptr;
+                            const bool headed=menu&&!menu->actions().isEmpty()&&menu->actions().first()->text()==uiText("复制（含表头）");
+                            const bool xlsx=excel&&excel->isEnabled()&&excel->property("studio_menu_icon_only").toBool();
+                            const auto selectedCount=selection->selectedIndexes().size();
+                            const auto path=workflowOutput_+"/report-selection.xlsx";
+                            const auto rows=spreadsheet::tableRows(*table,true,true);
+                            workflowCase("native-report-shared-selection-menu",headed&&dataOnly&&xlsx&&selectedCount==4);
+                            if(menu)menu->grab().save(workflowOutput_+"/views/report-selection-menu.png");
+                            if(xlsx){
+                                QTimer chooser;
+                                chooser.setSingleShot(true);
+                                connect(&chooser,&QTimer::timeout,&chooser,[&]{
+                                    if(auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog())){
+                                        if(auto* fileName=picker->findChild<QLineEdit*>("fileNameEdit")){
+                                            fileName->setText(path);
+                                            QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+                                        }
+                                    }
+                                });
+                                QTimer::singleShot(1500,&chooser,[]{
+                                    if(auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog()))picker->reject();
+                                });
+                                chooser.start(30);
+                                excel->trigger();
+                            }
+                            workflowCase("native-report-selected-workbook",QFile::exists(path)&&rows.size()==3&&
+                                         rows.first().size()==2&&rows.at(1).at(0).typeId()==QMetaType::Double);
+                            workflowArtifacts_["report_selection_xlsx"]=path;
+                            if(menu)menu->close();
+                        }
+                    }
                 }
                 workflowArtifacts_["report_tables"]=tables;
-                workflowArtifacts_["report_messages"]=reportMessageProbe(browser);workflowArtifacts_["report_subscripts"]=reportSubscriptProbe(browser);
+                workflowArtifacts_["report_messages"]=QJsonArray{};
             }
             if(hydroRequest_["observe_format_icons"].toBool()){
                 QJsonObject controls;

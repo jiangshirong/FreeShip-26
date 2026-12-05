@@ -6,6 +6,7 @@
 #include <QTextStream>
 #include <QIODevice>
 #include <QJsonArray>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -19,6 +20,61 @@ QString n(double v){if(!std::isfinite(v))bad("输出包含无效数值。");retu
 double option(const QJsonObject& o,const QString& key,double fallback,double lo,double hi){auto v=o.value(key);double x=v.isUndefined()?fallback:v.toDouble(std::numeric_limits<double>::quiet_NaN());if(!std::isfinite(x)||x<lo||x>hi)bad("参数超出范围："+key);return x;}
 int count(const QJsonObject& o,const QString& key,int fallback,int hi){double x=option(o,key,fallback,5,hi);if(x!=std::floor(x)||int(x)%2!=1)bad("站数和水线数必须是范围内的奇数。");return int(x);}
 int samples(const QJsonObject& o,const QString& key){double x=option(o,key,100,2,10000);if(x!=std::floor(x))bad("波形采样数量必须为整数。");return int(x);}
+
+constexpr double infinity = std::numeric_limits<double>::infinity();
+
+struct SubmergedHull {
+    double xmin = infinity, xmax = -infinity, ymin = infinity, beam = 0, volume = 0;
+};
+
+template<class Included>
+double hullBottom(const ModelSnapshot& model, Included included) {
+    double bottom = infinity;
+    for (const auto& triangle : model.triangles)
+        if (included(triangle.layer))
+            for (const auto& vertex : triangle.vertices)
+                bottom = std::min(bottom, vertex.z);
+    return bottom;
+}
+
+template<class Included>
+SubmergedHull submergedHull(const ModelSnapshot& model, double waterline, double centre, Included included) {
+    SubmergedHull hull;
+    for (const auto& triangle : model.triangles) {
+        if (!included(triangle.layer)) continue;
+        std::array<Vec3, 4> polygon;
+        size_t size = 0;
+        for (size_t i = 0; i < triangle.vertices.size(); ++i) {
+            const auto& a = triangle.vertices[i];
+            const auto& b = triangle.vertices[(i + 1) % triangle.vertices.size()];
+            if (a.z <= waterline) polygon[size++] = a;
+            if ((a.z < waterline && b.z > waterline) || (a.z > waterline && b.z < waterline)) {
+                const double f = (waterline - a.z) / (b.z - a.z);
+                polygon[size++] = {a.x + f * (b.x - a.x), a.y + f * (b.y - a.y), waterline};
+            }
+        }
+        for (size_t i = 0; i < size; ++i) {
+            const auto& p = polygon[i];
+            hull.xmin = std::min(hull.xmin, p.x);
+            hull.xmax = std::max(hull.xmax, p.x);
+            hull.ymin = std::min(hull.ymin, p.y);
+            hull.beam = std::max(hull.beam, 2 * (p.y - centre));
+        }
+        for (size_t i = 2; i < size; ++i) {
+            auto a = polygon[0], b = polygon[i - 1], c = polygon[i];
+            a.z -= waterline; b.z -= waterline; c.z -= waterline;
+            hull.volume += (a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) +
+                            a.z * (b.x * c.y - b.y * c.x)) / 3.;
+        }
+    }
+    return hull;
+}
+
+QJsonObject waveBoundsForLength(double length) {
+    const double near = 1.5 * length, far = 5 * length, side = far * std::tan(std::acos(-1.) / 6);
+    return {{"r0", near}, {"r1", far}, {"wave_x0", near}, {"wave_x1", far},
+            {"wave_y0", -side}, {"wave_y1", side}};
+}
 
 // Michlet represents each demihull by a symmetric half-breadth table. Check
 // the actual subdivision mesh before discarding the inner side of a catamaran.
@@ -81,6 +137,21 @@ std::vector<double> breadths(const std::vector<ng::SectionCurve>& curves,float z
 }
 }
 std::vector<double> sectionBreadths(const std::vector<ng::SectionCurve>& curves,float z){return breadths(curves,z);}
+QJsonObject michletWaveBounds(const ModelSnapshot& model, double draftMetres) {
+    if (!model.particularsSet || !std::isfinite(draftMetres) || draftMetres < 1e-6 || draftMetres > 1e7)
+        return {};
+    QSet<EntityId> layers;
+    for (const auto& layer : model.layers)
+        if (layer.useInHydrostatics) layers.insert(layer.id);
+    const auto included = [&layers](EntityId id) { return layers.contains(id); };
+    const double bottom = hullBottom(model, included);
+    if (!std::isfinite(bottom)) return {};
+    const double metres = model.units == "imperial" ? .3048 : 1.;
+    const auto hull = submergedHull(model, bottom + draftMetres / metres, 0, included);
+    const double length = (hull.xmax - hull.xmin) * metres;
+    return std::isfinite(length) && length > 0 ? waveBoundsForLength(length) : QJsonObject{};
+}
+
 ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const QString& format,const QString& units,const QJsonObject& o,QJsonObject* preview){
     std::optional<ng::DocumentInput> scoped;
     fs::LayerScope selected;
@@ -116,14 +187,10 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
         const double centre=mode=="catamaran"?double(float(.5*separation/metres)):0;
         for(const auto& f:input.geometry.faces){const auto& l=input.geometry.layers.at(f.layer);if(!l.useInHydrostatics)continue;if(!l.symmetric)bad("当前入口要求对称单体半船；不能用单个半宽表表示非对称或多体船。");for(auto p:f.points)if(input.geometry.points.at(p).position.y<0)bad("当前入口要求 Y≥0 的半船控制网。");}
         const int nx=count(o,"stations",format=="michlet"?31:21,format=="michlet"?81:45),nz=count(o,"waterlines",format=="michlet"?21:11,format=="michlet"?81:25);
-        double bottom=std::numeric_limits<double>::infinity();for(const auto& t:m.triangles)if(included(t.layer))for(auto p:t.vertices)bottom=std::min(bottom,p.z);
+        const double bottom=hullBottom(m,included);
         if(!std::isfinite(bottom))bad("没有参与静水力的曲面。");const double draft=option(o,"draft",m.draft*metres,1e-6,1e7)/metres,wl=bottom+draft;
         if(mode=="catamaran")validateDemihull(mesh,centre);
-        double xmin=std::numeric_limits<double>::infinity(),xmax=-xmin,beam=0,volume=0,ymin=xmin;
-        for(const auto& t:m.triangles)if(included(t.layer)){std::vector<Vec3> polygon;for(int i=0;i<3;++i){auto a=t.vertices[i],b=t.vertices[(i+1)%3];if(a.z<=wl)polygon.push_back(a);if((a.z<wl&&b.z>wl)||(a.z>wl&&b.z<wl)){double f=(wl-a.z)/(b.z-a.z);polygon.push_back({a.x+f*(b.x-a.x),a.y+f*(b.y-a.y),wl});}}
-            for(auto p:polygon){xmin=std::min(xmin,p.x);xmax=std::max(xmax,p.x);ymin=std::min(ymin,p.y);beam=std::max(beam,2*(p.y-centre));}
-            for(size_t i=2;i<polygon.size();++i){auto a=polygon[0],b=polygon[i-1],c=polygon[i];a.z-=wl;b.z-=wl;c.z-=wl;volume+=(a.x*(b.y*c.z-b.z*c.y)+a.y*(b.z*c.x-b.x*c.z)+a.z*(b.x*c.y-b.y*c.x))/3.;}
-        }
+        const auto [xmin,xmax,ymin,beam,volume]=submergedHull(m,wl,centre,included);
         if(!std::isfinite(xmin)||xmax<=xmin||beam<=0||std::abs(volume)<=1e-12)bad("水下船体没有有效长度、宽度或排水体积。");
         if(hulls==2&&separation<=beam*metres)bad("片体中心面间距须大于片体水下宽度，避免相交或接触。");
         if(mode=="catamaran"&&ymin<=0)bad("双体模型须在 Y>0 保存一个完整片体，由图层对称生成另一片体。");
@@ -145,9 +212,8 @@ ghs::Result build(const ng::DocumentInput& source,const ModelSnapshot& m,const Q
             for(auto label:{"Input type","Input subtype","Output type","Output subtype","Course"})field(label,"0");field("Number of hulls",n(hulls));field("Gravity",n(option(o,"gravity",9.80665,9.6,9.9)));field("Density kg/m3",n(density));field("Kinematic viscosity x 10^-6",n(option(o,"viscosity",1.18831,.8,1.31)));field("Eddy viscosity","10");field("Water depth",n(depth));
             field("Air density","1.26");field("Air viscosity","14.4");field("Wind speed","0");field("Wind direction","0");field("Minimum speed m/s",n(speed0));field("Maximum speed m/s",n(speed1));field("Number of speeds",n(ns));field("Leeway","0");field("Wave drag Ntheta","1024");
             double friction=option(o,"friction",1,0,2),form=option(o,"form_factor",0,0,3);if(friction!=std::floor(friction)||(form!=0&&form!=3))bad("阻力方法参数无效。");field("Skin friction method",n(friction));field("Form factor method",n(form));field("Viscous form factor","1");field("Wave form factor","1");field("Pressure method","1");field("Stations",n(nx));field("Waterlines",n(nz));field("Loading type","3");field("Loading parameters","1.0,0.0,0.0");
-            const double near=1.5*length, far=5*length, side=far*std::tan(std::acos(-1.)/6);
-            waveDefaults = {{"r0", near}, {"r1", far}, {"wave_x0", near}, {"wave_x1", far},
-                            {"wave_y0", -side}, {"wave_y1", side}};
+            waveDefaults = waveBoundsForLength(length);
+            const double near=waveDefaults["r0"].toDouble(), far=waveDefaults["r1"].toDouble(), side=waveDefaults["wave_y1"].toDouble();
             double r0=option(o,"r0",near,0,1e9),r1=option(o,"r1",far,r0,1e9);if(r1==r0)bad("波形半径区间不能为零。");
             int nr=samples(o,"nr"),nb=samples(o,"nbeta"),wx=samples(o,"wave_nx"),wy=samples(o,"wave_ny");if(qint64(nr)*nb>1000000||qint64(wx)*wy>1000000)bad("每个波形区域最多一百万个采样点。");
             double x0=option(o,"wave_x0",near,-1e9,1e9),x1=option(o,"wave_x1",far,x0,1e9);

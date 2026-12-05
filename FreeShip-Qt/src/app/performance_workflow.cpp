@@ -2,6 +2,8 @@
 #include "studio_ui.h"
 #include "main_window.h"
 #include "performance_dialog.h"
+#include "length_presentation.h"
+#include "developer_mode.h"
 #include "ui_language.h"
 #include "grid_preview_panel.h"
 #include "calculation_plot.h"
@@ -36,6 +38,7 @@
 #include <QTextEdit>
 #include "report_message_probe.h"
 #include "report_layout.h"
+#include "studio_sliding_choice.h"
 #include <QTextBrowser>
 #include "report_navigation_probe.h"
 #include <QTextDocument>
@@ -80,7 +83,15 @@ QJsonArray observeCalculationLayout(PerformanceDialog* dialog,const QString& out
                     item["reachable"]=w->isVisible()&&scroll->viewport()->rect().contains(rect);
                     item["rect"]=QJsonArray{rect.x(),rect.y(),rect.width(),rect.height()};item["viewport"]=QJsonArray{scroll->viewport()->width(),scroll->viewport()->height()};}
                 if(key=="A11Box"&&pointSize==14&&dialog->inputs()["calculator"]=="holtrop"){
-                    if(auto* combo=qobject_cast<QComboBox*>(w)){
+                    if(auto* row=dynamic_cast<StudioOptionButtons*>(w)){
+                        bool visible=row->count()>0;
+                        for(int i=0;i<row->count();++i){
+                            auto* button=row->option(i);
+                            visible&=button->isVisible()&&button->width()>=button->minimumSizeHint().width();
+                        }
+                        item["options_inline"]=true;
+                        item["options_visible"]=visible;
+                    }else if(auto* combo=qobject_cast<QComboBox*>(w)){
                         auto* view=combo->view();
                         combo->showPopup();settle();
                         item["choices_width"]=view->sizeHintForColumn(combo->modelColumn());
@@ -148,6 +159,9 @@ void MainWindow::verifyPerformance(const QString& request,const QString& output)
     workflow_=true;performanceWorkflow_=true;workflowOutput_=QFileInfo(output).absoluteFilePath();workflowTimer_.start();
     QFile f(request);if(!f.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read performance workflow");return;}
     performanceRequest_=QJsonDocument::fromJson(f.readAll()).object();
+    if(performanceRequest_["exercise_length_unit"].toBool())
+        loadPreferences(workflowOutput_+"/length-unit-preferences.json");
+    if (performanceRequest_["developer_mode"].toBool()) DeveloperMode::toggle().setChecked(true);
     // Documentation screenshots observe settled pages, not the outgoing
     // animation layer. This switch belongs only to this isolated QA workflow.
     if(performanceRequest_["observe_method_help"].toBool())qApp->setProperty("studio_motion_enabled",false);
@@ -299,7 +313,8 @@ void MainWindow::performanceStep(const QString& operation){
                     bool inlineRow=false;
                     for(auto* spin:parent->findChildren<QDoubleSpinBox*>(QString{},Qt::FindDirectChildrenOnly))
                         if(spin->property("performance_field")==key)
-                            inlineRow=converter->x()>spin->geometry().right()&&std::abs(y-spin->geometry().center().y())<=2;
+                            inlineRow=!converter->geometry().intersects(spin->geometry())&&
+                                std::abs(y-spin->geometry().center().y())<=2;
                     workflowCase("temperature-converter-inline",inlineRow);
                 }
             }
@@ -311,9 +326,22 @@ void MainWindow::performanceStep(const QString& operation){
             if(inputs.contains("solver_directory"))performanceDialog_->useSolverDirectory(inputs["solver_directory"].toString());
             for(auto* w:performanceDialog_->findChildren<QWidget*>()){
                 const auto key=w->property("performance_field").toString();if(key.isEmpty())continue;fields.append(QJsonObject{{"key",key},{"visible",w->isVisible()},{"enabled",w->isEnabled()}});if(!values.contains(key))continue;used.insert(key);
-                if(auto* n=qobject_cast<QDoubleSpinBox*>(w))n->setValue(values[key].toDouble());else if(auto* n=qobject_cast<QCheckBox*>(w))n->setChecked(values[key].toBool());else if(auto* n=qobject_cast<QComboBox*>(w))n->setCurrentIndex(values[key].toInt());
+                if(auto* n=qobject_cast<QDoubleSpinBox*>(w))n->setValue(values[key].toDouble()*lengthPresentation::editorScale(*n));else if(auto* n=qobject_cast<QCheckBox*>(w))n->setChecked(values[key].toBool());else if(auto* n=qobject_cast<QComboBox*>(w))n->setCurrentIndex(values[key].toInt());
             }
             workflowArtifacts_["discovered_fields"]=fields;
+            if(performanceRequest_["exercise_length_unit"].toBool()){
+                workflowCase("resistance.no-length-unit-selector",!performanceDialog_->findChild<QWidget*>("ResistanceLengthUnit"));
+                const auto original=performanceDialog_->inputs()["values"].toObject();
+                const auto problem=saveMetricModelingLengthUnit(QStringLiteral("mm"));
+                if(!problem.isEmpty()){unavailable(problem);return;}
+                QJsonObject displayed;
+                for(auto* field:performanceDialog_->findChildren<QDoubleSpinBox*>())
+                    if(field->property("length_display_scale").toDouble()>1)
+                        displayed[field->property("performance_field").toString()]=field->value();
+                workflowCase("resistance.millimetres-preserve-solver-inputs",
+                             !displayed.isEmpty()&&original==performanceDialog_->inputs()["values"]);
+                workflowArtifacts_["resistance_mm_displayed"]=displayed;
+            }
             if(performanceRequest_["verify_presentation"].toBool()){
                 bool environmentControls=false;int seriesSelectors=0;bool selectorInDataPage=true;
                 for(auto* w:performanceDialog_->findChildren<QWidget*>()){
@@ -358,6 +386,15 @@ void MainWindow::performanceStep(const QString& operation){
                 !workflowArtifacts_.contains("development_sample_button")){
                 auto* sample=button("load_development_sample");
                 workflowArtifacts_["development_sample_button"]=sample&&sample->isVisible();
+                if (performanceRequest_["check_live_developer_toggle"].toBool()) {
+                    auto& mode=DeveloperMode::toggle();
+                    const bool initial=mode.isChecked();
+                    mode.setChecked(true);
+                    workflowArtifacts_["development_sample_after_enable"]=sample&&sample->isVisible();
+                    mode.setChecked(false);
+                    workflowArtifacts_["development_sample_after_disable"]=sample&&sample->isVisible();
+                    mode.setChecked(initial);
+                }
                 if(performanceRequest_["load_development_sample"].toBool()){
                     if(!sample||!sample->isEnabled()){unavailable("Development sample button unavailable");return;}
                     workflowArtifacts_["development_sample_button_text"]=sample->text();
@@ -784,6 +821,11 @@ void MainWindow::performanceStep(const QString& operation){
                 if(performanceRequest_["charts_only"].toBool()){timer->stop();timer->deleteLater();performanceDialog_->reject();return;}
             }
             for(const auto& format:{QString("json"),QString("csv"),QString("txt"),QString("pdf")}){const auto path=workflowOutput_+"/performance-report."+format;auto err=performanceDialog_->exportReport(path,format);workflowCase("export-"+format,err.isEmpty(),err);workflowArtifacts_["report_"+format]=path;}
+            if(performanceRequest_["spreadsheet_export"].toBool()){
+                const auto path=workflowOutput_+"/performance-report.xlsx";
+                const auto error=performanceDialog_->exportReport(path,"xlsx");
+                workflowCase("export-xlsx",error.isEmpty(),error);workflowArtifacts_["report_xlsx"]=path;
+            }
             if(performanceRequest_["observe_report"].toBool()){
                 auto* browser=performanceDialog_->findChild<QTextBrowser*>("PerformanceReport");QJsonArray tables;
                 if(browser)for(auto* frame:browser->document()->rootFrame()->childFrames())

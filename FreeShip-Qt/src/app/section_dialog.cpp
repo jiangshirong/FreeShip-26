@@ -1,3 +1,4 @@
+#include "studio_question.h"
 #include "app/ui_language.h"
 #include "section_dialog.h"
 #include "studio_ui.h"
@@ -101,7 +102,7 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
         if(filling_||!enabled_||!model_||!onEdit)return;
         if(column==2){submit("update",kind(),{{"index",table_->item(row,0)->data(Qt::UserRole).toInt()},{"show_curvature",table_->item(row,2)->checkState()==Qt::Checked}});return;}
         if(column!=1)return;
-        bool ok=false;auto distance=table_->item(row,1)->data(Qt::EditRole).toString().toDouble(&ok);
+        bool ok=false;const auto distance=unit_.model(table_->item(row,1)->data(Qt::EditRole).toString().toDouble(&ok));
         if(!ok||!std::isfinite(distance)||std::abs(distance)>1e9){refill();showError(uiText("请输入有效距离。"));return;}
         auto index=table_->item(row,0)->data(Qt::UserRole).toInt();
         for(const auto& s:draft_)if(s.kind==kind()&&s.index==index&&float(distance)==float(s.distance)){refill();return;}
@@ -192,10 +193,20 @@ void SectionDialog::updateActions(){
 void SectionDialog::selectionChanged(){updateActions();if(onSelection)onSelection(kind(),pending_?QSet<int>{}:selectedIndices());}
 void SectionDialog::showError(const QString& message){error_->setText(message);error_->setVisible(!message.isEmpty());}
 void SectionDialog::refreshHeaders(){
-    const auto distance=uiText("距离 (")+(model_&&model_->units=="imperial"?QString("ft"):QString("m"))+")";
+    const auto distance=uiText("距离 (")+unit_.symbol+")";
     table_->setHorizontalHeaderLabels({uiText("编号"),distance,uiText("曲率")});
 }
+void SectionDialog::refreshLengthUnit(){
+    const auto next=modelingLengthUnit(model_?model_->units:QString{});
+    if(next.symbol==unit_.symbol)return;
+    unit_=next;
+    const QSignalBlocker block(table_);
+    refreshHeaders();
+    for(int row=0;row<rendered_.size();++row)
+        table_->item(row,1)->setData(Qt::EditRole,QString::number(unit_.display(rendered_[row].distance),'g',17));
+}
 void SectionDialog::refill(){
+    unit_=modelingLengthUnit(model_?model_->units:QString{});
     Rows next;QStringList rowIdentities;for(const auto& s:draft_)if(s.kind==kind()){
         next.append(s);rowIdentities.append(QString::number(s.kind)+":"+QString::number(s.distance,'g',17));
     }
@@ -226,7 +237,7 @@ void SectionDialog::refill(){
             const int index=remove->property("section_index").toInt();
             if(enabled_&&model_&&kind()==sectionKind&&onEdit)submit("delete",sectionKind,{{"indices",QJsonArray{index}}});
         });
-        table_->setItem(row,1,new NumericTableItem(s.distance));
+        table_->setItem(row,1,new NumericTableItem(unit_.display(s.distance)));
         auto* curvature=new QTableWidgetItem;curvature->setCheckState(s.showCurvature?Qt::Checked:Qt::Unchecked);
         curvature->setFlags(Qt::ItemIsSelectable|Qt::ItemIsEnabled|Qt::ItemIsUserCheckable);curvature->setData(Qt::UserRole,QString("show_curvature"));curvature->setToolTip(uiText("显示这条剖面线的曲率梳"));table_->setItem(row,2,curvature);
     }
@@ -238,7 +249,7 @@ void SectionDialog::refill(){
         b->setToolTip(QString(uiText("删除第 %1 条剖面线")).arg(index+1));b->setAccessibleName(b->toolTip());
     }
     // Normalize the active editor's text even if the parsed value did not change.
-    for(int row=0;row<next.size();++row){auto* item=table_->item(row,1);auto value=QString::number(next[row].distance,'g',17);if(item->data(Qt::EditRole).toString()!=value)item->setData(Qt::EditRole,value);}
+    for(int row=0;row<next.size();++row){auto* item=table_->item(row,1);auto value=QString::number(unit_.display(next[row].distance),'g',17);if(item->data(Qt::EditRole).toString()!=value)item->setData(Qt::EditRole,value);}
     renderedKind_=kind();rendered_=std::move(next);
     filling_=false;selectionChanged();
     if(removed||inserted||!sameKind)data_motion::finishRowUpdate(table_,QString::number(kind()),rowIdentities);
@@ -248,23 +259,22 @@ void SectionDialog::refill(){
 }
 void SectionDialog::add(bool range){
     if(!enabled_||!model_)return;
-    const int category=kind();const auto model=model_;
+    const int category=kind();const auto model=model_;const auto unit=unit_;
     QDialog dialog(this);setStudioWindowIcon(&dialog,range?"AddRange":"AddOne");dialog.setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));dialog.setWindowTitle(range?uiText("批量新增剖面线"):uiText("新增剖面线"));
     auto* layout=new QVBoxLayout(&dialog);auto* form=new QFormLayout;layout->addLayout(form);
-    auto field=[&](const QString& name,const QString& key,double value){auto* box=new QDoubleSpinBox;box->setProperty("section_field",key);box->setRange(-1e9,1e9);box->setDecimals(9);box->setValue(value);box->setSuffix(model_->units=="imperial"?" ft":" m");form->addRow(name,box);return box;};
+    auto field=[&](const QString& name,const QString& key,double value){auto* box=new QDoubleSpinBox;box->setProperty("section_field",key);box->setRange(unit.display(-1e9),unit.display(1e9));box->setDecimals(9);box->setValue(unit.display(value));box->setSuffix(unit.suffix());form->addRow(name,box);return box;};
     double lo=kind()==1?model_->minimum.x:kind()==2?model_->minimum.y:kind()==3?model_->minimum.z:model_->minimum.y+model_->minimum.z;
     double hi=kind()==1?model_->maximum.x:kind()==2?model_->maximum.y:kind()==3?model_->maximum.z:model_->maximum.y+model_->maximum.z;
     auto* first=field(range?uiText("起始位置"):uiText("距离"),"start",range?lo:0);QDoubleSpinBox *last=nullptr,*step=nullptr;
-    if(range){last=field(uiText("结束位置"),"end",hi);step=field(uiText("间距"),"spacing",std::max((hi-lo)/10,0.001));step->setMinimum(0.000000001);}
+    if(range){last=field(uiText("结束位置"),"end",hi);step=field(uiText("间距"),"spacing",std::max((hi-lo)/10,0.001));step->setMinimum(unit.display(0.000000001));}
     auto* warning=new StudioMessage(StudioMessageRole::Warning);layout->addWidget(warning);
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);layout->addWidget(buttons);QJsonArray positions;
-    buttons->button(QDialogButtonBox::Ok)->setText(uiText("确定"));buttons->button(QDialogButtonBox::Cancel)->setText(uiText("取消"));
-    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok);layout->addWidget(buttons);QJsonArray positions;
+    buttons->button(QDialogButtonBox::Ok)->setText(uiText("确定"));
     connect(buttons,&QDialogButtonBox::accepted,&dialog,[&]{
-        first->interpretText();positions={};if(!range){positions.append(first->value());dialog.accept();return;}
+        first->interpretText();positions={};if(!range){positions.append(unit.model(first->value()));dialog.accept();return;}
         last->interpretText();step->interpretText();const auto n=std::floor((last->value()-first->value())/step->value()+1e-9)+1;
         if(n<1||n>512){warning->setText(uiText("结束位置不能小于起始位置，每批最多 512 条。"));return;}
-        for(int i=0;i<int(n);++i)positions.append(first->value()+i*step->value());
+        for(int i=0;i<int(n);++i)positions.append(unit.model(first->value()+i*step->value()));
         dialog.accept();
     });
     if(runStudioDialog(dialog)==QDialog::Accepted&&onEdit&&enabled_&&model_&&
@@ -275,11 +285,8 @@ void SectionDialog::clearCurrent(){
     if(!enabled_)return;
     if(!model_||table_->rowCount()==0)return;
     const auto model=model_;const int category=kind();
-    QDialog dialog(this);setStudioWindowIcon(&dialog,"DeleteMany");dialog.setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));dialog.setWindowTitle(uiText("删除剖面线"));
-    auto* layout=new QVBoxLayout(&dialog);layout->addWidget(new StudioMessage(StudioMessageRole::Warning,uiText("清空当前类别的全部剖面线？")));
-    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Yes|QDialogButtonBox::No);buttons->button(QDialogButtonBox::No)->setDefault(true);buttons->button(QDialogButtonBox::Yes)->setAutoDefault(false);
-    buttons->button(QDialogButtonBox::Yes)->setText(uiText("确定"));buttons->button(QDialogButtonBox::No)->setText(uiText("取消"));
-    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);
+    StudioQuestion dialog(uiText("删除剖面线"),uiText("清空当前类别的全部剖面线？"),this);
+    setStudioWindowIcon(&dialog,"DeleteMany");dialog.addChoice(uiText("确定"));
     if(runStudioDialog(dialog)==QDialog::Accepted&&onEdit&&enabled_&&model_==model)
         submit("clear",category,{});
 }

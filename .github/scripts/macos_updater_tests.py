@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
+from zoneinfo import ZoneInfo
 import shutil
 import signal
 import subprocess
@@ -36,10 +38,21 @@ def production_checks(build, installed, evidence, temp):
     helper = programs / "FreeShipUpdater"
     env = clean_env(temp / "update-test-home")
     command = [helper, "--check", "--report", str(evidence / "live-channel-check.json")]
-    run(*command, env=env, timeout=30)
+    for attempt in range(2):
+        try:
+            run(*command, env=env, timeout=30)
+            break
+        except subprocess.CalledProcessError:
+            if attempt:
+                raise
+            time.sleep(2)
     report = json.loads((evidence / "live-channel-check.json").read_bytes())
-    require(report.get("status") == "current" and report.get("current_version") == report.get("version") == VERSION,
-            f"The signed HTTPS candidate channel is not usable: {report}")
+    stable_version = report.get("version", "")
+    require(re.fullmatch(r"\d+\.\d+\.\d+", stable_version) and report.get("current_version") == VERSION,
+            f"The signed HTTPS channel did not return a valid version: {report}")
+    parts = lambda v: tuple(map(int, v.split(".")))
+    expected_status = "current" if parts(stable_version) <= parts(VERSION) else "available"
+    require(report.get("status") == expected_status, f"Unexpected status on the signed HTTPS channel: {report}")
     denied = evidence / "live-helper-rejects-override.json"
     result = subprocess.run([helper, "--check", "--report", denied, "--endpoint", "http://127.0.0.1:1/"], env=env, timeout=15)
     require(result.returncode != 0 and json.loads(denied.read_bytes()).get("status") == "error",
@@ -50,9 +63,19 @@ def production_checks(build, installed, evidence, temp):
     (test_bin / helper.name).symlink_to(helper)
     for name in ("bridge", "languages", "build-manifest.json"):
         (test_bin / name).symlink_to(programs / name)
-    run(test_bin / "qt_update_about_tests", "--live-macos-check", evidence / "update-about-ui", env={**env, "QT_QPA_PLATFORM": "cocoa"}, timeout=30)
-    return {"https_signed_manifest": "pass", "shipped_helper_rejects_runtime_endpoint_override": "pass",
-            "about_button_calls_shipped_helper": "pass"}
+    ui_path = evidence / "update-about-ui"
+    run(test_bin / "qt_update_about_tests", "--live-macos-check", ui_path,
+        env={**env, "QT_QPA_PLATFORM": "cocoa", "TZ": "Asia/Shanghai"}, timeout=40)
+    ui = json.loads((ui_path / "report.json").read_bytes())
+    pack = json.loads((programs / "build-manifest.json").read_bytes())
+    local_date = datetime.fromisoformat(pack["created_utc"]).astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d  %H:%M:%S")
+    require(ui["status"] == "pass" and ui["state"] == expected_status and ui["version_matches"] and
+            ui["build_date_matches"] and ui["displayed_local_build_date"] == local_date,
+            f"About version/build date or update check mismatch: {ui}")
+    return {"https_signed_manifest": "pass", "public_macos_version_observed": stable_version,
+            "shipped_helper_rejects_runtime_endpoint_override": "pass",
+            "about_button_calls_shipped_helper": "pass", "about_build_date_verified": "pass",
+            "about_build_date_china": local_date}
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -118,7 +141,7 @@ def distribution_test(build, installed, dmg, evidence, temp, arch):
     run("codesign", "--force", "--sign", "-", helper)
     manifest_path = live / "Contents/Resources/build-manifest.json"
     manifest = json.loads(manifest_path.read_bytes())
-    original = "0.1.20"
+    original = "0.1.21"
     manifest["release_version"] = original
     dump(manifest_path, manifest)
     plist_path = live / "Contents/Info.plist"
@@ -189,7 +212,7 @@ def distribution_test(build, installed, dmg, evidence, temp, arch):
                 ("wrong-product-rejected", {"family": "different-product"}, "error"),
                 ("expired-feed-rejected", {"expires": "2000-01-01T00:00:00Z"}, "error"),
                 ("higher-os-required", {"minimum_macos": "99.0"}, "error"),
-                ("downgrade-not-offered", {"version": "0.1.19"}, "current"),
+                ("downgrade-not-offered", {"version": "0.1.20"}, "current"),
             ):
                 srv.envelope = signed({**payload, **edits}, key)
                 call(name, "--check", result)

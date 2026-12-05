@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "layer_panel.h"
+#include "app/studio_theme.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include <QCheckBox>
@@ -11,13 +12,14 @@
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <algorithm>
 
 class CalculationLayers final:public QFrame{
 public:
     enum Purpose {Hydro, LinesPlan};
     explicit CalculationLayers(Purpose purpose,QWidget* parent=nullptr):QFrame(parent),purpose_(purpose){
         setObjectName("CalculationLayerSelection");
-        setStyleSheet(QStringLiteral(
+        setStudioStyle(this,QStringLiteral(
             "QFrame#CalculationLayerSelection { background:#fafcfa; border:1px solid #a8c0b5; border-radius:6px; }"
             "#CalculationLayerScroll, #CalculationLayerViewport, #CalculationLayerRows { background:transparent; }"));
         auto* column=new QVBoxLayout(this);column->setContentsMargins(12,10,12,10);
@@ -34,11 +36,19 @@ public:
     }
     void setModel(std::shared_ptr<const fs::ModelSnapshot> model){
         if(model==model_)return;
+        const bool reuseRows=purpose_==LinesPlan&&model&&model_&&model->documentId==model_->documentId&&
+            std::equal(model->layers.cbegin(),model->layers.cend(),model_->layers.cbegin(),model_->layers.cend(),
+                [](const fs::Layer& a,const fs::Layer& b){return a.id==b.id;});
         if(model&&model_&&model->documentId!=model_->documentId)overrides_.clear();
         model_=std::move(model);
         QSet<fs::EntityId> occupied;
         if(model_)for(const auto& face:model_->faces)occupied.insert(face.layer);
         occupied_=std::move(occupied);
+        if(reuseRows){
+            updateNames();
+            restoreLinesPlanChecks();
+            return;
+        }
         while(list_->count()>1){
             auto* item=list_->takeAt(0);delete item->widget();delete item;
         }
@@ -47,7 +57,7 @@ public:
         for(const auto& layer:model_->layers){
             auto* check=new QCheckBox;check->setProperty("calculation_layer_id",qulonglong(layer.id));
             const bool hasFaces=occupied_.contains(layer.id);
-            check->setChecked(purpose_==LinesPlan?layer.showInLinesplan:overrides_.value(layer.id,hasFaces&&layer.useInHydrostatics));
+            check->setChecked(purpose_==LinesPlan?isIncludedInLinesPlan(layer):overrides_.value(layer.id,hasFaces&&layer.useInHydrostatics));
             rows_.append(check);list_->insertWidget(list_->count()-1,check);
             connect(check,&QCheckBox::toggled,this,[this,id=layer.id,hasFaces](bool checked){
                 if(purpose_==LinesPlan){
@@ -63,7 +73,7 @@ public:
     void restoreLinesPlanChecks(){
         for(qsizetype i=0;i<rows_.size();++i){
             const QSignalBlocker block(rows_[i]);
-            rows_[i]->setChecked(model_->layers[i].showInLinesplan);
+            rows_[i]->setChecked(isIncludedInLinesPlan(model_->layers[i]));
         }
     }
     QJsonArray selected()const{
@@ -76,7 +86,11 @@ public:
     }
     std::function<void()> changed;
     std::function<void(fs::EntityId,bool)> linesPlanChanged;
+    std::function<bool(const fs::Layer&)> linesPlanIncluded;
 private:
+    bool isIncludedInLinesPlan(const fs::Layer& layer)const{
+        return linesPlanIncluded?linesPlanIncluded(layer):layer.showInLinesplan;
+    }
     void updateNames(){
         if(!model_)return;
         for(qsizetype i=0;i<rows_.size();++i){

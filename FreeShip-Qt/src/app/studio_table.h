@@ -11,6 +11,7 @@ void setStudioHeaderGroups(QTableView* table,QList<StudioHeaderGroup> groups);
 // The first model heading supplies two lines: column axis, then row axis.
 void useStudioDiagonalCorner(QTableView* table);
 QString studioHeaderCaption(const QTableView* table,int column);
+QString studioSpreadsheetHeading(const QTableView* table,int column);
 
 // Read-only data surfaces: content-sized columns, native text zoom and pan.
 // Form editors and tables with embedded buttons keep their existing layouts.

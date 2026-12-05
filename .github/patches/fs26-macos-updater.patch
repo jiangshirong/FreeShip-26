@@ -1,6 +1,6 @@
 --- a/FreeShip-Qt/CMakeLists.txt
 +++ b/FreeShip-Qt/CMakeLists.txt
-@@ -99,6 +99,8 @@
+@@ -107,6 +107,8 @@
      VERBATIM)
    add_custom_target(freeship_updater ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/FreeShipUpdater.exe")
    add_dependencies(FreeShipQt freeship_updater)
@@ -11,7 +11,7 @@
  elseif(UNIX AND NOT APPLE)
 --- a/FreeShip-Qt/src/app/update_controller.cpp
 +++ b/FreeShip-Qt/src/app/update_controller.cpp
-@@ -3,6 +3,9 @@
+@@ -4,6 +4,9 @@
  #include "studio_ui.h"
  #include "ui_language.h"
  #include "core/platform_process.h"
@@ -20,8 +20,8 @@
 +#endif
  #include <QAction>
  #include <QApplication>
- #include <QDialog>
-@@ -239,6 +242,17 @@
+ #include <QCryptographicHash>
+@@ -247,6 +250,17 @@
  
      QString work()const{return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+"/FreeShip26/UpdateUI";}
      bool canCheck()const{return workflow||QFile::exists(helper);}
@@ -38,8 +38,8 @@
 +    }
      bool checkOnly()const{return self->property("update_check_only").toBool();}
      bool hasUpdate()const{return state=="available"||state=="ready"||state=="downloading"||state=="paused"||state=="pausing";}
-     void syncProgress(){
-@@ -279,7 +293,7 @@
+     QString receiptGroup()const{
+@@ -397,7 +411,7 @@
          if(!checkOnly()){
              if(state=="available")action="下载更新";
              else if(state=="downloading"||state=="pausing")action="暂停";
@@ -48,7 +48,7 @@
              else if(state=="ready")action="重启并安装";
          }
          window->action->setText(uiText(action));
-@@ -299,7 +313,7 @@
+@@ -417,7 +431,7 @@
              }
          }
          entryButtons.removeIf([](const auto& button){return button.isNull();});
@@ -57,7 +57,7 @@
          if(!window)return;
          window->title->setText(version);
          window->title->setVisible(!version.isEmpty());
-@@ -327,7 +341,7 @@
+@@ -445,7 +459,7 @@
              QObject::connect(window,&QDialog::finished,self,[this]{pause();});
          }
          window->show();window->raise();window->activateWindow();
@@ -66,7 +66,7 @@
          else sync();
      }
      void run(const QString& mode){
-@@ -385,6 +399,22 @@
+@@ -504,6 +518,21 @@
      void install(){
          lastMode="--install";self->setProperty("update_requested_mode",lastMode);
          if(workflow||!owner||checkOnly())return;
@@ -79,8 +79,7 @@
 +        if(workspace==owner||!QFileInfo(helper).isExecutable()||!QDir().mkpath(work())){
 +            errorSource=QStringLiteral("无法启动更新程序");showWindow();return;
 +        }
-+        // The workspace starts the helper only after the standard quit flow
-+        // accepts every document; cancelling quit clears the request.
++        // Start the helper only after the normal workspace quit flow accepts every document.
 +        if(window)window->hide();
 +        workspace->setProperty("fs26_macos_update_report",work()+"/install-result.json");
 +        workspace->close();
@@ -89,7 +88,7 @@
  #ifdef Q_OS_LINUX
          if(flatpak){
              // Use the normal workspace exit sequence (including running
-@@ -427,7 +457,7 @@
+@@ -547,7 +576,7 @@
      impl_->helper=fs::platform::siblingExecutable(impl_->flatpak?"FreeShipFlatpakUpdater":"FreeShipUpdater");impl_->sync();
      // The signed report already contains all available locales. Re-render it
      // and the dynamic transfer labels without touching the running updater.
@@ -98,7 +97,7 @@
  }
  StudioUpdateController::~StudioUpdateController(){
      if(auto* child=impl_->process.data()){
-@@ -457,7 +487,7 @@
+@@ -577,7 +606,7 @@
      button->setIcon(icon);
      new UpdateButtonBadge(button);
      impl_->entryButtons.append(button);
@@ -107,7 +106,7 @@
      if(impl_->flatpak&&!impl_->workflow&&!impl_->process&&!impl_->hasUpdate())impl_->run("--check");
      connect(button,&QPushButton::clicked,this,[this,button]{
          if(auto* about=qobject_cast<QDialog*>(button->window());about&&about->objectName()=="FreeShipAbout")about->accept();
-@@ -530,7 +560,7 @@
+@@ -653,7 +682,7 @@
  void installStudioUpdates(QWidget* owner,QAction* about,bool workflow,const std::function<void(std::function<void()>)>& save){
      about->setProperty("studio_update_badge",true);
      auto* controller=new StudioUpdateController(owner,about,workflow,save);
@@ -118,7 +117,7 @@
  }
 --- a/FreeShip-Qt/src/app/document_workspace.cpp
 +++ b/FreeShip-Qt/src/app/document_workspace.cpp
-@@ -15,6 +15,10 @@
+@@ -16,6 +16,10 @@
  #include <QStyle>
  #include <QTabBar>
  #include <QTimer>
@@ -129,7 +128,7 @@
  
  namespace {
  class DocumentTabCloseButton final : public QAbstractButton {
-@@ -93,6 +97,9 @@
+@@ -99,6 +103,9 @@
      if(!pages_->count()||closing_)QTimer::singleShot(0,this,[this]{if(!pages_->count())close();else if(closing_)closeNext();});
  }
  void DocumentWorkspace::cancelled(){closing_=false;
@@ -139,7 +138,7 @@
  #ifdef Q_OS_LINUX
      setProperty("fs26_restart_after_close",false);
  #endif
-@@ -105,6 +112,17 @@
+@@ -111,6 +118,17 @@
  #ifdef Q_OS_LINUX
      if(persistent_&&property("fs26_restart_after_close").toBool()){qApp->exit(75);return;}
  #endif
@@ -159,34 +158,74 @@
  void DocumentWorkspace::dragEnterEvent(QDragEnterEvent* e){if(active())active()->dragEnterEvent(e);}
 --- a/FreeShip-Tests/qt/update_about_tests.cpp
 +++ b/FreeShip-Tests/qt/update_about_tests.cpp
-@@ -122,9 +122,40 @@
+@@ -7,6 +7,7 @@
+ #include <QAction>
+ #include <QApplication>
+ #include <QDialog>
++#include <QDateTime>
+ #include <QDir>
+ #include <QFile>
+ #include <QHBoxLayout>
+@@ -122,9 +123,72 @@
      return pass?0:1;
  }
  
 +#ifdef Q_OS_MACOS
 +static int verifyMacosCheck(const QString& out){
++    QFile source(QCoreApplication::applicationDirPath()+"/build-manifest.json");
++    if(!source.open(QIODevice::ReadOnly))return 2;
++    const auto meta=QJsonDocument::fromJson(source.readAll()).object();
++    const auto built=QDateTime::fromString(meta["created_utc"].toString(),Qt::ISODateWithMs);
++    const auto expectedDate=built.toLocalTime().toString("yyyy-MM-dd  HH:mm:ss");
++    const auto expectedVersion=meta["release_version"].toString();
 +    QWidget owner;owner.resize(1040,600);owner.show();
 +    QAction about(&owner);
 +    StudioUpdateController controller(&owner,&about,false,[](std::function<void()>){ });
-+    bool visible=false;
++    bool visible=false,dateOk=false,versionOk=false;
++    QString displayDate;
 +    QTimer::singleShot(0,&owner,[&]{
 +        auto* dialog=owner.findChild<QDialog*>("FreeShipAbout");
-+        auto* button=dialog?dialog->findChild<QPushButton*>("AboutUpdateLatest"):nullptr;
++        if(!dialog)return;
++        if(auto* version=dialog->findChild<QPushButton*>("AboutVersionToggle")){
++            QTimer::singleShot(0,dialog,[&]{
++                auto* info=dialog->findChild<QDialog*>("AboutInformationWindow");
++                if(!info)return;
++                if(auto* grid=info->findChild<QTableWidget*>("InformationGrid")){
++                    for(int row=0;row<grid->rowCount();++row){
++                        const auto* key=grid->item(row,0);const auto* value=grid->item(row,1);
++                        if(!key||!value)continue;
++                        if(key->text()==uiText("构建日期")){
++                            displayDate=value->text();
++                            dateOk=built.isValid()&&displayDate==expectedDate;
++                        }
++                        if(key->text()==uiText("程序版本"))versionOk=!expectedVersion.isEmpty()&&value->text()==expectedVersion;
++                    }
++                }
++                info->grab().save(out+"/version-information.png");
++                info->accept();
++            });
++            QTimer::singleShot(1500,dialog,[dialog]{
++                if(auto* info=dialog->findChild<QDialog*>("AboutInformationWindow"))info->reject();
++            });
++            version->click();
++        }
++        auto* button=dialog->findChild<QPushButton*>("AboutUpdateLatest");
 +        visible=button&&button->isVisible()&&button->text()==uiText("检查更新");
-+        if(visible)button->click();else if(dialog)dialog->reject();
++        if(visible)button->click();else dialog->reject();
 +    });
-+    QTimer::singleShot(2000,&owner,[&]{if(auto* dialog=owner.findChild<QDialog*>("FreeShipAbout"))dialog->reject();});
++    QTimer::singleShot(2500,&owner,[&]{if(auto* dialog=owner.findChild<QDialog*>("FreeShipAbout"))dialog->reject();});
 +    showFreeShipAbout(&owner);
 +    QElapsedTimer wait;wait.start();
-+    while(visible&&(controller.state().isEmpty()||controller.lastRequestedMode().isEmpty())&&wait.elapsed()<12000){
++    while(visible&&(controller.state().isEmpty()||controller.lastRequestedMode().isEmpty())&&wait.elapsed()<12000)
 +        QCoreApplication::processEvents(QEventLoop::AllEvents,25);
-+    }
-+    const bool pass=visible&&controller.lastRequestedMode()=="--check"&&controller.state()=="current"&&
-+        owner.findChild<QDialog*>("FreeShipUpdate")!=nullptr;
++    const auto state=controller.state();
++    const bool pass=dateOk&&versionOk&&visible&&controller.lastRequestedMode()=="--check"&&
++        (state=="current"||state=="available")&&owner.findChild<QDialog*>("FreeShipUpdate")!=nullptr;
 +    QFile report(out+"/report.json");
 +    if(!report.open(QIODevice::WriteOnly))return 2;
 +    report.write(QJsonDocument(QJsonObject{{"status",pass?"pass":"fail"},{"entry_visible",visible},
-+        {"requested_mode",controller.lastRequestedMode()},{"state",controller.state()}}).toJson());
++        {"requested_mode",controller.lastRequestedMode()},{"state",state},{"version_matches",versionOk},
++        {"build_date_matches",dateOk},{"displayed_local_build_date",displayDate}}).toJson());
 +    return pass?0:1;
 +}
 +#endif
@@ -200,84 +239,6 @@
      if(app.arguments().contains("--live-download")||app.arguments().contains("--live-reopen"))
          return verifyLiveDownload(app,out,app.arguments().contains("--live-reopen"));
      if(app.arguments().contains("--english")&&!setUiLanguage("en").isEmpty())return 3;
---- a/FreeShip-Qt/src/app/languages/en.json
-+++ b/FreeShip-Qt/src/app/languages/en.json
-@@ -4,6 +4,10 @@
-   "id": "en",
-   "name": "English",
-   "messages": {
-+    "检查更新": "Check for Updates",
-+    "重新下载": "Download Again",
-+    "此更新需要更高版本的 macOS。": "This update requires a newer version of macOS.",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copy FreeShip 26 to a writable Applications folder before installing updates.",
-     "Invalid PDF scale": "Invalid PDF scale",
-     "Invalid point group lock metadata": "Invalid point group lock metadata",
-     "Converted model exceeds FBM size limit": "Converted model exceeds the FBM file size limit",
---- a/FreeShip-Qt/src/app/languages/de.json
-+++ b/FreeShip-Qt/src/app/languages/de.json
-@@ -4,6 +4,10 @@
-   "id": "de",
-   "name": "Deutsch",
-   "messages": {
-+    "检查更新": "Nach Updates suchen",
-+    "重新下载": "Erneut herunterladen",
-+    "此更新需要更高版本的 macOS。": "Dieses Update erfordert eine neuere macOS-Version.",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopieren Sie FreeShip 26 vor dem Update in einen beschreibbaren Programme-Ordner.",
-     "Invalid PDF scale": "Ungültiger PDF-Maßstab",
-     "Invalid point group lock metadata": "Ungültige Sperrdaten einer Punktgruppe",
-     "Converted model exceeds FBM size limit": "Das konvertierte Modell überschreitet die FBM-Dateigrößengrenze",
---- a/FreeShip-Qt/src/app/languages/es.json
-+++ b/FreeShip-Qt/src/app/languages/es.json
-@@ -4,6 +4,10 @@
-   "id": "es",
-   "name": "Español",
-   "messages": {
-+    "检查更新": "Buscar actualizaciones",
-+    "重新下载": "Volver a descargar",
-+    "此更新需要更高版本的 macOS。": "Esta actualización requiere una versión más reciente de macOS.",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copia FreeShip 26 en una carpeta Aplicaciones con permisos de escritura antes de actualizar.",
-     "Invalid PDF scale": "La escala del PDF no es válida",
-     "Invalid point group lock metadata": "Los datos de bloqueo del grupo de puntos no son válidos",
-     "Converted model exceeds FBM size limit": "El modelo convertido supera el tamaño máximo de un archivo FBM",
---- a/FreeShip-Qt/src/app/languages/fr.json
-+++ b/FreeShip-Qt/src/app/languages/fr.json
-@@ -4,6 +4,10 @@
-   "id": "fr",
-   "name": "Français",
-   "messages": {
-+    "检查更新": "Rechercher des mises à jour",
-+    "重新下载": "Télécharger à nouveau",
-+    "此更新需要更高版本的 macOS。": "Cette mise à jour nécessite une version plus récente de macOS.",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Avant la mise à jour, copiez FreeShip 26 dans un dossier Applications accessible en écriture.",
-     "Invalid PDF scale": "Échelle du PDF non valide",
-     "Invalid point group lock metadata": "Données de verrouillage du groupe de points non valides",
-     "Converted model exceeds FBM size limit": "Le modèle converti dépasse la taille maximale d’un fichier FBM",
---- a/FreeShip-Qt/src/app/languages/ja.json
-+++ b/FreeShip-Qt/src/app/languages/ja.json
-@@ -4,6 +4,10 @@
-   "id": "ja",
-   "name": "日本語",
-   "messages": {
-+    "检查更新": "アップデートを確認",
-+    "重新下载": "再ダウンロード",
-+    "此更新需要更高版本的 macOS。": "このアップデートには、より新しいバージョンのmacOSが必要です。",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "アップデートをインストールする前に、FreeShip 26を書き込み可能な「アプリケーション」フォルダにコピーしてください。",
-     "Invalid PDF scale": "PDF の出力縮尺が無効です",
-     "Invalid point group lock metadata": "点グループのロック情報が無効です",
-     "Converted model exceeds FBM size limit": "変換後のモデルが FBM ファイルのサイズ上限を超えています",
---- a/FreeShip-Qt/src/app/languages/ru.json
-+++ b/FreeShip-Qt/src/app/languages/ru.json
-@@ -4,6 +4,10 @@
-   "id": "ru",
-   "name": "Русский",
-   "messages": {
-+    "检查更新": "Проверить обновления",
-+    "重新下载": "Скачать заново",
-+    "此更新需要更高版本的 macOS。": "Для этого обновления нужна более новая версия macOS.",
-+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Перед обновлением скопируйте FreeShip 26 в папку «Программы», доступную для записи.",
-     "Invalid PDF scale": "Недопустимый масштаб PDF",
-     "Invalid point group lock metadata": "Недопустимые данные блокировки группы точек",
-     "Converted model exceeds FBM size limit": "Размер преобразованной модели превышает допустимый для FBM",
 --- a/FreeShip-Qt/src/app/languages/zh.json
 +++ b/FreeShip-Qt/src/app/languages/zh.json
 @@ -4,6 +4,10 @@
@@ -288,6 +249,279 @@
 +    "重新下载": "重新下载",
 +    "此更新需要更高版本的 macOS。": "此更新需要更高版本的 macOS。",
 +    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。",
-     "Invalid PDF scale": "PDF 出图比例无效",
-     "Invalid point group lock metadata": "点组锁定数据无效",
-     "Converted model exceeds FBM size limit": "转换后的船模超出 FBM 文件大小上限",
+     "appendage-wizard\u0004龙骨": "鳍状龙骨",
+     "龙骨和舵向导": "生成鳍状龙骨或舵",
+     "龙骨和舵向导…": "生成鳍状龙骨或舵…",
+--- a/FreeShip-Qt/src/app/languages/en.json
++++ b/FreeShip-Qt/src/app/languages/en.json
+@@ -4,6 +4,10 @@
+   "id": "en",
+   "name": "English",
+   "messages": {
++    "检查更新": "Check for Updates",
++    "重新下载": "Download Again",
++    "此更新需要更高版本的 macOS。": "This update requires a newer version of macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copy FreeShip 26 to a writable Applications folder before installing updates.",
+     "复制（含表头）": "Copy with Headers",
+     "导出 Excel": "Export Excel",
+     "导出选区为 Excel…": "Export Selection to Excel…",
+--- a/FreeShip-Qt/src/app/languages/ru.json
++++ b/FreeShip-Qt/src/app/languages/ru.json
+@@ -4,6 +4,10 @@
+   "id": "ru",
+   "name": "Русский",
+   "messages": {
++    "检查更新": "Проверить обновления",
++    "重新下载": "Скачать заново",
++    "此更新需要更高版本的 macOS。": "Для этого обновления нужна более новая версия macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Перед обновлением скопируйте FreeShip 26 в папку «Программы», доступную для записи.",
+     "增选或取消选择点、边或面": "Добавить или убрать точки, рёбра или грани из выделения",
+     "Shift + 左键单击": "Shift + щелчок левой кнопкой",
+     "追加框选点或划选边、面": "Добавить точки рамкой или рёбра и грани штрихом",
+--- a/FreeShip-Qt/src/app/languages/ja.json
++++ b/FreeShip-Qt/src/app/languages/ja.json
+@@ -4,6 +4,10 @@
+   "id": "ja",
+   "name": "日本語",
+   "messages": {
++    "检查更新": "アップデートを確認",
++    "重新下载": "再ダウンロード",
++    "此更新需要更高版本的 macOS。": "このアップデートには、より新しいバージョンのmacOSが必要です。",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "アップデートをインストールする前に、FreeShip 26を書き込み可能な「アプリケーション」フォルダにコピーしてください。",
+     "增选或取消选择点、边或面": "点・辺・面を選択に追加または選択解除",
+     "Shift + 左键单击": "Shift ＋ 左クリック",
+     "追加框选点或划选边、面": "点を範囲で、辺・面を軌跡で追加選択",
+--- a/FreeShip-Qt/src/app/languages/de.json
++++ b/FreeShip-Qt/src/app/languages/de.json
+@@ -4,6 +4,10 @@
+   "id": "de",
+   "name": "Deutsch",
+   "messages": {
++    "检查更新": "Nach Updates suchen",
++    "重新下载": "Erneut herunterladen",
++    "此更新需要更高版本的 macOS。": "Dieses Update erfordert eine neuere macOS-Version.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopieren Sie FreeShip 26 vor dem Update in einen beschreibbaren Programme-Ordner.",
+     "增选或取消选择点、边或面": "Punkte, Kanten oder Flächen zur Auswahl hinzufügen oder abwählen",
+     "Shift + 左键单击": "Umschalt + Linksklick",
+     "追加框选点或划选边、面": "Punkte per Rahmen oder Kanten und Flächen per Strich hinzufügen",
+--- a/FreeShip-Qt/src/app/languages/fr.json
++++ b/FreeShip-Qt/src/app/languages/fr.json
+@@ -4,6 +4,10 @@
+   "id": "fr",
+   "name": "Français",
+   "messages": {
++    "检查更新": "Rechercher des mises à jour",
++    "重新下载": "Télécharger à nouveau",
++    "此更新需要更高版本的 macOS。": "Cette mise à jour nécessite une version plus récente de macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Avant la mise à jour, copiez FreeShip 26 dans un dossier Applications accessible en écriture.",
+     "增选或取消选择点、边或面": "Ajouter ou retirer des points, arêtes ou faces de la sélection",
+     "Shift + 左键单击": "Maj + clic gauche",
+     "追加框选点或划选边、面": "Ajouter des points par cadre ou des arêtes et faces par tracé",
+--- a/FreeShip-Qt/src/app/languages/es.json
++++ b/FreeShip-Qt/src/app/languages/es.json
+@@ -4,6 +4,10 @@
+   "id": "es",
+   "name": "Español",
+   "messages": {
++    "检查更新": "Buscar actualizaciones",
++    "重新下载": "Volver a descargar",
++    "此更新需要更高版本的 macOS。": "Esta actualización requiere una versión más reciente de macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copia FreeShip 26 en una carpeta Aplicaciones con permisos de escritura antes de actualizar.",
+     "增选或取消选择点、边或面": "Añadir o quitar puntos, aristas o caras de la selección",
+     "Shift + 左键单击": "Mayús + clic izquierdo",
+     "追加框选点或划选边、面": "Añadir puntos con un marco o aristas y caras con un trazo",
+--- a/FreeShip-Qt/src/app/languages/pl.json
++++ b/FreeShip-Qt/src/app/languages/pl.json
+@@ -4,6 +4,10 @@
+   "id": "pl",
+   "name": "Polski",
+   "messages": {
++    "检查更新": "Sprawdź aktualizacje",
++    "重新下载": "Pobierz ponownie",
++    "此更新需要更高版本的 macOS。": "Ta aktualizacja wymaga nowszej wersji systemu macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Przed zainstalowaniem aktualizacji skopiuj FreeShip 26 do folderu Aplikacje z prawem zapisu.",
+     "曲线拟合预览": "Podgląd dopasowania krzywych",
+     "选择 TXT 文件后预览曲线": "Wybierz plik TXT, aby wyświetlić jego krzywe",
+     "曲线预览": "Podgląd krzywych",
+--- a/FreeShip-Qt/src/app/languages/uk.json
++++ b/FreeShip-Qt/src/app/languages/uk.json
+@@ -4,6 +4,10 @@
+   "id": "uk",
+   "name": "Українська",
+   "messages": {
++    "检查更新": "Перевірити оновлення",
++    "重新下载": "Завантажити знову",
++    "此更新需要更高版本的 macOS。": "Для цього оновлення потрібна новіша версія macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Перш ніж установити оновлення, скопіюйте FreeShip 26 до папки «Програми», доступної для запису.",
+     "曲线拟合预览": "Попередній перегляд апроксимації кривих",
+     "选择 TXT 文件后预览曲线": "Виберіть файл TXT для перегляду його кривих",
+     "曲线预览": "Попередній перегляд кривих",
+--- a/FreeShip-Qt/src/app/languages/nb.json
++++ b/FreeShip-Qt/src/app/languages/nb.json
+@@ -4,6 +4,10 @@
+   "id": "nb",
+   "name": "Norsk bokmål",
+   "messages": {
++    "检查更新": "Se etter oppdateringer",
++    "重新下载": "Last ned på nytt",
++    "此更新需要更高版本的 macOS。": "Denne oppdateringen krever en nyere versjon av macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopier FreeShip 26 til en Programmer-mappe med skrivetilgang før du installerer oppdateringen.",
+     "曲线拟合预览": "Forhåndsvis kurvetilpasning",
+     "选择 TXT 文件后预览曲线": "Velg en TXT-fil for å forhåndsvise kurvene",
+     "曲线预览": "Forhåndsvisning av kurver",
+--- a/FreeShip-Qt/src/app/languages/et.json
++++ b/FreeShip-Qt/src/app/languages/et.json
+@@ -4,6 +4,10 @@
+   "id": "et",
+   "name": "Eesti",
+   "messages": {
++    "检查更新": "Otsi uuendusi",
++    "重新下载": "Laadi uuesti alla",
++    "此更新需要更高版本的 macOS。": "See uuendus vajab macOS-i uuemat versiooni.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Enne uuenduse paigaldamist kopeeri FreeShip 26 kirjutusõigusega Rakenduste kausta.",
+     "曲线拟合预览": "Kõverate sobituse eelvaade",
+     "选择 TXT 文件后预览曲线": "Kõverate eelvaateks vali TXT-fail",
+     "曲线预览": "Kõverate eelvaade",
+--- a/FreeShip-Qt/src/app/languages/it.json
++++ b/FreeShip-Qt/src/app/languages/it.json
+@@ -4,6 +4,10 @@
+   "id": "it",
+   "name": "Italiano",
+   "messages": {
++    "检查更新": "Verifica aggiornamenti",
++    "重新下载": "Scarica di nuovo",
++    "此更新需要更高版本的 macOS。": "Questo aggiornamento richiede una versione più recente di macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Prima di installare l’aggiornamento, copia FreeShip 26 in una cartella Applicazioni con permessi di scrittura.",
+     "曲线拟合预览": "Anteprima dell’adattamento delle curve",
+     "选择 TXT 文件后预览曲线": "Selezionare un file TXT per visualizzarne le curve in anteprima",
+     "曲线预览": "Anteprima delle curve",
+--- a/FreeShip-Qt/src/app/languages/nl.json
++++ b/FreeShip-Qt/src/app/languages/nl.json
+@@ -4,6 +4,10 @@
+   "id": "nl",
+   "name": "Nederlands",
+   "messages": {
++    "检查更新": "Zoeken naar updates",
++    "重新下载": "Opnieuw downloaden",
++    "此更新需要更高版本的 macOS。": "Voor deze update is een nieuwere versie van macOS vereist.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopieer FreeShip 26 naar een map ‘Programma’s’ met schrijfrechten voordat je de update installeert.",
+     "曲线拟合预览": "Voorbeeld van curvepassing",
+     "选择 TXT 文件后预览曲线": "Kies een TXT-bestand om de curven te bekijken",
+     "曲线预览": "Curvevoorbeeld",
+--- a/FreeShip-Qt/src/app/languages/tr.json
++++ b/FreeShip-Qt/src/app/languages/tr.json
+@@ -4,6 +4,10 @@
+   "id": "tr",
+   "name": "Türkçe",
+   "messages": {
++    "检查更新": "Güncellemeleri denetle",
++    "重新下载": "Yeniden indir",
++    "此更新需要更高版本的 macOS。": "Bu güncelleme daha yeni bir macOS sürümü gerektirir.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Güncellemeyi kurmadan önce FreeShip 26’yı yazılabilir bir Uygulamalar klasörüne kopyalayın.",
+     "曲线拟合预览": "Eğri uydurma önizlemesi",
+     "选择 TXT 文件后预览曲线": "Eğrileri önizlemek için bir TXT dosyası seçin",
+     "曲线预览": "Eğri önizlemesi",
+--- a/FreeShip-Qt/src/app/languages/el.json
++++ b/FreeShip-Qt/src/app/languages/el.json
+@@ -4,6 +4,10 @@
+   "id": "el",
+   "name": "Ελληνικά",
+   "messages": {
++    "检查更新": "Έλεγχος για ενημερώσεις",
++    "重新下载": "Λήψη ξανά",
++    "此更新需要更高版本的 macOS。": "Αυτή η ενημέρωση απαιτεί νεότερη έκδοση του macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Πριν εγκαταστήσετε την ενημέρωση, αντιγράψτε το FreeShip 26 σε φάκελο «Εφαρμογές» με δικαίωμα εγγραφής.",
+     "曲线拟合预览": "Προεπισκόπηση προσαρμογής καμπυλών",
+     "选择 TXT 文件后预览曲线": "Επιλέξτε αρχείο TXT για προεπισκόπηση των καμπυλών του",
+     "曲线预览": "Προεπισκόπηση καμπυλών",
+--- a/FreeShip-Qt/src/app/languages/pt-BR.json
++++ b/FreeShip-Qt/src/app/languages/pt-BR.json
+@@ -4,6 +4,10 @@
+   "id": "pt-BR",
+   "name": "Português (Brasil)",
+   "messages": {
++    "检查更新": "Verificar atualizações",
++    "重新下载": "Baixar novamente",
++    "此更新需要更高版本的 macOS。": "Esta atualização requer uma versão mais recente do macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Antes de instalar a atualização, copie o FreeShip 26 para uma pasta Aplicativos com permissão de gravação.",
+     "曲线拟合预览": "Prévia do ajuste de curvas",
+     "选择 TXT 文件后预览曲线": "Selecione um arquivo TXT para visualizar as curvas",
+     "曲线预览": "Prévia das curvas",
+--- a/FreeShip-Qt/src/app/languages/ko.json
++++ b/FreeShip-Qt/src/app/languages/ko.json
+@@ -4,6 +4,10 @@
+   "id": "ko",
+   "name": "한국어",
+   "messages": {
++    "检查更新": "업데이트 확인",
++    "重新下载": "다시 다운로드",
++    "此更新需要更高版本的 macOS。": "이 업데이트에는 더 최신 버전의 macOS가 필요합니다.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "업데이트를 설치하기 전에 FreeShip 26을 쓰기 권한이 있는 응용 프로그램 폴더에 복사하세요.",
+     "曲线拟合预览": "곡선 피팅 미리보기",
+     "选择 TXT 文件后预览曲线": "TXT 파일을 선택하여 곡선을 미리 봅니다",
+     "曲线预览": "곡선 미리보기",
+--- a/FreeShip-Qt/src/app/languages/vi.json
++++ b/FreeShip-Qt/src/app/languages/vi.json
+@@ -4,6 +4,10 @@
+   "id": "vi",
+   "name": "Tiếng Việt",
+   "messages": {
++    "检查更新": "Kiểm tra cập nhật",
++    "重新下载": "Tải lại",
++    "此更新需要更高版本的 macOS。": "Bản cập nhật này yêu cầu phiên bản macOS mới hơn.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Trước khi cài bản cập nhật, hãy sao chép FreeShip 26 vào thư mục Ứng dụng có quyền ghi.",
+     "曲线拟合预览": "Xem trước đường cong xấp xỉ",
+     "选择 TXT 文件后预览曲线": "Chọn tệp TXT để xem trước các đường cong",
+     "曲线预览": "Xem trước đường cong",
+--- a/FreeShip-Qt/src/app/languages/id.json
++++ b/FreeShip-Qt/src/app/languages/id.json
+@@ -4,6 +4,10 @@
+   "id": "id",
+   "name": "Bahasa Indonesia",
+   "messages": {
++    "检查更新": "Periksa pembaruan",
++    "重新下载": "Unduh ulang",
++    "此更新需要更高版本的 macOS。": "Pembaruan ini memerlukan versi macOS yang lebih baru.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Sebelum memasang pembaruan, salin FreeShip 26 ke folder Aplikasi yang dapat ditulisi.",
+     "曲线拟合预览": "Pratinjau pencocokan kurva",
+     "选择 TXT 文件后预览曲线": "Pilih berkas TXT untuk melihat pratinjau kurvanya",
+     "曲线预览": "Pratinjau kurva",
+--- a/FreeShip-Qt/src/app/languages/zh-TW.json
++++ b/FreeShip-Qt/src/app/languages/zh-TW.json
+@@ -4,6 +4,10 @@
+   "id": "zh-TW",
+   "name": "繁體中文（台灣）",
+   "messages": {
++    "检查更新": "檢查更新",
++    "重新下载": "重新下載",
++    "此更新需要更高版本的 macOS。": "此更新需要較新版本的 macOS。",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "請先將 FreeShip 26 複製到可寫入的「應用程式」資料夾，再安裝更新。",
+     "曲线拟合预览": "曲線擬合預覽",
+     "选择 TXT 文件后预览曲线": "選擇 TXT 檔案以預覽其中的曲線",
+     "曲线预览": "曲線預覽",
+--- a/FreeShip-Qt/src/app/languages/cs.json
++++ b/FreeShip-Qt/src/app/languages/cs.json
+@@ -4,6 +4,10 @@
+   "id": "cs",
+   "name": "Čeština",
+   "messages": {
++    "检查更新": "Zkontrolovat aktualizace",
++    "重新下载": "Stáhnout znovu",
++    "此更新需要更高版本的 macOS。": "Tato aktualizace vyžaduje novější verzi systému macOS.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Před instalací aktualizace zkopírujte FreeShip 26 do složky Aplikace s oprávněním k zápisu.",
+     "曲线拟合预览": "Náhled proložení křivkami",
+     "选择 TXT 文件后预览曲线": "Vyberte soubor TXT pro náhled jeho křivek",
+     "曲线预览": "Náhled křivek",
+--- a/FreeShip-Qt/src/app/languages/fi.json
++++ b/FreeShip-Qt/src/app/languages/fi.json
+@@ -4,6 +4,10 @@
+   "id": "fi",
+   "name": "Suomi",
+   "messages": {
++    "检查更新": "Tarkista päivitykset",
++    "重新下载": "Lataa uudelleen",
++    "此更新需要更高版本的 macOS。": "Tämä päivitys edellyttää uudempaa macOS-versiota.",
++    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopioi FreeShip 26 Ohjelmat-kansioon, johon sinulla on kirjoitusoikeus, ennen päivityksen asentamista.",
+     "曲线拟合预览": "Käyräsovituksen esikatselu",
+     "选择 TXT 文件后预览曲线": "Valitse TXT-tiedosto nähdäksesi sen käyrät",
+     "曲线预览": "Käyrien esikatselu",

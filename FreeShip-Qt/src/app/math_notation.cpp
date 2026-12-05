@@ -203,9 +203,13 @@ QList<Span> parseSpans(const QString& text){
     const auto overlaps=[&](qsizetype begin,qsizetype end){for(const auto& span:result)if(begin<span.position+span.length&&span.position<end)return true;return false;};
     auto found=tokens().globalMatch(text);while(found.hasNext()){const auto m=found.next();if(!overlaps(m.capturedStart(),m.capturedEnd()))result.append({m.capturedStart(),m.capturedLength(),registry()[indices()[m.captured()]]});}
     const auto addUnit=[&](qsizetype at,qsizetype length,const QString& source){const auto u=unitDescription(source);if(!u.tex.isEmpty())result.append({at,length,{source,{},{},u.tex,u.plain}});};
-    // A lone m/s/t/N is only a unit when explicitly delimited or when the
-    // whole field is a unit. Do not turn prose letters into mathematical ink.
-    const auto whole=unitDescription(text);if(!whole.tex.isEmpty())addUnit(0,text.size(),text);
+    // Whole-field unit symbols can be typeset. Standalone Chinese unit names
+    // can be captions, so only typeset those names when delimited as units.
+    const auto whole=unitDescription(text);
+    const auto trimmed=QStringView(text).trimmed();
+    const bool unitName=!whole.tex.isEmpty()&&std::all_of(trimmed.begin(),trimmed.end(),
+        [](QChar character){return character.script()==QChar::Script_Han;});
+    if(!whole.tex.isEmpty()&&!unitName)addUnit(0,text.size(),text);
     else{
         static const QRegularExpression brackets(R"([\[（(]\s*([^\[\]()（）]{1,40}?)\s*[\]）)])");
         auto bracket=brackets.globalMatch(text);while(bracket.hasNext()){const auto m=bracket.next();if(!overlaps(m.capturedStart(1),m.capturedEnd(1)))addUnit(m.capturedStart(1),m.capturedLength(1),m.captured(1));}

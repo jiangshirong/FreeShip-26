@@ -18,16 +18,18 @@ public:
     bool matchesDocument(const fs::ModelSnapshot& snapshot) const;
     bool matchesRevision(const fs::ModelSnapshot& snapshot) const;
     void refreshSnapshot(const fs::ModelSnapshot& snapshot);
+    void refreshLengthUnit();
     void setEditingEnabled(bool enabled);
     void reject() override;
     void applyChanges(bool alignBaseline=false);
-    std::function<void(const QJsonObject&)> onApply;
+    std::function<bool(const QJsonObject&)> onApply;
+    std::function<QString(const QString&)> onMetricDisplayUnit;
 protected:
     bool eventFilter(QObject* watched,QEvent* event) override;
 private:
     struct State;
     std::unique_ptr<State> state_;
-    void scheduleApply();
+    void scheduleApply(int delay=0);
     void switchUnits(const QString& units);
     void updateSplitState();
     void updatePrincipalState();

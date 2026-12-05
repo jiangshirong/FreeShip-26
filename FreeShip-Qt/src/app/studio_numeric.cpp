@@ -47,6 +47,7 @@ private:
     void queue(){if(queued_)return;queued_=true;QTimer::singleShot(0,this,[this]{queued_=false;measure();});}
     void measure(){
         int required=0;bool editing=false;
+        const bool compact=layout_->property("studio_numeric_compact").toBool();
         for(auto field:fields_)if(field){
             const QFontMetricsF metrics(field->font());
             auto* edit=qobject_cast<QLineEdit*>(field.data());if(!edit)edit=field->findChild<QLineEdit*>();
@@ -60,7 +61,7 @@ private:
             }
             if(edit){const auto margins=edit->textMargins();chrome+=margins.left()+margins.right();}
             // Two digits of editing room also cover a sign and decimal separator.
-            const int room=int(std::ceil(metrics.horizontalAdvance("00")))+8;
+            const int room=compact?8:int(std::ceil(metrics.horizontalAdvance("00")))+8;
             required=std::max(required,int(std::ceil(metrics.horizontalAdvance(text)))+chrome+room);
             editing|=field->hasFocus()||(edit&&edit->hasFocus());
         }

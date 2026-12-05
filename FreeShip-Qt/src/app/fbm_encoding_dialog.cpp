@@ -18,6 +18,7 @@
 #include <QThread>
 #include <QVBoxLayout>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 QString title(const QString& encoding){
@@ -161,10 +162,17 @@ FbmEncodingDialog::FbmEncodingDialog(const QString& path,QWidget* parent):QDialo
             statusSource_=result->error;
             warning_=true;
             refreshText();
+            if(auto done=std::exchange(onScanned,{}))done();
             return;
         }
         version_=result->version;
         const auto& assessment=result->assessment;
+        if(assessment.declared)automaticEncoding_=assessment.identified;
+        else if(assessment.equivalent)
+            for(const auto& choice:assessment.choices)if(choice.available){
+                automaticEncoding_=choice.encoding;
+                break;
+            }
         int first=-1;
         for(const auto& choice:assessment.choices){
             const bool identified=choice.encoding==assessment.identified;
@@ -195,6 +203,7 @@ FbmEncodingDialog::FbmEncodingDialog(const QString& path,QWidget* parent):QDialo
         updatePreview();
         if(open_->isEnabled())choices_->setFocus();
         else preview_->setFocus();
+        if(auto done=std::exchange(onScanned,{}))done();
     });
     thread->start();
 }

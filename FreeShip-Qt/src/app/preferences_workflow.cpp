@@ -8,6 +8,9 @@
 #include "exchange_dialog.h"
 #include "report_message_probe.h"
 #include "studio_ui.h"
+#include "studio_theme.h"
+#include <QBuffer>
+#include <QCryptographicHash>
 #include "ui_language.h"
 #include <QAction>
 #include <QApplication>
@@ -281,6 +284,29 @@ void MainWindow::preferencesStep(const QString& operation){
             item["language_switch_enabled"]=languageShortcut_->isEnabled();
             QJsonArray captions;for(auto* a:findChildren<QAction*>())if(a->property("operation").isValid())captions.append(actionEvidence(*a));item["actions"]=captions;
             item["appearance"]=preferenceAppearance(preferences_);
+            if(preferencesRequest_["observe_theme"].toBool()){
+                const auto inkHash=[](const QIcon& icon){
+                    QByteArray png;QBuffer output(&png);output.open(QIODevice::WriteOnly);
+                    icon.pixmap({24,24}).save(&output,"PNG");
+                    return QString::fromLatin1(QCryptographicHash::hash(png,QCryptographicHash::Sha256).toHex());
+                };
+                const auto toolbar=studioBar_->grab().toImage().convertToFormat(QImage::Format_RGB32);
+                const auto themeId=QString::fromLatin1(studioTheme().id);
+                const auto chrome=QColor::fromRgb(studioTheme().chrome);
+                int chromePixels=0;
+                for(int y=0;y<toolbar.height();++y){
+                    const auto* row=reinterpret_cast<const QRgb*>(toolbar.constScanLine(y));
+                    chromePixels+=std::count(row,row+toolbar.width(),chrome.rgb());
+                }
+                item["ui_theme"]=QJsonObject{{"id",themeId},
+                    {"window",QApplication::palette().color(QPalette::Window).name()},
+                    {"highlight",QApplication::palette().color(QPalette::Highlight).name()},
+                    {"toolbar_chrome",chrome.name()},{"toolbar_chrome_pixels",chromePixels},
+                    {"menu_icon",inkHash(open_->icon())},{"export_icon",inkHash(linesPng_->icon())},
+                    {"warning_icon",inkHash(studioIcon("MessageWarning"))}};
+                grab().save(workflowOutput_+"/theme-shell-"+QString::number(next)+".png");
+            }
+            item["theme_checked_ink"]=preferencesRequest_.take("theme_checked_ink");
             item["modified"]=session_.modified();item["undo"]=session_.canUndo();item["redo"]=session_.canRedo();item["toolbar_height"]=studioBar_->height();
             item["document_count"]=documentWindows().size();
             item["export_start"]=preferenceFileLocation("export","example.dxf");item["open_start"]=preferenceFileLocation("open");
@@ -292,7 +318,16 @@ void MainWindow::preferencesStep(const QString& operation){
                 const auto folder=workflowOutput_+'/'+QString::number(next);QDir().mkpath(folder);
                 ModelSession::atomicCopy(session_.modelPath(),folder+"/model.json");ModelSession::atomicCopy(session_.dxfPath(),folder+"/lines.dxf");
                 item["workspace_model"]=session_.modelPath();
-                views_[0]->image().save(folder+"/view.png");item["model"]=folder+"/model.json";item["dxf"]=folder+"/lines.dxf";item["image"]=folder+"/view.png";
+                const auto firstView=views_[0]->image();
+                firstView.save(folder+"/view.png");item["model"]=folder+"/model.json";item["dxf"]=folder+"/lines.dxf";item["image"]=folder+"/view.png";
+                if(item["appearance"].toObject().contains("drawing_palette")){
+                    QJsonArray viewBackgrounds;
+                    for(size_t index=0;index<views_.size();++index){
+                        const auto frame=index==0?firstView:views_[index]->image();
+                        viewBackgrounds.append(frame.pixelColor(4,4).name());
+                    }
+                    item["view_backgrounds"]=viewBackgrounds;
+                }
             }
             observations.append(item);preferencesRequest_["observations"]=observations;
         }
@@ -649,6 +684,32 @@ void MainWindow::preferencesStep(const QString& operation){
                     if(action=="reset_graphics"&&operation==action)button->click();
                 }
                 settle();
+                if(preferencesRequest_["observe_theme"].toBool()){
+                    auto* tabs=dialog->findChild<QTabWidget*>();
+                    const auto motion=qApp->property("studio_motion_enabled");
+                    qApp->setProperty("studio_motion_enabled",false);
+                    const int previous=tabs->currentIndex();
+                    tabs->setCurrentIndex(tabs->count()-1);
+                    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    const auto accent=QColor::fromRgb(studioTheme().accent);
+                    int checkedAccentPixels=0;
+                    for(auto* box:tabs->currentWidget()->findChildren<QCheckBox*>()){
+                        if(box->property("preference_field")!="underwater_display.shade")continue;
+                        const QSignalBlocker block(box);
+                        const bool checked=box->isChecked();
+                        box->setChecked(true);
+                        const auto image=box->grab().toImage().convertToFormat(QImage::Format_RGB32);
+                        for(int y=0;y<image.height();++y){
+                            const auto* row=reinterpret_cast<const QRgb*>(image.constScanLine(y));
+                            checkedAccentPixels+=std::count(row,row+image.width(),accent.rgb());
+                        }
+                        box->setChecked(checked);
+                    }
+                    preferencesRequest_["theme_checked_ink"]=checkedAccentPixels;
+                    dialog->grab().save(workflowOutput_+"/theme-settings-"+QString::number(preferencesRequest_.value("next").toInt())+".png");
+                    tabs->setCurrentIndex(previous);
+                    qApp->setProperty("studio_motion_enabled",motion);
+                }
                 if(command["verify_control_edge_colors"].toBool()){
                     auto* tabs=dialog->findChild<QTabWidget*>();
                     const auto sheets=dialog->findChildren<QScrollArea*>();
@@ -728,18 +789,10 @@ void MainWindow::preferencesStep(const QString& operation){
                         return closest;
                     };
                     const auto ordinary=view.image();
-                    ordinary.save(workflowOutput_+"/unified-control-edges.png");
-                    const int ordinaryDistance=distanceToColor(ordinary,0,unified);
-                    const int creaseDistance=distanceToColor(ordinary,1,unified);
-                    workflowCase("preferences.control-edges-share-color",
-                        ordinaryDistance<140&&creaseDistance<140,
-                        QStringLiteral("RGB distance to swatch at each edge after antialiasing: %1, %2")
-                            .arg(ordinaryDistance).arg(creaseDistance));
-                    view.selectDisplayMode("inspect_lines");
-                    const auto inspection=view.image();
-                    workflowCase("preferences.line-inspection-keeps-classification-colors",
-                        distanceToColor(inspection,0,QColor("#14699e"))<85&&
-                        distanceToColor(inspection,1,QColor("#ac4a00"))<85);
+                    ordinary.save(workflowOutput_+"/wireframe-control-edges.png");
+                    workflowCase("preferences.wireframe-distinguishes-non-crease-and-crease",
+                        distanceToColor(ordinary,0,unified)<140&&
+                        distanceToColor(ordinary,1,QColor("#ac4a00"))<85);
                 }
                 if(command["verify_graphics_history"].toBool()){
                     const auto field=[dialog](const char* key){
@@ -790,9 +843,9 @@ void MainWindow::preferencesStep(const QString& operation){
                     pressHistory(false);
                     workflowCase("preferences.graphics-reset-undo",matches(beforeReset));
                     auto* theme=qobject_cast<QComboBox*>(field("theme"));
-                    if(theme->count()>1){
-                        theme->setCurrentIndex(1);
-                        QMetaObject::invokeMethod(theme,"activated",Qt::DirectConnection,Q_ARG(int,1));
+                    if(const int choice=theme->findData("builtin/copper");choice>=0){
+                        theme->setCurrentIndex(choice);
+                        QMetaObject::invokeMethod(theme,"activated",Qt::DirectConnection,Q_ARG(int,choice));
                         settle();
                         const auto preset=preferences_;
                         pressHistory(false);

@@ -204,7 +204,7 @@ void HullView::positionNudgeEditor(bool show) {
         auto* panel=new QFrame(this);
         panel->setObjectName("NudgeStepEditor");
         panel->setProperty("studio_overlay",true);
-        panel->setStyleSheet("QFrame#NudgeStepEditor{background:#f8fbf8;border:1px solid #adc7bc;border-radius:5px;}"
+        setStudioStyle(panel,"QFrame#NudgeStepEditor{background:#f8fbf8;border:1px solid #adc7bc;border-radius:5px;}"
                              "QFrame#NudgeStepEditor QLabel{color:#24463d;border:0;}");
         auto* row=new QHBoxLayout(panel);
         row->setContentsMargins(6,3,5,3);row->setSpacing(5);
@@ -257,7 +257,7 @@ void HullView::positionNudgeEditor(bool show) {
 
 bool HullView::showsTransformHandles() const {
     const auto &s=*state_;
-    return s.snapshot && s.display && (s.controlNetVisible || s.inspection!=State::Inspection::Off) &&
+    return s.snapshot && s.display && s.controlNetVisible &&
         !s.transformPoints().isEmpty() &&
         !s.flowPlacement && s.backgroundMode==BackgroundMode::None;
 }
@@ -361,7 +361,7 @@ void HullView::refreshTransformEditor(){
         auto* panel=new QFrame(this);
         panel->setObjectName("TransformValueEditor");
         panel->setProperty("studio_overlay",true);
-        panel->setStyleSheet(
+        setStudioStyle(panel,
             "QFrame#TransformValueEditor{background:#f8fbf8;border:1px solid #adc7bc;border-radius:5px;}");
         auto* grid=new QGridLayout(panel);
         grid->setContentsMargins(5,3,5,3);

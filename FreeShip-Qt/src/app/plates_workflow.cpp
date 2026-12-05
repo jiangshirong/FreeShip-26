@@ -2,6 +2,9 @@
 #include "studio_ui.h"
 #include "main_window.h"
 #include "plates_dialog.h"
+#include "rotation_spotlight.h"
+#include <QKeyEvent>
+#include <QSettings>
 #include <QPainterPath>
 #include "pdf_preview_probe.h"
 #include "studio_automatic_number.h"
@@ -100,6 +103,76 @@ void MainWindow::platesStep(const QString& operation){
         }
         if(!platesDialog_->hasResult())return;
         workflowCase("plates.generated-on-open",task&&platesDialog_->hasResult());
+        if(platesRequest_["rotation_guide"].toBool()){
+            timer->stop();
+            auto* dialog=platesDialog_;
+            const QString settingsPath=workflowOutput_+"/rotation-guide.ini";
+            QSettings settings(settingsPath,QSettings::IniFormat);
+            const auto key="tutorial/plate_rotation";
+            dialog->rotationGuideSettings_=settingsPath;
+            dialog->refreshState();
+            const auto settle=[&]{
+                QEventLoop loop;
+                QTimer::singleShot(250,&loop,&QEventLoop::quit);
+                loop.exec(QEventLoop::ExcludeUserInputEvents);
+            };
+            settle();
+            auto* view=dialog->view_;
+            auto* canvas=view->viewport();
+            auto* card=dialog->findChild<QWidget*>("PlateRotationGuide");
+            const auto active=[&]{return rotationSpotlightActive(dialog->rotationGuide_);};
+            workflowCase("plates.rotation-guide-on-first-result",active()&&card&&settings.value(key).isNull());
+            if(!active()||!card){end();return;}
+            const auto image=workflowOutput_+"/views/plate-rotation-guide.png";
+            workflowCase("plates.rotation-guide-evidence",dialog->grab().save(image));
+            workflowArtifacts_["plate_rotation_guide_image"]=image;
+            const auto pane=canvas->rect().adjusted(24,24,-24,-24);
+            int row=-1;QPoint start,center;
+            for(int y=pane.top();y<pane.bottom()&&row<0;y+=7)
+                for(int x=pane.left();x<pane.right()&&row<0;x+=7){
+                    const QPoint point(x,y);
+                    if(card->geometry().contains(canvas->mapTo(dialog,point)))continue;
+                    const int hit=dialog->plateAt(point);
+                    if(hit<0)continue;
+                    const auto* item=dialog->items_[hit];
+                    const auto pivot=view->mapFromScene(item->mapToScene(item->boundingRect().center()));
+                    if((point-pivot).manhattanLength()<35)continue;
+                    row=hit;start=point;center=pivot;
+                }
+            workflowCase("plates.rotation-guide-canvas-interactive",row>=0&&dialog->childAt(canvas->mapTo(dialog,start))==canvas);
+            if(row<0){end();return;}
+            const auto mouse=[&](QEvent::Type type,QPoint p,Qt::MouseButton button,Qt::MouseButtons buttons){
+                QMouseEvent event(type,p,canvas->mapToGlobal(p),button,buttons,Qt::ControlModifier);
+                QApplication::sendEvent(canvas,&event);
+            };
+            mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+            mouse(QEvent::MouseButtonRelease,start,Qt::LeftButton,Qt::NoButton);
+            workflowCase("plates.rotation-guide-click-keeps-guide",active()&&settings.value(key).isNull());
+            const auto before=dialog->data_->plates[row].rotation;
+            const QPoint arm=start-center;
+            const QPoint target=start+QPoint(-arm.y(),arm.x())/5;
+            mouse(QEvent::MouseButtonPress,start,Qt::LeftButton,Qt::LeftButton);
+            mouse(QEvent::MouseMove,target,Qt::NoButton,Qt::LeftButton);
+            const auto after=dialog->data_->plates[row].rotation;
+            workflowCase("plates.rotation-guide-rotates-before-release",after!=before&&active());
+            mouse(QEvent::MouseButtonRelease,target,Qt::LeftButton,Qt::NoButton);
+            settle();
+            workflowCase("plates.rotation-guide-completes-after-release",!active()&&settings.value(key)=="completed"&&
+                         dialog->data_->plates[row].rotation==after);
+            dialog->hide();
+            dialog->show();
+            settle();
+            workflowCase("plates.rotation-guide-stays-dismissed-on-reopen",!active()&&settings.value(key)=="completed");
+            settings.remove(key);
+            dialog->rotationGuideSettings_=settingsPath;
+            dialog->refreshState();
+            settle();
+            QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+            QApplication::sendEvent(canvas,&escape);
+            settle();
+            workflowCase("plates.rotation-guide-escape-skips",!active()&&dialog->isVisible()&&settings.value(key)=="skipped");
+            end();return;
+        }
         if(platesRequest_["layer_tree"].toBool()){
             timer->stop();
             auto* dialog=platesDialog_;
@@ -417,14 +490,21 @@ void MainWindow::platesStep(const QString& operation){
                     workflowCase("assembly.ctrl-rotate-fixed-center",QLineF(item->mapToScene(localCenter),center).length()<1e-8&&plate.offset==offset);
                     const auto rotated=plate.rotation;
                     bool exact=presets->isVisibleTo(platesDialog_);
+                    QPushButton* zero=nullptr;
                     const auto buttons=presets->findChildren<QPushButton*>();
                     for(auto* button:buttons){
                         const auto value=button->property("plate_angle").toInt();
+                        if(value==0&&button->property("plate_angle").isValid())zero=button;
                         button->click();button->click();
                         exact &= plate.rotation==value&&plate.offset==offset&&
                             QLineF(item->mapToScene(localCenter),center).length()<1e-8;
                     }
-                    workflowCase("assembly.presets-set-absolute-angle",buttons.size()==6&&exact);
+                    workflowCase("assembly.presets-set-absolute-angle",exact);
+                    plate.rotation=rotated;platesDialog_->placePlate(row);
+                    if(zero)zero->click();
+                    workflowCase("assembly.zero-restores-angle",zero&&rotated!=0.&&plate.rotation==0.&&
+                                 plate.offset==offset&&plate.mirrored==flipped&&
+                                 QLineF(item->mapToScene(localCenter),center).length()<1e-8);
                     platesDialog_->grab().save(workflowOutput_+"/views/rotation-presets.png");
                     plate.rotation=rotated;platesDialog_->placePlate(row);
                     const auto rightMouse=[&](QEvent::Type type,QPoint pos,Qt::MouseButtons held){
@@ -533,6 +613,40 @@ void MainWindow::platesStep(const QString& operation){
             setUiLanguage(originalLanguage);
             workflowArtifacts_["plate_names_by_language"]=observed;
             end();return;
+        }
+        if(platesRequest_["check_edge_error_legend"].toBool()&&!workflowArtifacts_.contains("edge_error_legend")){
+            QCheckBox* errors=nullptr;
+            for(auto* box:platesDialog_->findChildren<QCheckBox*>())
+                if(box->property("plate_display")=="errors")errors=box;
+            auto* legend=platesDialog_->findChild<QWidget*>("PlateEdgeErrorLegend");
+            auto* sheet=platesDialog_->findChild<QGraphicsView*>();
+            if(errors&&legend&&sheet){
+                const bool initiallyHidden=legend->isHidden();
+                const auto camera=sheet->viewportTransform();
+                const auto viewportRect=sheet->viewport()->geometry();
+                errors->click();
+                legend->layout()->activate();
+                const auto legendRect=legend->geometry();
+                const bool visible=!legend->isHidden()&&legend->parentWidget()==sheet->viewport()&&
+                    legendRect.top()>0&&legendRect.left()>0&&sheet->viewport()->rect().contains(legendRect);
+                const bool fixed=sheet->viewportTransform()==camera&&sheet->viewport()->geometry()==viewportRect;
+                const auto image=workflowOutput_+"/views/plate-edge-error-legend.png";
+                const auto preview=sheet->viewport()->grab().toImage();
+                preview.save(image);
+                const auto ratio=preview.devicePixelRatio();
+                const QRect region((legendRect.topLeft()*ratio),(legendRect.size()*ratio));
+                const auto pixels=region.intersected(preview.rect());
+                bool red=false,blue=false;
+                for(int y=pixels.top();y<=pixels.bottom();++y)
+                    for(int x=pixels.left();x<=pixels.right();++x){
+                        const auto color=preview.pixel(x,y);
+                        red|=color==qRgb(216,57,44);
+                        blue|=color==qRgb(20,100,202);
+                    }
+                errors->click();
+                workflowCase("plates.edge-error-legend-follows-toggle",initiallyHidden&&visible&&fixed&&red&&blue&&legend->isHidden());
+                workflowArtifacts_["edge_error_legend"]=image;
+            }
         }
         if(!workflowArtifacts_.contains("plate_message_styles")){
             QJsonArray messages;for(auto* label:platesDialog_->findChildren<QLabel*>())if(label->property("studio_message_role").isValid())messages.append(QJsonObject{{"role",label->property("studio_message_role").toString()},{"text",label->text()}});

@@ -27,9 +27,11 @@ QString studioChooseDirectory(QWidget* parent,const QString& title,const QString
 QColor studioChooseColor(const QColor& initial,QWidget* parent,const QString& title,QColorDialog::ColorDialogOptions options={});
 void applyStudioToolTipPolicy();
 void applyStudioTheme();
+void selectStudioTheme(const QString& preset);
 bool confirmStudioAction(QWidget* parent,const QString& title,const QString& question);
 void applyStudioScrollbars(QAbstractScrollArea* area);
 QIcon studioIcon(const QString& key);
+void setStudioIconPixmap(QLabel* label,const QString& key,const QSize& size);
 QPushButton* studioFolderButton(const QString& label);
 QIcon studioVendorIcon(const QString& vendor);
 QIcon studioFormatIcon(const QString& format,bool importing=false);

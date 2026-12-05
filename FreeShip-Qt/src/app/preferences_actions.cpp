@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "main_window.h"
+#include "document_workspace.h"
 #include "preferences_dialog.h"
 #include "performance_dialog.h"
 #include "studio_ui.h"
@@ -69,7 +70,6 @@ void MainWindow::loadPreferences(const QString& filename){
                 action->setChecked(saved.toBool());
                 // File-provided overlay defaults apply until the first explicit choice.
                 if(key=="overlay_grid")for(auto* v:views_)v->setGridVisible(saved.toBool());
-                if(key=="overlay_hydro")for(auto* v:views_)v->setHydroVisible(saved.toBool());
             }
             if(!action->property("viewPreferenceBound").toBool()){
                 action->setProperty("viewPreferenceBound",true);
@@ -90,7 +90,8 @@ void MainWindow::updatePreferenceAppearance(){
         if(!error.isEmpty())showStatusMessage(error,StudioMessageRole::Warning);
     }
     if(languageShortcut_)languageShortcut_->setEnabled(preferences_.value("quick_language_enabled").toBool());
-    activatePreferences(preferences_);const auto colors=preferenceAppearance(preferences_);
+    activatePreferences(preferences_);selectStudioTheme(preferences_.value("theme").toString());
+    const auto colors=preferenceAppearance(preferences_);
     for(auto* view:views_)view->setGraphicPreferences(colors);
     if(stationCanvas_)stationCanvas_->setGraphicPreferences(colors);
     if(studioBar_)studioBar_->setIconSize(preferences_.value("tool_icon_size").toInt(20));
@@ -221,6 +222,14 @@ void MainWindow::preferencesFinished(const QString& error){
     }
     preferences_=pendingPreferences_;storedPreferences_=preferences_;
     session_.setPreferences(nativePreferenceOptions(preferences_),preferences_.value("directories").toObject()["temporary"].toString());
-    updatePreferenceAppearance();updateState();showStatusMessage(uiText("偏好设置已保存。"));
+    updatePreferenceAppearance();
+    if(workspace_)for(auto* document:workspace_->documents()){
+        if(document==this||!document->preferencesStore_||document->preferencesPending_||
+           document->preferencesStore_->filename()!=preferencesStore_->filename())continue;
+        document->preferences_=preferences_;
+        document->session_.setPreferences(nativePreferenceOptions(preferences_),preferences_.value("directories").toObject()["temporary"].toString());
+        document->updatePreferenceAppearance();
+    }
+    updateState();showStatusMessage(uiText("偏好设置已保存。"));
     if(preferencesDialog_)preferencesDialog_->saved();
 }
