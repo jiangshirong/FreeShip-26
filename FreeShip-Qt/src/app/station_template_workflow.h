@@ -64,12 +64,11 @@ inline void selectComparisonFile(QDialog* dialog,const QStringList& paths){
 inline QJsonObject observeModelComparison(QDialog* dialog,const QString& folder,const QJsonObject& cmd){
     if(!dialog)throw std::runtime_error("File menu did not open model comparison");
     const auto close=qScopeGuard([&]{dialog->close();});
-    auto* tabs=dialog->findChild<QTabWidget*>("ModelComparisonTabs");
     auto* chips=dialog->findChild<QWidget*>("ComparisonSourceChips");
     auto* table=dialog->findChild<QTableWidget*>("ComparisonParameters");
     auto* browse=dialog->findChild<QPushButton*>("ComparisonBrowse");
     auto* mode=dialog->findChild<QComboBox*>("ComparisonMode");
-    if(!browse || browse->isHidden() || !tabs || tabs->currentIndex()!=0 || !chips || !table || !mode ||
+    if(!browse || browse->isHidden() || !dialog->findChild<QWidget*>("ModelComparisonParameters") || !chips || !table || !mode ||
        dialog->findChild<QComboBox*>("ComparisonSource"))throw std::runtime_error("Missing primary comparison page");
     auto wait=[&](auto done){
         QElapsedTimer timer;timer.start();
@@ -134,26 +133,9 @@ inline QJsonObject observeModelComparison(QDialog* dialog,const QString& folder,
         {"mode_names",modeNames},
         {"models",modelRows},{"chips",modelChips},{"headers",headers},{"solve_states",solveStates},
         {"solve_heading",table->horizontalHeaderItem(0)->text()},
-        {"no_status_below_table",progress&&progress->isHidden()&&progress->text().isEmpty()}};
-    if(cmd.contains("station_index")){
-        tabs->setCurrentIndex(1);
-        auto* stations=dialog->findChild<QComboBox*>("ComparisonStation");
-        stations->setCurrentIndex(stations->findData(cmd["station_index"].toInt()));
-        auto* canvas=dialog->findChild<QWidget*>("ComparisonCanvas");
-        wait([&]{return canvas->property("ready").toBool();});
-        result["section_mm"]=canvas->property("maximumMm").toDouble();
-        if(cmd["exercise_chips"].toBool()){
-            QJsonArray deviations;
-            for(auto* chip:modelButtons)if(!chip->isHidden()){
-                chip->click();
-                wait([&]{return canvas->property("ready").toBool();});
-                deviations.append(canvas->property("maximumMm").toDouble());
-            }
-            result["chip_section_deviations"]=deviations;
-        }
-    }
+        {"no_status_below_table",progress&&progress->isHidden()&&progress->text().isEmpty()},
+        {"parameters_only",!dialog->findChild<QTabWidget*>()&&!dialog->findChild<QWidget*>("ComparisonCanvas")}};
     if(cmd["exercise_chips"].toBool()){
-        tabs->setCurrentIndex(0);
         const auto first=std::find_if(modelButtons.cbegin(),modelButtons.cend(),[](const auto* button){return !button->isHidden();});
         if(first==modelButtons.cend())throw std::runtime_error("No reference block to remove");
         auto* chip=*first;
@@ -175,6 +157,48 @@ inline QJsonObject observeModelComparison(QDialog* dialog,const QString& folder,
         wait([&]{return table->property("ready").toBool();});
         result["rows_after_removal"]=table->rowCount();
     }
+    if(cmd["parameter_layout"].toBool()){
+        const auto bounds=[dialog](const QWidget* widget){
+            const auto pos=widget->mapTo(dialog,QPoint{});
+            return QJsonArray{pos.x(),pos.y(),widget->width(),widget->height()};
+        };
+        auto* buttons=dynamic_cast<StudioOptionButtons*>(mode);
+        auto* calculate=dialog->findChild<QPushButton*>("ComparisonCalculate");
+        if(!buttons || !calculate)throw std::runtime_error("Missing comparison mode controls");
+        const auto fields={"Density","Draft","Trim","Mass","LCG","TCG","KG"};
+        const auto settle=[] {
+            QEventLoop turn;
+            QTimer::singleShot(230,&turn,&QEventLoop::quit);
+            turn.exec();
+        };
+        const auto record=[&]{
+            QJsonObject inputs;
+            for(const auto* name:fields){
+                const auto* input=dialog->findChild<QDoubleSpinBox*>(QStringLiteral("Comparison")+name);
+                if(!input)throw std::runtime_error("Missing comparison input");
+                if(input->isVisible())inputs[name]=QJsonObject{{"bounds",bounds(input)},{"value",input->value()}};
+            }
+            return QJsonObject{{"dialog",bounds(dialog)},{"table",bounds(table)},
+                {"mode",bounds(mode)},{"calculate",bounds(calculate)},{"inputs",inputs},
+                {"horizontal_scroll",table->horizontalScrollBar()->value()}};
+        };
+        QJsonArray layouts;
+        for(const int width:{880,620}){
+            dialog->resize(width,650);
+            settle();
+            table->horizontalScrollBar()->setValue(table->horizontalScrollBar()->maximum()/2);
+            QJsonArray modes;
+            for(const int index:{0,1,0}){
+                buttons->option(index)->click();
+                settle();
+                if(mode->currentIndex()!=index)throw std::runtime_error("Comparison mode button did not switch");
+                modes.append(record());
+                if(modes.size()<=2)dialog->grab().save(folder+QStringLiteral("/parameters-%1-%2.png").arg(width).arg(index));
+            }
+            layouts.append(QJsonObject{{"requested_width",width},{"modes",modes}});
+        }
+        result["parameter_layout"]=layouts;
+    }
     return result;
 }
 
@@ -189,8 +213,8 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
     launch->click();
     auto* dialog=editor.findChild<QDialog*>("StationComparison");
     if(!dialog)throw std::runtime_error("Station comparison did not open");
-    if(auto* browse=dialog->findChild<QPushButton*>("ComparisonBrowse");browse&&!browse->isHidden())
-        throw std::runtime_error("Unexpected model file picker in section comparison");
+    auto* browse=dialog->findChild<QPushButton*>("ComparisonBrowse");
+    if(!browse||!browse->isHidden())throw std::runtime_error("Model picker must be hidden in curve mode");
     const auto close=qScopeGuard([&]{dialog->close();editor.close();});
     auto* stations=dialog->findChild<QTableWidget*>("ComparisonStation");
     auto* referenceStations=dialog->findChild<QTableWidget*>("ComparisonReferenceStation");
@@ -212,9 +236,30 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
         }
     };
     wait([&]{return stations->isEnabled();});
-    if(cmd.contains("reference_tab")){
-        if(!modelSource->isEnabled()||sources->count()!=1)throw std::runtime_error("Expected open reference tab");
+    const auto viewBounds=[&]{
+        QJsonArray result;
+        for(const QWidget* widget:{static_cast<QWidget*>(stations),static_cast<QWidget*>(referenceStations),canvas}){
+            const auto origin=widget->mapTo(dialog,QPoint());
+            result.append(QJsonArray{origin.x(),origin.y(),widget->width(),widget->height()});
+        }
+        return result;
+    };
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    const auto initialLayout=viewBounds();
+    if(cmd.contains("reference_tab")||cmd.contains("reference_fbm")){
+        if(!modelSource->isEnabled())throw std::runtime_error("Reference model mode unavailable");
+        if(cmd.contains("reference_tab")&&sources->count()!=1)throw std::runtime_error("Expected open reference tab");
         modelSource->click();
+        if(!browse->isEnabled()||browse->isHidden())throw std::runtime_error("Reference model picker unavailable");
+        if(cmd.contains("reference_fbm"))selectComparisonFile(dialog,{cmd["reference_fbm"].toString()});
+        if(cmd["expect_no_reference_stations"].toBool()){
+            const auto* status=dialog->findChild<QLabel*>("ComparisonStatus");
+            if(!status)throw std::runtime_error("Reference station status unavailable");
+            wait([&]{return status->text()==uiText("参考船模没有横剖站。");});
+            return {{"reference_rows",referenceStations->rowCount()},
+                    {"contours_drawn",canvas->property("referenceContourCount").toInt()>0},
+                    {"status",status->text()}};
+        }
     }
     const auto rowById=[](QTableWidget& table,int id){
         for(int i=0;i<table.rowCount();++i)if(table.item(i,0)->data(Qt::UserRole).toInt()==id)return i;
@@ -270,6 +315,7 @@ inline QJsonObject observeStationComparison(SectionDialog& editor,const QString&
     QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     evidence["hull_table"]=tableEvidence(stations);
     evidence["reference_table"]=tableEvidence(referenceStations);
+    evidence["source_layouts"]=QJsonArray{initialLayout,viewBounds()};
     canvas->grab();
     evidence["legend"]=QJsonArray::fromStringList(canvas->property("legendLabels").toStringList());
     evidence["available_stations"]=visibleStations;
@@ -377,6 +423,34 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
     if(cmd["measure_station_shell"].toBool())dialog->setProperty("measure_station_shell",true);
     dialog->findChild<QComboBox*>("FrameContourType")->setCurrentIndex(cmd.contains("kit")?2:cmd["thickness"].toDouble()>0?1:0);
     QJsonObject evidence;
+    if(cmd["exercise_mode_layout"].toBool()){
+        auto* mode=dynamic_cast<StudioOptionButtons*>(dialog->findChild<QComboBox*>("FrameContourType"));
+        auto* pages=dialog->findChild<QWidget*>("FrameStationPages");
+        auto* preview=dialog->findChild<QWidget*>("StationTemplatePreview");
+        auto* layer=dialog->findChild<QComboBox*>("FrameLayer");
+        if(!mode||!pages||!preview||!layer)throw std::runtime_error("Station export layout controls unavailable");
+        const auto bounds=[dialog](const QWidget* widget){
+            const auto point=widget->mapTo(dialog,QPoint());
+            return QJsonArray{point.x(),point.y(),widget->width(),widget->height()};
+        };
+        const int initial=mode->currentIndex();
+        const auto initialSize=dialog->size();
+        QJsonArray widths;
+        for(const int width:{790,680}){
+            dialog->resize(width,530);
+            QJsonArray layouts;
+            for(const int index:{0,1,2,0}){
+                mode->option(index)->click();
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                layouts.append(QJsonArray{bounds(layer),bounds(pages),bounds(preview)});
+                if(index==2)dialog->grab().save(folder+QStringLiteral("/station-mode-%1.png").arg(width));
+            }
+            widths.append(layouts);
+        }
+        mode->option(initial)->click();
+        dialog->resize(initialSize);
+        evidence["mode_layouts"]=widths;
+    }
     auto* list=dialog->findChild<QTableWidget*>("FrameStations");
     if(!list)throw std::runtime_error("Missing section station table");
     evidence["unit_selector_absent"]=!dialog->findChild<QComboBox*>("FrameStationLengthUnit");

@@ -114,12 +114,14 @@ protected:
     bool event(QEvent* event) override {
         if(event->type()==QEvent::ShortcutOverride||event->type()==QEvent::KeyPress){
             const auto* key=static_cast<QKeyEvent*>(event);
-            if(key->modifiers()==Qt::NoModifier&&key->key()>=Qt::Key_1&&key->key()<=Qt::Key_6){
+            const int row=key->key()-Qt::Key_1;
+            const auto entries=actions();
+            if(key->modifiers()==Qt::NoModifier&&row>=0&&row<entries.size()){
                 // The popup owns these keys while open. Let its view update the
                 // mode without activating a menu action that could close it.
                 if(event->type()==QEvent::KeyPress&&!key->isAutoRepeat()&&
                    view_.chooseSelectionModeByKey(key->key()))
-                    setActiveAction(actions().at(key->key()-Qt::Key_1));
+                    setActiveAction(entries.at(row));
                 event->accept();
                 return true;
             }
@@ -3615,11 +3617,11 @@ void HullView::setSelectionKind(HullEntity kind) {
 HullEntity HullView::selectionKind() const{return state_->kind;}
 HullEntity HullView::preferredSelectionKind() const{return state_->selectionPreference;}
 bool HullView::canChooseSelectionMode()const{
-    return selectionModeButton_&&state_->snapshot&&state_->gesture==State::Gesture::None&&
-        !state_->precise&&!state_->pointPlacement&&!state_->flowPlacement&&state_->backgroundMode==BackgroundMode::None;
+    return selectionModeButton_&&selectionModeButton_->isEnabled()&&state_->snapshot&&state_->gesture==State::Gesture::None&&
+        !state_->precise&&(!state_->pointPlacement||state_->stationX)&&!state_->flowPlacement&&state_->backgroundMode==BackgroundMode::None;
 }
 bool HullView::chooseSelectionMode(HullEntity kind){
-    if(!canChooseSelectionMode())return false;
+    if(!canChooseSelectionMode()||(state_->stationX&&kind!=HullEntity::Point&&kind!=HullEntity::Edge))return false;
     state_->defaultFacePick=false;
     state_->selectionPreference=kind;
     if(kind==HullEntity::Flowline&&state_->fillVisible)
@@ -3810,7 +3812,15 @@ void HullView::installSelectionModeButton(const std::function<QIcon(const QStrin
             if(onEntitySelectionChanged)onEntitySelectionChanged(HullEntity::Edge,state_->entities);
         });
     }
-    auto* button=selectionModeButton_=canvasModeButton(this,"HullSelectionMode");
+    auto* button=createSelectionModeButton(this,icon,false);
+    positionDisplayModeButton();
+    button->show();
+}
+QToolButton* HullView::installStationSelectionModeButton(QWidget* parent,const std::function<QIcon(const QString&)>& icon){
+    return createSelectionModeButton(parent,icon,true);
+}
+QToolButton* HullView::createSelectionModeButton(QWidget* parent,const std::function<QIcon(const QString&)>& icon,bool station){
+    auto* button=selectionModeButton_=canvasModeButton(parent,station?"StationEditorSelectionMode":"HullSelectionMode");
     auto* menu=new SelectionModeMenu(*this,button);
     menu->setObjectName("HullSelectionModeMenu");
     menu->setProperty("studio_menu_keycaps",true);
@@ -3818,7 +3828,9 @@ void HullView::installSelectionModeButton(const std::function<QIcon(const QStrin
     auto* group=new QActionGroup(menu);
     int number=1;
     for(const auto& entry:selectionModes){
+        if(station&&number>2)break;
         auto* item=menu->addAction(icon(QLatin1String(entry.icon)),uiText(entry.text));
+        if(station)item->setObjectName(entry.kind==HullEntity::Point?"StationEditorSelectPoint":"StationEditorSelectEdge");
         item->setCheckable(true);
         item->setProperty("viewport_selection_mode",int(entry.kind));
         item->setShortcut(QKeySequence(Qt::Key_0+number));
@@ -3835,17 +3847,17 @@ void HullView::installSelectionModeButton(const std::function<QIcon(const QStrin
         });
     }
     connect(menu,&QMenu::aboutToShow,this,[this,menu]{
-        menu->setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
+        menu->setAttribute(Qt::WA_DontShowOnScreen,
+            testAttribute(Qt::WA_DontShowOnScreen)||window()->testAttribute(Qt::WA_DontShowOnScreen));
         refreshSelectionModeButton();
     });
     bindUiRefresh(button,[this]{refreshSelectionModeButton();});
     refreshSelectionModeButton();
-    positionDisplayModeButton();
-    button->show();
+    return button;
 }
 void HullView::refreshSelectionModeButton(){
     if(!selectionModeButton_)return;
-    selectionModeButton_->setEnabled(bool(state_->snapshot));
+    if(selectionModeButton_->parentWidget()==this)selectionModeButton_->setEnabled(bool(state_->snapshot));
     selectionModeButton_->setProperty("selection_mode",int(state_->kind));
     for(auto* item:selectionModeButton_->menu()->actions()){
         const bool active=item->property("viewport_selection_mode").toInt()==int(state_->kind);

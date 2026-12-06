@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileInfo>
 #include <QInputMethodEvent>
 #include <QLineEdit>
 #include <QKeyEvent>
@@ -86,6 +87,7 @@ bool workflowAxisInk(HullView* view,fs::EntityId id,int axis){
 void MainWindow::verifyEditing(const QString& model, const QString& output) {
     editingWorkflow_ = true;
     if(qApp->arguments().contains("--verify-point-transform"))workflowStage_=90;
+    else if(QFileInfo(model).completeBaseName().startsWith("point-popup-"))workflowStage_=200;
     verifyWorkflow(model, output);
 }
 
@@ -200,6 +202,144 @@ void MainWindow::editingStep(const QString& method) {
             if(!session_.busy())throw std::runtime_error("Transform handle did not submit");
         };
         switch (workflowStage_++) {
+        case 200: {
+            if(method!="load")throw std::runtime_error("Expected a private hull for the coordinate edit");
+            setAttribute(Qt::WA_DontShowOnScreen);
+            show();
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            auto* view=views_[3];
+            view->setControlNetVisible(true);
+            view->setSelectionKind(HullEntity::Point);
+            view->finishPresentation();
+            QApplication::setActiveWindow(this);
+            view->setFocus();
+            const auto point=std::find_if(model->points.cbegin(),model->points.cend(),[view](const auto& p){
+                const auto at=view->projectControlPoint(p.id);
+                return p.batchMovable&&!p.locked&&view->rect().contains(at.toPoint())&&view->entityAt(at)==p.id;
+            });
+            if(point==model->points.cend())throw std::runtime_error("No pickable point for the coordinate edit");
+            const auto click=[view](QPointF at){
+                workflowPointMouse(view,QEvent::MouseButtonPress,at);
+                workflowPointMouse(view,QEvent::MouseButtonRelease,at);
+            };
+            click(view->projectControlPoint(point->id));
+            if(!pointPopup_||!pointPopup_->isVisible()||pointPopup_->pointId()!=point->id)
+                throw std::runtime_error("The selected point did not open its editor");
+            auto* host=pointPopup_->parentWidget();
+            const int bottom=host->rect().bottom()-8;
+            const int availableTop=bottom-pointPopup_->height()+1;
+            // Leave two pixels between the popup and the handle exclusion area.
+            const QPoint target(view->rect().center().x(),view->mapFrom(host,QPoint(0,availableTop-86)).y());
+            selectPoints({});
+            view->panBy(QPointF(target)-view->projectControlPoint(point->id));
+            click(view->projectControlPoint(point->id));
+            if(!pointPopup_->isVisible()||pointPopup_->pointId()!=point->id)
+                throw std::runtime_error("Could not select the same point after panning");
+            QDoubleSpinBox* field=nullptr;
+            for(auto* candidate:pointPopup_->findChildren<QDoubleSpinBox*>())
+                if(candidate->isVisible()&&candidate->property("point_popup_axis").toInt()==2)field=candidate;
+            auto* text=field?field->findChild<QLineEdit*>():nullptr;
+            if(!text||field->isReadOnly())throw std::runtime_error("The Z editor is unavailable");
+            const auto position=point->position;
+            const double zStep=.001;
+            const auto slope=(view->project({position.x,position.y,position.z+zStep}).y()-view->project(position).y())/zStep;
+            if(std::abs(slope)<.01)throw std::runtime_error("Z does not move the tested view vertically");
+            const auto display=modelingLengthUnit(model->units);
+            const auto requested=field->locale().toString(display.display(position.z+5./slope),'f',field->decimals());
+            text->setFocus();
+            QKeyEvent select(QEvent::KeyPress,Qt::Key_A,Qt::ControlModifier);
+            QApplication::sendEvent(text,&select);
+            QEventLoop settle;
+            QTimer::singleShot(120,&settle,&QEventLoop::quit);
+            settle.exec(QEventLoop::ExcludeUserInputEvents);
+            const auto anchor=pointPopup_->property("anchor").toPoint();
+            const auto box=pointPopup_->geometry();
+            const auto clickLocation=field->mapTo(host,field->rect().center());
+            workflowArtifacts_["point_popup_before"]=QJsonObject{{"id",double(point->id)},{"axis","Z"},
+                {"original_z",position.z},{"typed",requested},{"suffix",field->suffix()},{"view","perspective"},
+                {"revision",double(model->revision)},{"anchor",QJsonArray{anchor.x(),anchor.y()}},
+                {"box",QJsonArray{box.x(),box.y(),box.width(),box.height()}},
+                {"field_center",QJsonArray{clickLocation.x(),clickLocation.y()}}};
+            const auto screenshot=workflowOutput_+"/views/before.png";
+            if(host->grab().save(screenshot))workflowArtifacts_["point_popup_before_image"]=screenshot;
+            for(QChar ch:requested){
+                QKeyEvent typing(QEvent::KeyPress,ch.unicode(),Qt::NoModifier,QString(ch));
+                QApplication::sendEvent(text,&typing);
+            }
+            workflowCase("typed-valid-value-into-z-field",field->hasAcceptableInput()&&text->text().contains(requested));
+            const auto action=QFileInfo(qApp->arguments().value(2)).completeBaseName();
+            if(action!="point-popup-repro"){
+                QTimer::singleShot(420,this,[this,action,field,text,id=point->id,revision=model->revision,anchor,box]{
+                    if(workflowFinished_||workflowStage_!=201)return;
+                    const auto snapshot=session_.model();
+                    const bool paused=pointPopup_->isVisible()&&text->hasFocus()&&!session_.busy()&&
+                        snapshot->revision==revision&&pointPopup_->pointId()==id&&
+                        pointPopup_->property("anchor").toPoint()==anchor&&pointPopup_->geometry().topLeft()==box.topLeft();
+                    workflowCase("pause-keeps-the-draft-without-moving-the-point-or-editor",paused);
+                    if(action=="point-popup-escape"){
+                        QKeyEvent escape(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                        QApplication::sendEvent(text,&escape);
+                        QTimer::singleShot(300,this,[this,revision]{
+                            workflowCase("escape-discards-the-uncommitted-coordinate",!session_.busy()&&
+                                session_.model()->revision==revision&&!pointPopup_->isVisible());
+                            finishWorkflow();
+                        });
+                    }else if(action=="point-popup-blur"){
+                        for(auto* other:pointPopup_->findChildren<QDoubleSpinBox*>())
+                            if(other!=field&&other->isVisible()){other->setFocus();break;}
+                    }else{
+                        QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                        QApplication::sendEvent(text,&enter);
+                    }
+                });
+            }
+            QTimer::singleShot(8000,this,[this]{if(workflowStage_==201)finishWorkflow("The typed coordinate was not applied");});
+            break;
+        }
+        case 201: {
+            const auto start=workflowArtifacts_["point_popup_before"].toObject();
+            const auto id=fs::EntityId(start["id"].toDouble());
+            const auto* point=model->point(id);
+            if(!point||!pointPopup_||!pointPopup_->isVisible()||pointPopup_->pointId()!=id)
+                throw std::runtime_error("The same editor was not visible after the typed edit");
+            const auto originalAnchor=start["anchor"].toArray();
+            const auto originalBox=start["box"].toArray();
+            const auto originalField=start["field_center"].toArray();
+            const auto anchor=pointPopup_->property("anchor").toPoint();
+            const auto box=pointPopup_->geometry();
+            const QPoint click(originalField[0].toInt(),originalField[1].toInt());
+            const double anchorTravel=QLineF(QPointF(originalAnchor[0].toInt(),originalAnchor[1].toInt()),anchor).length();
+            const double popupTravel=QLineF(QPointF(originalBox[0].toInt(),originalBox[1].toInt()),box.topLeft()).length();
+            const bool applied=model->revision>start["revision"].toDouble()&&point->position.z!=start["original_z"].toDouble();
+            const auto placement=[](const QRect& frame,const QPoint& point)->QString{
+                if(frame.bottom()<point.y())return "above";
+                if(frame.top()>point.y())return "below";
+                if(frame.right()<point.x())return "left";
+                if(frame.left()>point.x())return "right";
+                return "overlapping";
+            };
+            const QRect previous(originalBox[0].toInt(),originalBox[1].toInt(),originalBox[2].toInt(),originalBox[3].toInt());
+            const auto previousSide=placement(previous,{originalAnchor[0].toInt(),originalAnchor[1].toInt()});
+            const auto currentSide=placement(box,anchor);
+            workflowArtifacts_["point_popup_after"]=QJsonObject{{"operation",method},{"revision",double(model->revision)},
+                {"applied",applied},{"z",point->position.z},{"anchor",QJsonArray{anchor.x(),anchor.y()}},
+                {"box",QJsonArray{box.x(),box.y(),box.width(),box.height()}},{"anchor_travel",anchorTravel},
+                {"popup_travel",popupTravel},{"previous_side",previousSide},{"current_side",currentSide},
+                {"original_field_point_outside_popup",!box.contains(click)}};
+            const auto screenshot=workflowOutput_+"/views/after.png";
+            if(pointPopup_->parentWidget()->grab().save(screenshot))workflowArtifacts_["point_popup_after_image"]=screenshot;
+            workflowCase("coordinate-saved-via-production-editor",applied);
+            if(QFileInfo(qApp->arguments().value(2)).completeBaseName()=="point-popup-repro")
+                workflowCase("popup-jumps-while-the-point-moves-only-a-few-pixels",
+                             applied&&previousSide!=currentSide&&anchorTravel>0&&anchorTravel<20&&popupTravel>100&&!box.contains(click));
+            else
+                workflowCase("committed-coordinate-keeps-the-editor-in-place",
+                             applied&&anchorTravel>0&&anchorTravel<20&&popupTravel<=16&&box.contains(click)&&
+                             model->revision==start["revision"].toDouble()+1&&
+                             pointPopup_->isAncestorOf(QApplication::focusWidget()));
+            finishWorkflow();
+            break;
+        }
         case 90: {
             if(method!="load")throw std::runtime_error("Expected a private hull");
             editingOriginal_=model;workflowOriginalDigest_=bytes(session_.scenePath());

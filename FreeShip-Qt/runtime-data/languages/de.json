@@ -73,7 +73,6 @@
     "「需裁剪」多一步裁纸，对打印机的要求较低。": "Mit Zuschnitt kommt ein Schnitt hinzu. Dafür eignet sich auch ein Drucker mit Seitenrändern.",
     "在 60° 横倾范围内未找到横向平衡。": "Bis 60° Krängung wurde kein Quergleichgewicht gefunden.",
     "比较船模": "Schiffsmodelle vergleichen",
-    "船模参数": "Schiffsdaten",
     "差值（当前 − 参考）": "Differenz (aktuell − Referenz)",
     "总质量": "Gesamtmasse",
     "排水质量": "Verdrängungsmasse",
@@ -5157,6 +5156,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "Der Flutungswinkel ist höchstens so groß wie der Gleichgewichtswinkel bei Böen. Es gibt kein Intervall zur Integration des aufrichtenden Hebelarms.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "Der gültige Bereich der GZ-Kurve deckt das Integrationsintervall des Wetterkriteriums nicht ab.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "Der Integrationsendpunkt folgt den veröffentlichten Regeln des Russian Register von 2016. Die gewählte historische Ausgabe wurde noch nicht überprüft.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Der Flutungswinkel wurde nicht überprüft. Die vorläufige Berechnung setzt voraus, dass vor dem angegebenen Endpunkt keine Flutung eintritt. Die gewählte historische Ausgabe wurde noch nicht überprüft."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Der Flutungswinkel wurde nicht überprüft. Die vorläufige Berechnung setzt voraus, dass vor dem angegebenen Endpunkt keine Flutung eintritt. Die gewählte historische Ausgabe wurde noch nicht überprüft.",
+    "正在读取船模…": "Rumpfmodell wird geladen…",
+    "请选择参考船模。": "Wählen Sie einen Referenzrumpf.",
+    "参考船模没有横剖站。": "Der Referenzrumpf hat keine Spantstationen.",
+    "全部船模": "Alle Rumpfmodelle"
   }
 }

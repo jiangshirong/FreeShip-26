@@ -2,6 +2,8 @@
 #include "station_template_dialog.h"
 #include "length_presentation.h"
 #include "modeling_length_unit.h"
+#include "studio_reserved_space.h"
+#include <QStackedWidget>
 #include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
@@ -390,23 +392,33 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     layer_=new QComboBox;layer_->setObjectName("FrameLayer");addUiItem(layer_,"参与剖切的图层",-1);
     for(int i=0;i<model_->layers.size();++i) layer_->addItem(model_->layers[i].name,i);
     settings->addWidget(layer_,1);
-    auto* thicknessLabel=new QLabel(uiText("外板厚度 (mm)"));settings->addWidget(thicknessLabel);
+    auto* templateSettings=new QWidget;
+    templateSettings->setObjectName("FrameTemplateSettings");
+    auto* options=new QHBoxLayout(templateSettings);
+    options->setContentsMargins(0,0,0,0);
+    root->addWidget(templateSettings);
+    auto* thicknessLabel=new QLabel(uiText("外板厚度 (mm)"));options->addWidget(thicknessLabel);
     thickness_=new QDoubleSpinBox;thickness_->setObjectName("FrameThickness");
     thickness_->setRange(.01,1000);thickness_->setDecimals(2);thickness_->setValue(6);thickness_->setKeyboardTracking(false);
-    settings->addWidget(thickness_);cap_=new QCheckBox(uiText("舷顶直线封合"));cap_->setObjectName("FrameCap");
-    settings->addWidget(cap_);
+    options->addWidget(thickness_);cap_=new QCheckBox(uiText("舷顶直线封合"));cap_->setObjectName("FrameCap");
+    options->addWidget(cap_);
     kitSettings_=new QWidget;
     auto* kit=new QHBoxLayout(kitSettings_);
     kit->setContentsMargins(0,0,0,0);
-    root->addWidget(kitSettings_);
+    options->addWidget(kitSettings_);
     kit->addWidget(new QLabel(uiText("模架板厚 (mm)")));
     stock_=new QDoubleSpinBox;
     stock_->setObjectName("KitStock");
     stock_->setRange(.01,1000);stock_->setDecimals(2);stock_->setValue(9);
     stock_->setKeyboardTracking(false);
     kit->addWidget(stock_);
-    kit->addStretch();
+    options->addStretch();
+    retainStudioSpace(*templateSettings);
+    retainStudioSpace(*kitSettings_);
     auto* middle=new QHBoxLayout;root->addLayout(middle,1);
+    auto* stationPages=new QStackedWidget;
+    stationPages->setObjectName("FrameStationPages");
+    middle->addWidget(stationPages);
     stations_=new QTableWidget(0,3);stations_->setObjectName("FrameStations");
     stations_->setSelectionBehavior(QAbstractItemView::SelectRows);
     stations_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -414,7 +426,7 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     stations_->setItemDelegateForColumn(2,new SolveStatusDelegate(stations_));
     stations_->verticalHeader()->hide();
     bindUiRefresh(stations_,[this]{refreshLengthUnit();});
-    applyStudioScrollbars(stations_);middle->addWidget(stations_);
+    applyStudioScrollbars(stations_);stationPages->addWidget(stations_);
     int first=-1;
     QList<const fs::Section*> modelStations;
     for(const auto& s:model_->sections) if(s.kind==1) {
@@ -444,15 +456,6 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     const int indicator=stationStyle->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&stationCell,stations_).width();
     stations_->setProperty("studio_first_column_control_width",
                            indicator+2*stationStyle->pixelMetric(QStyle::PM_FocusFrameHMargin,&stationCell,stations_)+2);
-    const auto fitStations=[this]{
-        const auto* bar=stations_->verticalScrollBar();
-        const int scrollbarWidth=bar->maximum()>0?bar->sizeHint().width():0;
-        const int contents=stations_->horizontalHeader()->length()+scrollbarWidth+2*stations_->frameWidth()+4;
-        stations_->setFixedWidth(qMin(245,contents));
-    };
-    fitStations();
-    connect(stations_->horizontalHeader(),&QHeaderView::sectionResized,this,fitStations);
-    connect(stations_->verticalScrollBar(),&QScrollBar::rangeChanged,this,fitStations);
     configureStudioDataTable(stations_,true);
     stations_->setCurrentCell(first,0);
     std::stable_sort(modelStations.begin(),modelStations.end(),[](const auto* a,const auto* b){
@@ -464,16 +467,20 @@ StationTemplateDialog::StationTemplateDialog(std::shared_ptr<const fs::ModelSnap
     mould_.nextOrder=kit_.nextOrder;
     createStationTable(mould_,QStringLiteral("Mould"),mouldStations);
     createStationTable(kit_,QStringLiteral("Kit"),modelStations);
-    middle->addWidget(mould_.panel);
-    middle->addWidget(kit_.panel);
-    auto updateType=[this,thicknessLabel]{
+    stationPages->addWidget(mould_.panel);
+    stationPages->addWidget(kit_.panel);
+    const auto fitStationPages=[this,stationPages]{
+        const auto metrics=stations_->fontMetrics();
+        const int width=qMax(200,metrics.horizontalAdvance(QStringLiteral("−8888888.888"))
+                             +metrics.horizontalAdvance(uiText("状态"))+100);
+        stationPages->setFixedWidth(width);
+    };
+    fitStationPages();bindUiRefresh(stationPages,fitStationPages);
+    auto updateType=[this,stationPages,templateSettings]{
         const int mode=type_->currentIndex();
-        const bool kit=mode==2;
-        stations_->setVisible(mode==0);
-        mould_.panel->setVisible(mode==1);
-        kit_.panel->setVisible(kit);
-        kitSettings_->setVisible(kit);
-        thicknessLabel->setVisible(mode!=0);thickness_->setVisible(mode!=0);cap_->setVisible(mode!=0);
+        stationPages->setCurrentIndex(mode);
+        kitSettings_->setVisible(mode==2);
+        templateSettings->setVisible(mode!=0);
     };
     updateType();
     preview_=new StationPreview;preview_->setObjectName("StationTemplatePreview");preview_->setMinimumSize(180,150);middle->addWidget(preview_,1);
@@ -549,14 +556,6 @@ void StationTemplateDialog::createStationTable(StationTable& table,const QString
     table.add->setObjectName(name+QStringLiteral("AddStation"));
     applyStudioScrollbars(rows);
     configureStudioDataTable(rows);
-    auto* header=rows->horizontalHeader();
-    const auto fitPanel=[panel=table.panel,rows,header]{
-        const int scrollbar=rows->verticalScrollBar()->maximum()>0?rows->verticalScrollBar()->sizeHint().width():0;
-        const int width=std::clamp(header->length()+2*rows->frameWidth()+scrollbar,100,310);
-        if(panel->width()!=width)panel->setFixedWidth(width);
-    };
-    connect(header,&QHeaderView::sectionResized,table.panel,fitPanel);
-    connect(rows->verticalScrollBar(),&QScrollBar::rangeChanged,table.panel,fitPanel);
     layout->addWidget(rows,1);
     const double unit=model_->units=="imperial"?304.8:1000.;
     for(const auto* station:stations)

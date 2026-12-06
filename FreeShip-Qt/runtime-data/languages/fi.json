@@ -116,7 +116,6 @@
     "至少需要两个站位。可用表头的加号添加站位。": "Tarvitaan vähintään kaksi kaariasemaa. Lisää asemia taulukon otsikkorivin pluspainikkeella.",
     "在 60° 横倾范围内未找到横向平衡。": "Poikittaistasapainoa ei löytynyt 60°:n kallistuskulman alueelta.",
     "比较船模": "Vertaa runkomalleja",
-    "船模参数": "Rungon päätiedot",
     "差值（当前 − 参考）": "Erotus (nykyinen − vertailumalli)",
     "总质量": "Kokonaismassa",
     "排水质量": "Uppouman massa",
@@ -5155,6 +5154,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "Vuotokulma on enintään puuskan tasapainokulman suuruinen. Oikaisuvarrelle ei jää integrointiväliä.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "GZ-käyrän kelvollinen alue ei kata sääkriteerin integrointiväliä.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "Integroinnin päätepiste perustuu Venäjän merirekisterin vuonna 2016 julkaisemiin sääntöihin. Valittua aiempaa painosta ei ole vielä vahvistettu.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Vuotokulmaa ei ole vahvistettu. Alustava laskenta olettaa, ettei vuotoa ala ennen ilmoitettua päätepistettä. Valittua aiempaa painosta ei ole vielä vahvistettu."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Vuotokulmaa ei ole vahvistettu. Alustava laskenta olettaa, ettei vuotoa ala ennen ilmoitettua päätepistettä. Valittua aiempaa painosta ei ole vielä vahvistettu.",
+    "正在读取船模…": "Runkomallia ladataan…",
+    "请选择参考船模。": "Valitse vertailurunkomalli.",
+    "参考船模没有横剖站。": "Vertailumallissa ei ole poikittaisia kaariasemia.",
+    "全部船模": "Kaikki runkomallit"
   }
 }

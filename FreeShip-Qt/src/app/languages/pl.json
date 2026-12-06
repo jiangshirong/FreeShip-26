@@ -116,7 +116,6 @@
     "至少需要两个站位。可用表头的加号添加站位。": "Wymagane są co najmniej dwa przekroje wręgowe. Aby je dodać, użyj przycisku z plusem w nagłówku tabeli.",
     "在 60° 横倾范围内未找到横向平衡。": "Nie znaleziono równowagi poprzecznej w zakresie przechyłu do 60°.",
     "比较船模": "Porównaj modele kadłuba",
-    "船模参数": "Parametry kadłuba",
     "差值（当前 − 参考）": "Różnica (bieżący − referencyjny)",
     "总质量": "Masa całkowita",
     "排水质量": "Wyporność masowa",
@@ -5155,6 +5154,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "Kąt zalewania nie przekracza kąta równowagi podczas podmuchu. Brak przedziału całkowania ramienia prostującego.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "Prawidłowy zakres krzywej GZ nie pokrywa przedziału całkowania kryterium pogodowego.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "Koniec całkowania oparto na opublikowanych przepisach Rosyjskiego Rejestru Morskiego z 2016 r. Wybrane wydanie historyczne nie zostało zweryfikowane.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Kąt zalewania nie został zweryfikowany. Obliczenie wstępne zakłada brak zalewania do wskazanego punktu końcowego. Wybrane wydanie historyczne nie zostało zweryfikowane."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Kąt zalewania nie został zweryfikowany. Obliczenie wstępne zakłada brak zalewania do wskazanego punktu końcowego. Wybrane wydanie historyczne nie zostało zweryfikowane.",
+    "正在读取船模…": "Wczytywanie modelu kadłuba…",
+    "请选择参考船模。": "Wybierz referencyjny model kadłuba.",
+    "参考船模没有横剖站。": "Model referencyjny nie ma wręgów.",
+    "全部船模": "Wszystkie modele kadłubów"
   }
 }

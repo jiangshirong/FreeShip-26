@@ -40,7 +40,6 @@ private:
     void rebuildSourceChips();
     void loadModelSources();
     void showStatus(const QString& text,bool error=false);
-    QComboBox* station_=nullptr;
     QComboBox* sources_=nullptr;
     QTableWidget* hullStations_=nullptr;
     QTableWidget* referenceStations_=nullptr;
@@ -50,19 +49,16 @@ private:
     QString currentName_;
     std::shared_ptr<const fs::ModelSnapshot> requestedModel_,referenceSnapshot_;
     int preferredStation_=-1;
-    QVariant preferredX_;
     QVector<ComparisonSource> models_;
     struct LoadedSource {
-        std::shared_ptr<const fs::native_geometry::DocumentInput> document;
         std::shared_ptr<const fs::document::Fbm> model;
         QString error;
     };
     QVector<LoadedSource> loadedSources_;
-    int activeSource_=0;
     std::shared_ptr<const fs::native_geometry::DocumentInput> referenceDocument_;
     std::shared_ptr<std::atomic_bool> loadingSource_;
-    QLabel* status_;
-    ComparisonCanvas* canvas_;
+    QLabel* status_=nullptr;
+    ComparisonCanvas* canvas_=nullptr;
     ComparisonParameters* parameters_=nullptr;
     std::shared_ptr<const fs::document::Fbm> currentFbm_;
     struct StationPosition { int index; double x; };

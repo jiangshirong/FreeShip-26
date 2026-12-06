@@ -9,7 +9,7 @@
 #include <memory>
 enum class HullProjection;
 class QDoubleSpinBox;
-class QLineEdit;class QComboBox;class QLabel;class QTimer;
+class QLineEdit;class QComboBox;class QLabel;class QTimer;class QVariantAnimation;
 
 // An inline view overlay: does not resize the document workspace or create a
 // native window. The host owns revision validation and the actual model edit.
@@ -37,8 +37,10 @@ private:
     QLineEdit* name_;QComboBox* type_;QLabel* heading_;QLabel *pointLayers_,*entityLayers_,*countTitle_,*countIcon_,*countValue_,*creaseValue_;
     QWidget* pageWidget(Page page)const{return pages_[static_cast<int>(page)];}
     void showPage(Page page);
-    void fitContent();
-    void place();
+    void fitContent(bool preserveEditor=true);
+    void place(bool preserveEditor=true);
+    void updatePlacementEvidence();
+    bool hasPendingEdit()const;
     void applyEdit();
     void refreshLayerNames();
     QList<fs::Layer> layers_;
@@ -46,5 +48,5 @@ private:
     std::array<bool,3> changed_{};
     fs::EntityId id_=0;fs::Vec3 original_{};
     ModelingLengthUnit unit_{QStringLiteral("m"),1.};
-    int clearance_=12;QPoint anchor_;QTimer* editTimer_;bool loading_=false;
+    int clearance_=12;QPoint anchor_;QTimer* editTimer_;QVariantAnimation* positionMotion_;bool loading_=false;
 };

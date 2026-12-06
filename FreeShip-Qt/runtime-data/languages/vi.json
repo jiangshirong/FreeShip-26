@@ -116,7 +116,6 @@
     "至少需要两个站位。可用表头的加号添加站位。": "Cần ít nhất hai sườn. Dùng dấu cộng ở đầu bảng để thêm sườn.",
     "在 60° 横倾范围内未找到横向平衡。": "Không tìm được trạng thái cân bằng ngang trong phạm vi góc nghiêng 60°.",
     "比较船模": "So sánh mô hình thân tàu",
-    "船模参数": "Thông số chính của thân tàu",
     "差值（当前 − 参考）": "Chênh lệch (hiện tại − tham chiếu)",
     "总质量": "Tổng khối lượng",
     "排水质量": "Khối lượng chiếm nước",
@@ -5155,6 +5154,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "Góc nước tràn vào nhỏ hơn hoặc bằng góc cân bằng do gió giật, nên không có khoảng để tích phân tay đòn hồi phục.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "Phạm vi hợp lệ của đường cong GZ không bao phủ khoảng tích phân của tiêu chuẩn thời tiết.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "Điểm kết thúc tích phân dựa trên quy phạm công bố năm 2016 của Đăng kiểm Hàng hải Nga. Phiên bản lịch sử đã chọn vẫn chưa được xác minh.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Góc nước tràn vào chưa được xác minh. Phép tính sơ bộ giả định nước không tràn vào trước điểm kết thúc đã nêu. Phiên bản lịch sử đã chọn vẫn chưa được xác minh."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Góc nước tràn vào chưa được xác minh. Phép tính sơ bộ giả định nước không tràn vào trước điểm kết thúc đã nêu. Phiên bản lịch sử đã chọn vẫn chưa được xác minh.",
+    "正在读取船模…": "Đang tải mô hình thân tàu…",
+    "请选择参考船模。": "Hãy chọn mô hình thân tàu tham chiếu.",
+    "参考船模没有横剖站。": "Mô hình tham chiếu không có trạm mặt cắt ngang.",
+    "全部船模": "Tất cả mô hình thân tàu"
   }
 }

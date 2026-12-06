@@ -34,6 +34,8 @@
 #include <QMenu>
 #include <QDialog>
 #include <QListWidget>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QMessageBox>
@@ -3300,7 +3302,9 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 finishWorkflow("The recent models window did not show the requested path");
                 return;
             }
-            const auto activate=[this,list,target,observed]{
+            const auto directoryFilters=command["directory_filters"].toArray();
+            const auto galleryLanguages=command["gallery_languages"].toArray();
+            const auto activate=[this,list,target,observed,directoryFilters,galleryLanguages]{
                 const auto thumbnail=target->data(Qt::UserRole+1).toBool();
                 list->doItemsLayout();
                 const auto viewport=list->viewport()->rect();
@@ -3316,11 +3320,64 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                     visibleRows.insert(row);
                     if(row==firstRow)++visibleFirstRow;
                 }
-                setProperty("recent_gallery",QJsonObject{{"file_name",target->text()},{"thumbnail",thumbnail},{"items",list->count()},
+                QJsonObject gallery{{"file_name",target->text()},{"thumbnail",thumbnail},{"items",list->count()},
                     {"first_row_visible",visibleFirstRow},{"visible_rows",visibleRows.size()},{"visible_cards",visibleCards},
-                    {"window_width",recentWindow_->width()},{"window_height",recentWindow_->height()},{"viewport_width",viewport.width()}});
+                    {"window_width",recentWindow_->width()},{"window_height",recentWindow_->height()},{"viewport_width",viewport.width()}};
                 const auto path=workflowOutput_+"/recent-models.png";
                 if(thumbnail&&recentWindow_->grab().save(path))workflowArtifacts_["recent_gallery_image"]=path;
+                auto* tree=recentWindow_->findChild<QTreeWidget*>("RecentModelDirectories");
+                if(tree&&!galleryLanguages.isEmpty()){
+                    const auto originalLanguage=uiLanguage();
+                    QJsonObject captions;
+                    for(const auto& language:galleryLanguages){
+                        const auto id=language.toString();
+                        if(setUiLanguage(id).isEmpty()){
+                            captions[id]=QJsonObject{{"all",tree->topLevelItem(0)->text(0)},
+                                {"directory",tree->accessibleName()},{"file",target->text()}};
+                        }
+                    }
+                    setUiLanguage(originalLanguage);
+                    gallery["localized_captions"]=captions;
+                }
+                if(tree&&!directoryFilters.isEmpty()){
+                    const auto directoryPath=[](QTreeWidgetItem* folder){
+                        return folder->data(0,Qt::UserRole).toString();
+                    };
+                    const auto visibleFiles=[list]{
+                        QJsonArray paths;
+                        for(int row=0;row<list->count();++row){
+                            const auto* item=list->item(row);
+                            if(!item->isHidden())paths.append(item->data(Qt::UserRole).toString());
+                        }
+                        return paths;
+                    };
+                    auto* initialFolder=tree->currentItem();
+                    gallery["default_files"]=visibleFiles();
+                    QJsonArray filters;
+                    for(const auto& request:directoryFilters){
+                        const auto directory=QDir::cleanPath(QDir::fromNativeSeparators(request.toString()));
+                        QTreeWidgetItem* match=nullptr;
+                        int matches=0;
+                        for(QTreeWidgetItemIterator folder(tree);*folder;++folder){
+                            const auto folderPath=directoryPath(*folder);
+                            if(!folderPath.isEmpty()&&QDir::cleanPath(folderPath)==directory){
+                                match=*folder;
+                                ++matches;
+                            }
+                        }
+                        QJsonObject filter{{"matches",matches}};
+                        if(match){
+                            tree->setCurrentItem(match);
+                            filter["parent"]=match->parent()?directoryPath(match->parent()):QString{};
+                            filter["files"]=visibleFiles();
+                        }
+                        filters.append(filter);
+                    }
+                    tree->setCurrentItem(initialFolder);
+                    gallery["directory_filters"]=filters;
+                    gallery["restored_files"]=visibleFiles();
+                }
+                setProperty("recent_gallery",gallery);
                 list->setCurrentItem(target);
                 list->itemActivated(target);
                 if(startupObservations_.size()==observed&&!session_.busy()&&!workflowFinished_)startupStep("idle");

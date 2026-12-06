@@ -33,6 +33,7 @@ void applyStudioScrollbars(QAbstractScrollArea* area);
 QIcon studioIcon(const QString& key);
 void setStudioIconPixmap(QLabel* label,const QString& key,const QSize& size);
 QPushButton* studioFolderButton(const QString& label);
+QToolButton* studioToggleButton(QAction* action,QWidget* parent);
 QIcon studioVendorIcon(const QString& vendor);
 QIcon studioFormatIcon(const QString& format,bool importing=false);
 QIcon studioFormatWindowIcon(const QString& format,bool importing=false);

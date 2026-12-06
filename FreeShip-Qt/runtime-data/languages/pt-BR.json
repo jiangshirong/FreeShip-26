@@ -116,7 +116,6 @@
     "至少需要两个站位。可用表头的加号添加站位。": "São necessárias pelo menos duas balizas. Use o botão de adição no cabeçalho da tabela para acrescentá-las.",
     "在 60° 横倾范围内未找到横向平衡。": "Nenhum equilíbrio transversal encontrado até 60° de banda.",
     "比较船模": "Comparar modelos de casco",
-    "船模参数": "Características principais do casco",
     "差值（当前 − 参考）": "Diferença (atual − referência)",
     "总质量": "Massa total",
     "排水质量": "Massa de deslocamento",
@@ -5155,6 +5154,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "O ângulo de alagamento é menor ou igual ao ângulo de equilíbrio sob rajada. Não há intervalo para integrar o braço de endireitamento.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "A faixa válida da curva GZ não abrange o intervalo de integração do critério meteorológico.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "O limite de integração segue as regras publicadas em 2016 pelo Registro Marítimo Russo. A edição histórica selecionada ainda não foi verificada.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "O ângulo de alagamento não foi verificado. O cálculo preliminar pressupõe que o alagamento não começa antes do ponto final indicado. A edição histórica selecionada ainda não foi verificada."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "O ângulo de alagamento não foi verificado. O cálculo preliminar pressupõe que o alagamento não começa antes do ponto final indicado. A edição histórica selecionada ainda não foi verificada.",
+    "正在读取船模…": "Carregando modelo de casco…",
+    "请选择参考船模。": "Selecione um modelo de casco de referência.",
+    "参考船模没有横剖站。": "O modelo de referência não tem estações transversais.",
+    "全部船模": "Todos os modelos de casco"
   }
 }

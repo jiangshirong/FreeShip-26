@@ -50,6 +50,24 @@ DocumentGeometrySettings documentGeometrySettings(const Fbm &source) {
     return settings;
 }
 
+std::vector<native_geometry::Plane> documentStationPlanes(const Fbm &source) {
+    Fields fields(source,"stations");
+    const int count=fields.integer(),version=source.version();
+    std::vector<native_geometry::Plane> planes;
+    planes.reserve(count);
+    for(int i=0;i<count;++i){
+        const int kind=fields.integer();
+        if(version>=11)fields.flag();
+        const float a=fields.scalar(),b=fields.scalar(),c=fields.scalar(),d=fields.scalar();
+        planes.emplace_back(a,b,c,d);
+        fields.flag();
+        const int splineCount=fields.integer();
+        const int dimensions=version>=6&&kind>=1&&kind<=3?2:3;
+        for(int j=0;j<splineCount;++j)fields.skip(qsizetype(fields.integer())*(dimensions*4+1));
+    }
+    return planes;
+}
+
 native_geometry::GeometryInput documentGeometry(const Fbm &source) {
     using namespace native_geometry;
     GeometryInput input; input.precision=source.precision();input.desiredLevel=unsigned(input.precision+1);

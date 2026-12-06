@@ -73,7 +73,6 @@
     "「需裁剪」多一步裁纸，对打印机的要求较低。": "Avec découpe ajoute une étape de découpe et accepte les imprimantes qui laissent des marges.",
     "在 60° 横倾范围内未找到横向平衡。": "Aucun équilibre transversal trouvé dans la plage de gîte de 60°.",
     "比较船模": "Comparer les modèles de coque",
-    "船模参数": "Caractéristiques de coque",
     "差值（当前 − 参考）": "Écart (actuel − référence)",
     "总质量": "Masse totale",
     "排水质量": "Masse déplacée",
@@ -5157,6 +5156,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "L’angle d’envahissement est inférieur ou égal à l’angle d’équilibre sous rafale. Il ne reste aucun intervalle pour intégrer le bras de redressement.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "La plage valide de la courbe GZ ne couvre pas l’intervalle d’intégration du critère météorologique.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "La fin de l’intégration suit les règles publiées en 2016 par le Registre maritime russe. L’édition historique sélectionnée reste à vérifier.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "L’angle d’envahissement n’a pas été vérifié. Le calcul préliminaire suppose qu’il n’y a pas d’envahissement avant le point final indiqué. L’édition historique sélectionnée reste à vérifier."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "L’angle d’envahissement n’a pas été vérifié. Le calcul préliminaire suppose qu’il n’y a pas d’envahissement avant le point final indiqué. L’édition historique sélectionnée reste à vérifier.",
+    "正在读取船模…": "Chargement du modèle de coque…",
+    "请选择参考船模。": "Sélectionnez un modèle de coque de référence.",
+    "参考船模没有横剖站。": "Le modèle de référence ne contient aucune station transversale.",
+    "全部船模": "Tous les modèles de coque"
   }
 }

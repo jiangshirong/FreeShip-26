@@ -11,6 +11,7 @@
 #include "core/cad_export.h"
 #include "core/grid_export.h"
 #include "studio_ui.h"
+#include "studio_reserved_space.h"
 #include "studio_sliding_choice.h"
 #include "grid_preview_panel.h"
 #include "print_hull_panel.h"
@@ -41,6 +42,7 @@
 #include <QSaveFile>
 #include <QSpinBox>
 #include <QRegularExpression>
+#include <QScrollBar>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QFutureWatcher>
@@ -149,8 +151,7 @@ public:
         setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
         setIcon(objModeIcon(mode));
         setIconSize({112,72});
-        setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
-        setMinimumHeight(111);
+        setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
         bindUiText(this,"text",copy[1]);
         bindUiText(help_,"toolTip",copy[2]);
         bindUiText(help_,"accessibleName",copy[2]);
@@ -159,6 +160,9 @@ public:
                       "QToolButton#ObjModeCard:checked{background:#e0f0e8;border-color:#7eaa9a;color:#086d61;}"
                       "QToolButton#ObjModeCard:disabled{color:#8d9994;}");
     }
+
+    QSize minimumSizeHint() const override {return sizeHint();}
+
 protected:
     void resizeEvent(QResizeEvent* event) override {
         QToolButton::resizeEvent(event);
@@ -198,7 +202,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         group->addWidget(field);
         curveOptions->addLayout(group);
     };
-    QWidget* objSidebar=nullptr;
+    QWidget *objSidebar=nullptr,*objOptions=nullptr;
     if(importing_){
         auto* fileRow=new QHBoxLayout;importPath_=new QLineEdit;importPath_->setProperty("exchange_field","path");
         auto* browse=studioFolderButton(uiText("浏览…"));
@@ -296,6 +300,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
     if(importing_&&format_=="obj"){
         control_->hide();
         resize(865,490);
+        form->setVerticalSpacing(6);
         objImportCards_=new QWidget;
         auto* cards=new QHBoxLayout(objImportCards_);
         cards->setContentsMargins(0,0,0,0);
@@ -307,6 +312,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         }
         objImportMode_->button(0)->setChecked(true);
         auto* methodLabel=new QLabel;
+        methodLabel->setObjectName("ObjImportMethodLabel");
         bindUiText(methodLabel,"text","导入方式");
         form->addRow(methodLabel);
         form->addRow(objImportCards_);
@@ -324,7 +330,8 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         objLayersTimer_.setInterval(100);
         connect(&objLayersTimer_,&QTimer::timeout,this,&ExchangeDialog::readObjLayers);
         connect(importPath_,&QLineEdit::textChanged,this,&ExchangeDialog::scheduleObjLayers);
-        objInferCreases_=check(uiText("自动识别折痕"),"obj_infer_creases");
+        objInferCreases_=new QCheckBox(uiText("自动识别折痕"));
+        objInferCreases_->setProperty("exchange_field","obj_infer_creases");
         objInferCreases_->setChecked(true);
         auto* tolerance=new StudioAutomaticNumber("按船壳大小", "最大允许采样偏差 (mm)");
         tolerance->automatic->setObjectName("ObjToleranceAuto");
@@ -336,11 +343,33 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         objToleranceRow_=tolerance;
         objTolerance_=tolerance->value;
         objAutomaticTolerance_=tolerance->automatic;
-        form->addRow(uiText("最大允许采样偏差 (mm)"),objToleranceRow_);
-        const auto showOptions=[this,form]{
+        auto* toleranceLabel=new QLabel(uiText("最大允许采样偏差 (mm)"));
+        toleranceLabel->setBuddy(objTolerance_);
+        toleranceLabel->setWordWrap(true);
+        auto* toleranceFields=new QWidget;
+        auto* toleranceLayout=new QHBoxLayout(toleranceFields);
+        toleranceLayout->setContentsMargins(0,0,0,0);
+        toleranceLayout->addWidget(toleranceLabel);
+        toleranceLayout->addWidget(objToleranceRow_,1);
+        const auto optionSlot=[](QWidget* field){
+            // The visible slot keeps the hidden option in the layout.
+            auto* slot=new QWidget;
+            auto* row=new QHBoxLayout(slot);
+            row->setContentsMargins(0,0,0,0);
+            retainStudioSpace(*field);
+            row->addWidget(field);
+            return slot;
+        };
+        objOptions=new QWidget;
+        auto* optionLayout=new QVBoxLayout(objOptions);
+        optionLayout->setContentsMargins(0,0,0,0);
+        optionLayout->setSpacing(6);
+        optionLayout->addWidget(optionSlot(objInferCreases_));
+        optionLayout->addWidget(optionSlot(toleranceFields));
+        const auto showOptions=[this,toleranceFields]{
             const int mode=objImportMode_->checkedId();
-            form->setRowVisible(objInferCreases_,mode!=0);
-            form->setRowVisible(objToleranceRow_,mode==2);
+            objInferCreases_->setVisible(mode!=0);
+            toleranceFields->setVisible(mode==2);
         };
         connect(objImportMode_,&QButtonGroup::idClicked,this,showOptions);
         showOptions();
@@ -520,7 +549,27 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
     }else if(objSidebar){
         auto* columns=new QHBoxLayout;
         columns->setSpacing(12);
-        columns->addLayout(form,3);
+        auto* settings=new QWidget;
+        auto* settingsLayout=new QVBoxLayout(settings);
+        settingsLayout->setContentsMargins(0,0,0,0);
+        settingsLayout->setSpacing(6);
+        settingsLayout->addLayout(form);
+        settingsLayout->addWidget(objOptions);
+        settingsLayout->addStretch();
+        auto* settingsScroll=new QScrollArea;
+        settingsScroll->setObjectName("ObjImportSettings");
+        settingsScroll->setFrameShape(QFrame::NoFrame);
+        settingsScroll->setWidgetResizable(true);
+        settingsScroll->setWidget(settings);
+        settings->setAutoFillBackground(false);
+        settingsScroll->viewport()->setAutoFillBackground(false);
+        applyStudioScrollbars(settingsScroll);
+        const auto fitCards=[this,settingsScroll]{
+            settingsScroll->setMinimumWidth(objImportCards_->minimumSizeHint().width()
+                                           +settingsScroll->verticalScrollBar()->sizeHint().width());
+        };
+        fitCards();bindUiRefresh(settingsScroll,fitCards);
+        columns->addWidget(settingsScroll,3);
         auto* divider=new QFrame;
         divider->setFixedWidth(1);
         setStudioStyle(divider,"background:#c9ddd4;");

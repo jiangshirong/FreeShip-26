@@ -1536,13 +1536,14 @@ void MainWindow::hydroStep(const QString& operation){
                             {"styled",!bar->styleSheet().isEmpty()},{"rows",view->model()->rowCount()},
                             {"notice",notice&&notice->isVisibleTo(hydroDialog_)?notice->text():QString{}},
                             {"notice_instances",hydroDialog_->findChildren<QLabel*>("AuxiliaryReportNotice").size()},
-                            {"notice_layout",noticeBar?noticeBar->property("studio_warning_layout").toString():QString{}},
-                            {"notice_inside",notice&&noticeBar&&noticeBar->rect().contains(QRect(notice->mapTo(noticeBar,QPoint{}),notice->size()))},
-                            {"notice_inside_dialog",notice&&hydroDialog_->rect().contains(QRect(notice->mapTo(hydroDialog_,QPoint{}),notice->size()))},
-                            {"notice_bottom",notice?notice->mapTo(hydroDialog_,QPoint(0,notice->height())).y():-1},
-                            {"selector_top",selector?selector->mapTo(hydroDialog_,QPoint{}).y():-1},
-                            {"notice_above_selector",notice&&selector&&notice->isVisibleTo(hydroDialog_)&&
-                                notice->mapTo(hydroDialog_,QPoint(0,notice->height())).y()<=selector->mapTo(hydroDialog_,QPoint{}).y()},
+                            {"notice_fully_visible",notice&&notice->isVisibleTo(hydroDialog_)&&
+                                notice->height()>=notice->heightForWidth(notice->width())&&
+                                QRegion(notice->rect()).subtracted(notice->visibleRegion()).isEmpty()},
+                            {"notice_has_scroll_area",qobject_cast<const QAbstractScrollArea*>(noticeBar)!=nullptr},
+                            {"notice_below_table",noticeBar&&noticeBar->mapTo(hydroDialog_,QPoint{}).y()>=view->mapTo(hydroDialog_,QPoint(0,view->height())).y()},
+                            {"notice_on_tab_row",noticeBar&&noticeBar->parentWidget()==hydroDialog_->findChild<QTabWidget*>()},
+                            {"table_bounds",QJsonArray{view->mapTo(hydroDialog_,QPoint()).x(),view->mapTo(hydroDialog_,QPoint()).y(),view->width(),view->height()}},
+                            {"notice_inside_dialog",noticeBar&&hydroDialog_->rect().contains(QRect(noticeBar->mapTo(hydroDialog_,QPoint{}),noticeBar->size()))},
                             {"choices",choices},{"layer_labels",layerLabels},
                             {"tab_containers",hydroDialog_->findChildren<QTabWidget*>().size()},
                             {"area_charts",hydroDialog_->findChildren<QWidget*>("BonjeanAreaCurve").size()+hydroDialog_->findChildren<QWidget*>("SectionAreaCurve").size()}};
@@ -1625,12 +1626,13 @@ void MainWindow::hydroStep(const QString& operation){
                         hydroDialog_->resize(size);
                         for(int pass=0;pass<3;++pass){for(auto* layout:hydroDialog_->findChildren<QLayout*>())layout->activate();settleLayout();}
                         const auto* notice=hydroDialog_->findChild<QLabel*>("AuxiliaryReportNotice");
-                        const auto* selector=hydroDialog_->findChild<QWidget*>("AuxiliaryReportSelector");
                         const auto* host=hydroDialog_->findChild<QWidget*>("AuxiliaryReportBar");
-                        layouts.append(QJsonObject{{"width",hydroDialog_->width()},{"layout",host?host->property("studio_warning_layout").toString():QString{}},
+                        const auto* stack=hydroDialog_->findChild<QWidget*>("AuxiliaryReportStack");
+                        layouts.append(QJsonObject{{"width",hydroDialog_->width()},
                             {"has_warning",notice&&!notice->text().isEmpty()},
-                            {"inside",notice&&hydroDialog_->rect().contains(QRect(notice->mapTo(hydroDialog_,QPoint{}),notice->size()))},
-                            {"above_selector",notice&&selector&&notice->mapTo(hydroDialog_,QPoint(0,notice->height())).y()<=selector->mapTo(hydroDialog_,QPoint{}).y()}});
+                            {"inside",host&&hydroDialog_->rect().contains(QRect(host->mapTo(hydroDialog_,QPoint{}),host->size()))},
+                            {"below_tables",host&&stack&&host->mapTo(hydroDialog_,QPoint{}).y()>=stack->mapTo(hydroDialog_,QPoint(0,stack->height())).y()},
+                            {"on_tab_row",host&&host->parentWidget()==hydroDialog_->findChild<QTabWidget*>()}});
                         hydroDialog_->grab().save(workflowOutput_+"/views/table-layout-"+QString::number(size.width())+".png");
                     }
                     workflowArtifacts_["table_responsive_layouts"]=layouts;
@@ -1664,6 +1666,9 @@ void MainWindow::hydroStep(const QString& operation){
                     const auto views=page->findChildren<QTableView*>("HydroReportTable");
                     QStringList previewText;
                     QJsonArray mathematicalLabels;
+                    QJsonObject parameterColumns;
+                    const QStringList parameterHeadings{uiText("参数"),uiText("数值"),uiText("单位")};
+                    const bool collectParameters=hydroRequest_["observe_report_parameter_columns"].toBool();
                     const bool collectText=hydroRequest_["language"].isString();
                     for(auto* table:views){
                         const auto* model=table->model();
@@ -1674,6 +1679,21 @@ void MainWindow::hydroStep(const QString& operation){
                             previewText.append(table->accessibleName());
                             for(int col=0;col<model->columnCount();++col)
                                 previewText.append(studioSpreadsheetHeading(table,col));
+                        }
+                        if(collectParameters&&model->columnCount()==parameterHeadings.size()&&
+                           model->headerData(0,Qt::Horizontal).toString()==parameterHeadings[0]&&
+                           model->headerData(1,Qt::Horizontal).toString()==parameterHeadings[1]&&
+                           model->headerData(2,Qt::Horizontal).toString()==parameterHeadings[2]){
+                            QJsonArray cells;
+                            for(int row=0;row<model->rowCount();++row){
+                                const auto field=model->index(row,0);
+                                const auto value=model->index(row,1);
+                                const auto unit=model->index(row,2);
+                                cells.append(QJsonObject{{"field",field.data().toString()},{"value",value.data().toString()},
+                                    {"unit",unit.data().toString()},
+                                    {"value_right",bool(value.data(Qt::TextAlignmentRole).toInt()&Qt::AlignRight)}});
+                            }
+                            parameterColumns[table->accessibleName()]=cells;
                         }
                         for(int row=0;row<model->rowCount();++row)
                             for(int col=0;col<(collectText?model->columnCount():1);++col){
@@ -1687,6 +1707,7 @@ void MainWindow::hydroStep(const QString& operation){
                     workflowCase("report-message-preview",hydroDialog_->grab().save(workflowOutput_+"/views/report-messages.png"));
                     workflowArtifacts_["report_plain_text"]=previewText.join('\n');
                     workflowArtifacts_["report_math_labels"]=mathematicalLabels;
+                    if(collectParameters)workflowArtifacts_["report_parameter_columns"]=parameterColumns;
                     if(hydroRequest_["observe_report_navigation"].toBool()&&!views.isEmpty()){
                         auto* view=views.last();
                         auto* vertical=page->verticalScrollBar();

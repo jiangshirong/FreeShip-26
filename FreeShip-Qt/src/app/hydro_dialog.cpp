@@ -16,6 +16,7 @@
 #include "calculation_input_status.h"
 #include "calculation_plot.h"
 #include "studio_ui.h"
+#include "studio_reserved_space.h"
 #include "studio_motion.h"
 #include "data_motion.h"
 #include "studio_table.h"
@@ -78,8 +79,18 @@ class HydroReportPage final:public report::Page {
 public:
     HydroReportPage():Page("HydroReportTable"){}
     void setTables(QList<HydroReportTable> tables){
+        const QStringList parameterHeadings{uiText("参数"),uiText("数值"),uiText("单位")};
         report::Content content;
-        for(auto& table:tables)content.append(report::DataTable(std::move(table)));
+        for(auto& table:tables){
+            if(table.headers==parameterHeadings){
+                table.leftColumns={0,2};
+                for(auto& row:table.rows){
+                    if(row.size()<parameterHeadings.size())row.resize(parameterHeadings.size());
+                    if(row[2].isEmpty())row[2]=QStringLiteral("—");
+                }
+            }
+            content.append(report::DataTable(std::move(table)));
+        }
         setContent(std::move(content));
     }
 };
@@ -184,50 +195,93 @@ public:
     }
 };
 
-class AuxiliaryNoticePlacement final:public QWidget {
+class AuxiliaryNoticeBar final : public QWidget {
 public:
-    AuxiliaryNoticePlacement(QTabWidget* tabs,QWidget* page,QVBoxLayout* pageLayout,StudioMessage* notice)
-        :QWidget(tabs),tabs_(tabs),page_(page),pageLayout_(pageLayout),notice_(notice){
-        setObjectName("AuxiliaryReportBar");auto* layout=new QVBoxLayout(this);layout->setContentsMargins(12,0,0,0);
-        layout->addWidget(notice_);notice_->setMinimumWidth(0);
-        auto policy=notice_->sizePolicy();policy.setHorizontalPolicy(QSizePolicy::Ignored);notice_->setSizePolicy(policy);
-        auto barPolicy=sizePolicy();barPolicy.setHeightForWidth(true);setSizePolicy(barPolicy);
-        tabs_->installEventFilter(this);notice_->installEventFilter(this);installEventFilter(this);
-        connect(tabs_,&QTabWidget::currentChanged,this,[this]{queue();});hide();queue();
+    AuxiliaryNoticeBar(QTabWidget* tabs,QWidget* page,QWidget* selector,QHBoxLayout* footer,StudioMessage* notice)
+        :QWidget(page),tabs_(tabs),page_(page),selector_(selector),footer_(footer),notice_(notice),
+          measure_(StudioMessageRole::Warning,{},this) {
+        setObjectName("AuxiliaryReportBar");
+        setSizePolicy(QSizePolicy::Preferred,QSizePolicy::Fixed);
+        auto* layout=new QVBoxLayout(this);
+        layout->setContentsMargins(0,0,0,0);
+        layout->addWidget(notice_);
+        notice_->hide();
+        tabs_->installEventFilter(this);
+        page_->installEventFilter(this);
+        connect(tabs_,&QTabWidget::currentChanged,this,[this]{place();});
+        place();
     }
+
+    QSize sizeHint() const override {return {preferredWidth_,height()};}
+    QSize minimumSizeHint() const override {return {0,minimumHeight()};}
+
+    void setWarnings(QStringList warnings) {
+        warnings.removeDuplicates();
+        if(warnings_==warnings)return;
+        warnings_=std::move(warnings);
+        place();
+    }
+
 protected:
-    int heightForWidth(int width)const override{return std::max(notice_->minimumHeight(),notice_->heightForWidth(std::max(1,width-12)));}
-    QSize sizeHint()const override{return {preferredWidth_,heightForWidth(preferredWidth_)};}
-    QSize minimumSizeHint()const override{return {0,notice_->fontMetrics().height()+20};}
-    bool eventFilter(QObject*,QEvent* event)override{
-        if(event->type()==QEvent::Resize||event->type()==QEvent::LayoutRequest||event->type()==QEvent::Show||event->type()==QEvent::Hide)queue();
+    bool eventFilter(QObject*,QEvent* event) override {
+        if(event->type()==QEvent::Resize)place();
         return false;
     }
+
 private:
-    void queue(){if(queued_)return;queued_=true;QTimer::singleShot(0,this,[this]{queued_=false;arrange();});}
-    void arrange(){
-        if(tabs_->currentWidget()!=page_||notice_->text().isEmpty()){hide();return;}
-        const int room=tabs_->width()-tabs_->tabBar()->sizeHint().width()-16;
-        const auto oldHint=sizeHint();const bool wasVisible=isVisible();
-        const int headerWidth=std::min(560,room);
-        const int singleLineHeight=std::max(40,notice_->fontMetrics().height()+22);
-        const bool inHeader=room>=270&&heightForWidth(headerWidth)<=std::max(singleLineHeight,tabs_->tabBar()->sizeHint().height());
-        if(inHeader){
-            pageLayout_->removeWidget(this);preferredWidth_=headerWidth;setMinimumWidth(0);setMaximumWidth(preferredWidth_);
-            if(tabs_->cornerWidget(Qt::TopRightCorner)!=this)tabs_->setCornerWidget(this,Qt::TopRightCorner);
-        }else{
-            if(tabs_->cornerWidget(Qt::TopRightCorner)==this)tabs_->setCornerWidget(nullptr,Qt::TopRightCorner);
-            setMinimumWidth(0);setMaximumWidth(QWIDGETSIZE_MAX);
-            if(pageLayout_->indexOf(this)<0)pageLayout_->insertWidget(0,this);
+    int heightForWarnings(int width,int reservedHeight) {
+        int height=reservedHeight;
+        for(const auto& warning:warnings_){
+            measure_.QLabel::setText(warning);
+            height=qMax(height,measure_.heightForWidth(width));
         }
-        const auto margins=pageLayout_->contentsMargins();
-        const int available=inHeader?headerWidth:page_->contentsRect().width()-margins.left()-margins.right();
-        setMinimumHeight(heightForWidth(available));
-        setProperty("studio_warning_layout",inHeader?"tab-row":"wrapped");show();
-        if(oldHint!=sizeHint()||!wasVisible)updateGeometry();
+        return height;
     }
-    QTabWidget* tabs_;QWidget* page_;QVBoxLayout* pageLayout_;StudioMessage* notice_;bool queued_=false;int preferredWidth_=360;
+
+    void place() {
+        const auto margins=page_->layout()->contentsMargins();
+        const int cornerWidth=qMin(560,tabs_->width()-16
+            -qMax(tabs_->tabBar()->sizeHint().width(),selector_->sizeHint().width()+margins.left()));
+        measure_.setFont(notice_->font());
+        measure_.QLabel::setText(QStringLiteral("\n"));
+        const int twoLines=qMax(measure_.minimumHeight(),measure_.heightForWidth(420));
+        // Qt keeps the page just below the tab bar even if a tall corner widget
+        // extends further. Use the footer if the warning could cover its controls.
+        const bool useCorner=tabs_->currentWidget()==page_&&cornerWidth>=420
+            &&heightForWarnings(cornerWidth,twoLines)==twoLines;
+        const int width=useCorner?cornerWidth:0;
+        if(preferredWidth_!=width){
+            preferredWidth_=width;
+            updateGeometry();
+        }
+        if(useCorner){
+            setFixedHeight(twoLines);
+            if(tabs_->cornerWidget()!=this){
+                footer_->removeWidget(this);
+                tabs_->setCornerWidget(this);
+                show();
+            }
+        }else{
+            const int available=page_->contentsRect().width()-margins.left()-margins.right()
+                -footer_->itemAt(0)->sizeHint().width()-footer_->spacing();
+            setFixedHeight(heightForWarnings(qMax(1,available),twoLines));
+            if(footer_->indexOf(this)<0){
+                tabs_->setCornerWidget(nullptr);
+                footer_->addWidget(this,1);
+                show();
+            }
+        }
+    }
+    QTabWidget* tabs_;
+    QWidget* page_;
+    QWidget* selector_;
+    QHBoxLayout* footer_;
+    StudioMessage* notice_;
+    StudioMessage measure_;
+    QStringList warnings_;
+    int preferredWidth_=0;
 };
+
 constexpr const char* AboveWaterFile="AboveWaterGeometry.txt";
 constexpr const char* AuxiliaryFiles[]{"Bonjean.txt","SACs.txt","Weights.txt","Sterns.txt",AboveWaterFile};
 QStringList auxiliaryTitles(){
@@ -727,7 +781,8 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
 
         auto* legacyBox=new QGroupBox(uiText("稳性衡准"));
         legacyStabilityPanel_=legacyBox;
-        form=makeForm(new QVBoxLayout(legacyBox));
+        auto* legacyLayout=new QVBoxLayout(legacyBox);
+        form=makeForm(legacyLayout);
         fieldSet=&legacyFields_;
         labelSet=&legacyFieldLabels_;
         const auto populateChoice=[&](QComboBox* combo,const char* key,const auto& options){
@@ -762,15 +817,39 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
         flooding->setToolTip(uiText("首个可能导致进水的开口浸没时的横倾角。所选工况的进水角不同时，请分别计算。"));
         for(auto key:{"legacy_wind_area","legacy_wind_height"})
             legacyFields_[key]->setToolTip(uiText("填 0 时从设计水线以上的船体几何提取。"));
-        const auto showRuleFields=[this,form](int selected){
+        QHash<QWidget*,QWidget*> ruleCaptions;
+        for(auto* field:legacyFields_){
+            if(field==rule)continue;
+            auto* caption=form->labelForField(field);
+            ruleCaptions.insert(field,caption);
+            retainStudioSpace(*field);
+            retainStudioSpace(*caption);
+        }
+        // QFormLayout collapses hidden rows. A grid keeps the layout items
+        // and their geometry while either widget in a row is hidden.
+        auto* fixedRows=new QGridLayout;
+        fixedRows->setHorizontalSpacing(form->horizontalSpacing());
+        fixedRows->setVerticalSpacing(form->verticalSpacing());
+        fixedRows->setColumnStretch(1,1);
+        for(int row=0;form->rowCount()>0;++row){
+            const auto parts=form->takeRow(0);
+            if(parts.labelItem)fixedRows->addItem(parts.labelItem,row,0);
+            fixedRows->addItem(parts.fieldItem,row,parts.labelItem?1:0,1,parts.labelItem?1:2);
+        }
+        legacyLayout->removeItem(form);
+        delete form;
+        legacyLayout->addLayout(fixedRows);
+        const auto showRuleFields=[this,ruleCaptions](int selected){
             for(auto it=legacyFields_.cbegin();it!=legacyFields_.cend();++it){
                 const auto& key=it.key();
                 if(key=="legacy_rule")continue;
                 const bool heelRule=fs::document::legacyStability::usesWeatherAreas(selected);
-                form->setRowVisible(it.value(),selected!=0&&(key!="legacy_region"||selected!=3)&&
+                const bool visible=selected!=0&&(key!="legacy_region"||selected!=3)&&
                      ((key!="legacy_bilge_keel_area"&&key!="legacy_skeg_area")||selected!=3)&&
                      (key!="legacy_gm_reduction"||selected!=2)&&
-                     ((key!="legacy_deck_angle"&&key!="legacy_downflooding_angle")||heelRule));
+                     ((key!="legacy_deck_angle"&&key!="legacy_downflooding_angle")||heelRule);
+                it.value()->setVisible(visible);
+                ruleCaptions.value(it.value())->setVisible(visible);
             }
         };
         connect(rule,qOverload<int>(&QComboBox::currentIndexChanged),legacyBox,showRuleFields);
@@ -862,9 +941,9 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
     if(mode=="single"){
         auxiliaryPage_=new QWidget;auxiliaryPage_->setProperty("calculation_page","auxiliary");auto* box=new QVBoxLayout(auxiliaryPage_);
         box->setSpacing(12);tabs_->addTab(auxiliaryPage_,uiText("附加表"));
-        // One warning belongs beside the top-level tabs; narrow layouts wrap.
         auxiliaryNotice_=new StudioMessage(StudioMessageRole::Warning);
         auxiliaryNotice_->setObjectName("AuxiliaryReportNotice");
+        auxiliaryNotice_->setProperty("studio_message_fixed_slot",true);
         auto* selector=new QWidget;selector->setObjectName("AuxiliaryReportSelector");
         setStudioStyle(selector,
             "QWidget#AuxiliaryReportSelector {background:#eef3f0;border:1px solid #d7e3dd;border-radius:6px;}"
@@ -888,25 +967,26 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
             if(file=="SACs.txt")useStudioDiagonalCorner(view);
             view->verticalHeader()->hide();configureStudioResultTable(view);
             auxiliaryViews_.append(view);
-            if(file=="Bonjean.txt"||file=="SACs.txt"){
-                auto* areaPage=new QWidget;
-                auto* areaLayout=new QVBoxLayout(areaPage);areaLayout->setContentsMargins(0,0,0,0);
-                auto* units=new QLabel;units->setObjectName("AuxiliaryAreaUnits");units->setWordWrap(true);
-                areaLayout->addWidget(units);
-                areaLayout->addWidget(view,1);
-                auxiliaryStack_->addWidget(areaPage);
-            }else auxiliaryStack_->addWidget(view);
+            auto* page=new QWidget;
+            auto* tableLayout=new QVBoxLayout(page);tableLayout->setContentsMargins(0,0,0,0);
+            auto* units=new QLabel;
+            if(file=="Bonjean.txt"||file=="SACs.txt")units->setObjectName("AuxiliaryAreaUnits");
+            tableLayout->addWidget(units);
+            tableLayout->addWidget(view,1);
+            auxiliaryStack_->addWidget(page);
         }
         auxiliaryChoices_->button(0)->setChecked(true);
         box->addWidget(selector,0,Qt::AlignLeft);
-        new AuxiliaryNoticePlacement(tabs_,auxiliaryPage_,box,auxiliaryNotice_);
         box->addWidget(auxiliaryStack_,1);
         connect(auxiliaryChoices_,&QButtonGroup::idClicked,this,[this](int index){
             auxiliaryStack_->setCurrentIndex(index);renderAuxiliaryPage();refreshState();
         });
         connect(tabs_,&QTabWidget::currentChanged,this,[this]{renderAuxiliaryPage();});
+        auto* footer=new QHBoxLayout;
+        box->addLayout(footer);
         auxiliarySave_=new QPushButton;setStudioFormatButton(auxiliarySave_,"txt",uiText("保存当前附加表"));
-        auxiliarySave_->setProperty("hydro_action","save_auxiliary");box->addWidget(auxiliarySave_,0,Qt::AlignLeft);
+        auxiliarySave_->setProperty("hydro_action","save_auxiliary");footer->addWidget(auxiliarySave_,0,Qt::AlignBottom);
+        new AuxiliaryNoticeBar(tabs_,auxiliaryPage_,selector,footer,auxiliaryNotice_);
         connect(auxiliarySave_,&QPushButton::clicked,this,[this,hidden]{
             const int index=currentAuxiliaryIndex();const auto file=auxiliaryFile(index);
             if(file.isEmpty())return;
@@ -919,7 +999,11 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
             auxiliarySave_->setProperty("export_error",error);
         });
     }
-    status_=new StudioMessage(StudioMessageRole::Feedback);status_->enableMathNotation();status_->setObjectName("HydroStatus");layout->addWidget(status_);
+    status_=new StudioMessage(StudioMessageRole::Feedback);status_->enableMathNotation();status_->setObjectName("HydroStatus");
+    if(mode=="single"||mode=="cross"){
+        status_->setProperty("studio_message_fixed_slot",true);
+        layout->addWidget(new StudioMessageSlot(status_,2,22));
+    }else layout->addWidget(status_);
     auto edited=[this]{if(!result_.isEmpty()&&!session_.busy())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);};
     if(loadingPage_){
         connect(tabs_,&QTabWidget::currentChanged,this,[this,left,loadingLayout,controlsPanel,manualCriteria,namedCriteria,manualLayers,namedLayers,edited](int index){
@@ -1323,6 +1407,8 @@ void HydroDialog::receive(const QJsonObject& result){
         const QStringList affected=combined?QStringList{"Bonjean.txt","SACs.txt","Weights.txt","Sterns.txt"}:report=="sections"?QStringList{"Bonjean.txt","SACs.txt"}:
             report=="weights"?QStringList{"Weights.txt"}:report=="sterns"?QStringList{"Sterns.txt"}:QStringList{};
         for(const auto& name:affected)auxiliaryWarnings_[name]=name=="Weights.txt"&&auxiliaryResults_.contains(name)?QString():notice;
+        if(auxiliaryNotice_)
+            static_cast<AuxiliaryNoticeBar*>(auxiliaryNotice_->parentWidget())->setWarnings(auxiliaryWarnings_.values());
         renderAuxiliaryPage();
         if(!combined||singleHydroIssue(result_).isEmpty()){
             if(!files.isEmpty())status_->setMessage(uiText("计算完成"),StudioMessageRole::Feedback);

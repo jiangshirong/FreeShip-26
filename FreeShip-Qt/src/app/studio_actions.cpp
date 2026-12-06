@@ -47,7 +47,6 @@
 #include <QSettings>
 #include <QTabWidget>
 #include <QTableWidget>
-#include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -698,14 +697,8 @@ void MainWindow::openStationEditor(){
         dialog->resize(870,620);
 
         auto* layout=new QVBoxLayout(dialog);
-        auto* row=new QHBoxLayout;
-        auto* bar=new QToolBar;
-        bar->setMovable(false);
-        bar->setIconSize({18,18});
-        bar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        row->addWidget(bar);
-        row->addStretch();
-        layout->addLayout(row);
+        auto* edits=new QHBoxLayout;
+        layout->addLayout(edits);
 
         auto* content=new QHBoxLayout;
         layout->addLayout(content,1);
@@ -758,56 +751,65 @@ void MainWindow::openStationEditor(){
             QSettings settings(preferencesStore_->filename()+".views.ini",QSettings::IniFormat);
             canvas->setPointNudgeStep(settings.value("modeling/nudge_step_metres",.01).toDouble());
         }
-        auto* modes=new QActionGroup(dialog);
-        for(auto kind:{HullEntity::Point,HullEntity::Edge}){
-            const bool point=kind==HullEntity::Point;
-            const auto label=point?"选择控制点":"选择边";
-            auto* action=bar->addAction(studioIcon(point?"Point":"Edge"),uiText(label));
-            bindUiText(action,"text",label);
-            action->setObjectName(point?"StationEditorSelectPoint":"StationEditorSelectEdge");
-            action->setCheckable(true);
-            modes->addAction(action);
-            action->setChecked(point);
-            connect(action,&QAction::triggered,dialog,[this,canvas,kind]{
-                endPointPlacement();
-                selectEntities(kind,{});
-                canvas->setSelectionKind(kind);
-                canvas->setSelectedPoints({});
-                canvas->setFocus();
-                updateStationEditorActions();
-            });
-        }
-        stationPlacement_=bar->addAction(studioIcon("Point"),uiText("放置控制点"));
+        auto* viewControls=new QWidget(canvas);
+        auto* viewControlRow=new QHBoxLayout(viewControls);
+        viewControlRow->setContentsMargins(0,0,0,0);
+        viewControlRow->setSpacing(6);
+        viewControlRow->setSizeConstraint(QLayout::SetFixedSize);
+        viewControls->move(6,6);
+        setStudioStyle(viewControls,
+            "QToolButton{background:#f6f9f7;border:1px solid #c7dbd2;border-radius:4px;padding:3px;}"
+            "QToolButton:hover,QToolButton:focus{background:#e5f2ec;border-color:#84aa9c;}"
+            "QToolButton:checked{border-color:#84aa9c;}"
+            "QToolButton:pressed{background:#d6ebe2;border-color:#84aa9c;}"
+            "QToolButton:disabled{background:#eef3f0;}"
+            "QToolButton::menu-indicator{width:0;height:0;image:none;}");
+        viewControlRow->addWidget(canvas->installStationSelectionModeButton(viewControls,studioIcon));
+        canvas->onViewSettingsChanged=[this,canvas](const QString& setting){
+            if(setting!="selection_mode")return;
+            endPointPlacement();
+            const auto kind=canvas->selectionKind();
+            selectEntities(kind,{});
+            canvas->setSelectionKind(kind);
+            canvas->setSelectedPoints({});
+            updateStationEditorActions();
+        };
+
+        stationPlacement_=new QAction(studioIcon("Point"),uiText("放置控制点"),dialog);
         bindUiText(stationPlacement_,"text","放置控制点");
         stationPlacement_->setObjectName("StationEditorPlacePoint");
         stationPlacement_->setCheckable(true);
+        auto* placePoint=studioToggleButton(stationPlacement_,viewControls);
+        placePoint->setObjectName("StationEditorPlacementButton");
+        placePoint->setFixedHeight(28);
+        bindUiText(placePoint,"accessibleName","放置控制点");
+        viewControlRow->addWidget(placePoint);
         connect(stationPlacement_,&QAction::triggered,dialog,[this,canvas](bool checked){
-            if(checked){stationEditor_->findChild<QAction*>("StationEditorSelectPoint")->trigger();stationPlacement_->setChecked(true);}
+            if(checked){canvas->chooseSelectionMode(HullEntity::Point);stationPlacement_->setChecked(true);}
             else endPointPlacement();
             canvas->setPointPlacement(checked);
             canvas->setFocus();
         });
-        auto* edits=new QMenu(bar);
-        auto* editButton=new QToolButton(bar);
-        editButton->setText(uiText("编辑"));
-        bindUiText(editButton,"text","编辑");
-        editButton->setPopupMode(QToolButton::InstantPopup);
-        editButton->setMenu(edits);
-        bar->addWidget(editButton);
         struct Command {const char* text;const char* icon;const char* operation;};
         for(const auto& item:{Command{"连接所选控制点","Edge","connect_points"},
                 Command{"拆分所选边","SplitEdge","split_edges"},
                 Command{"设置折痕","CreaseEdge","set_crease"},
                 Command{"取消折痕","CreaseEdge","clear_crease"},
                 Command{"删除所选对象","DeleteSelected","delete"}}){
-            auto* command=edits->addAction(studioIcon(item.icon),uiText(item.text));
+            auto* command=new QAction(studioIcon(item.icon),uiText(item.text),dialog);
             bindUiText(command,"text",item.text);
             command->setProperty("station_operation",item.operation);
             stationCommands_.append(command);
+            auto* button=new QToolButton(dialog);
+            button->setDefaultAction(command);
+            button->setIconSize({18,18});
+            button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            edits->addWidget(button);
             connect(command,&QAction::triggered,dialog,[this,operation=QString::fromLatin1(item.operation)]{
                 stationModelingAction(operation);
             },QString::fromLatin1(item.operation)=="delete"?Qt::QueuedConnection:Qt::DirectConnection);
         }
+        edits->addStretch();
         auto* remove=stationCommands_.back();
         remove->setShortcut(QKeySequence::Delete);
         dialog->addAction(remove);
@@ -901,6 +903,7 @@ void MainWindow::updateStationEditorActions(){
     const bool editable=ready&&stationCanvas_->snapshot()==session_.model()&&stationTable_->rowCount()>0;
     stationTable_->setEnabled(editable);
     stationPlacement_->setEnabled(editable);
+    stationEditor_->findChild<QToolButton*>("StationEditorSelectionMode")->setEnabled(editable);
     for(const auto& name:{"StationEditorSelectPoint","StationEditorSelectEdge"})
         stationEditor_->findChild<QAction*>(name)->setEnabled(editable);
     const bool point=stationCanvas_->selectionKind()==HullEntity::Point;

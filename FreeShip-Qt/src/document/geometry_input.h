@@ -13,4 +13,5 @@ struct DocumentGeometrySettings {
 // geometry adapter is involved. The caller owns stable-ID bindings separately.
 native_geometry::GeometryInput documentGeometry(const Fbm &source);
 DocumentGeometrySettings documentGeometrySettings(const Fbm &source);
+std::vector<native_geometry::Plane> documentStationPlanes(const Fbm &source);
 }

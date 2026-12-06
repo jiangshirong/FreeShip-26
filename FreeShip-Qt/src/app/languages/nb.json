@@ -116,7 +116,6 @@
     "至少需要两个站位。可用表头的加号添加站位。": "Det kreves minst to spantestasjoner. Bruk plussknappen i tabellhodet for å legge til stasjoner.",
     "在 60° 横倾范围内未找到横向平衡。": "Fant ingen tverrskips likevekt innenfor 60° krengning.",
     "比较船模": "Sammenlign skrogmodeller",
-    "船模参数": "Skrogdata",
     "差值（当前 − 参考）": "Differanse (gjeldende − referanse)",
     "总质量": "Total masse",
     "排水质量": "Deplasementsmasse",
@@ -5155,6 +5154,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "Fyllingsvinkelen er lik eller mindre enn likevektsvinkelen ved vindkast. Det finnes ikke noe intervall for å integrere den rettende armen.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "Den gyldige GZ-kurven dekker ikke integrasjonsintervallet for værkriteriet.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "Integrasjonens endepunkt følger det russiske skipsregisterets offentliggjorte regler fra 2016. Den valgte historiske utgaven er ikke verifisert ennå.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Fyllingsvinkelen er ikke verifisert. Den foreløpige beregningen forutsetter at fylling ikke begynner før det viste endepunktet. Den valgte historiske utgaven er ikke verifisert ennå."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "Fyllingsvinkelen er ikke verifisert. Den foreløpige beregningen forutsetter at fylling ikke begynner før det viste endepunktet. Den valgte historiske utgaven er ikke verifisert ennå.",
+    "正在读取船模…": "Leser skrogmodell…",
+    "请选择参考船模。": "Velg en referanseskrogmodell.",
+    "参考船模没有横剖站。": "Referanseskrogmodellen har ingen spantstasjoner.",
+    "全部船模": "Alle skrogmodeller"
   }
 }

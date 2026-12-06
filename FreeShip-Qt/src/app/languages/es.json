@@ -73,7 +73,6 @@
     "「需裁剪」多一步裁纸，对打印机的要求较低。": "Con recorte requiere cortar el papel, pero admite impresoras que dejan márgenes.",
     "在 60° 横倾范围内未找到横向平衡。": "No se encontró equilibrio transversal hasta 60° de escora.",
     "比较船模": "Comparar modelos de casco",
-    "船模参数": "Características del casco",
     "差值（当前 − 参考）": "Diferencia (actual − referencia)",
     "总质量": "Masa total",
     "排水质量": "Masa desplazada",
@@ -5157,6 +5156,10 @@
     "进水角早于或等于阵风平衡角，没有可积分的复原区间。": "El ángulo de inundación es menor o igual que el ángulo de equilibrio con ráfagas. No hay intervalo para integrar el brazo adrizante.",
     "有效 GZ 曲线未覆盖气象衡准积分区间。": "El tramo válido de la curva GZ no abarca el intervalo de integración del criterio meteorológico.",
     "积分终点参照俄船级社 2016 公开条文。所选历史版次仍待核对。": "El límite de integración sigue las reglas publicadas por el Registro Marítimo Ruso en 2016. La edición histórica seleccionada aún está por verificar.",
-    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "El ángulo de inundación no se ha verificado. El cálculo preliminar supone que la inundación no comienza antes del punto final indicado. La edición histórica seleccionada aún está por verificar."
+    "进水角未核实。按进水不早于所列终点试算，所选历史版次仍待核对。": "El ángulo de inundación no se ha verificado. El cálculo preliminar supone que la inundación no comienza antes del punto final indicado. La edición histórica seleccionada aún está por verificar.",
+    "正在读取船模…": "Cargando modelo de casco…",
+    "请选择参考船模。": "Selecciona un modelo de casco de referencia.",
+    "参考船模没有横剖站。": "El modelo de referencia no tiene estaciones transversales.",
+    "全部船模": "Todos los modelos de casco"
   }
 }

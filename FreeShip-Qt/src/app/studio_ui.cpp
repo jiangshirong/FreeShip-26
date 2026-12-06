@@ -56,6 +56,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QStyleOptionMenuItem>
+#include <QStylePainter>
 #include <QTableView>
 #include <QHeaderView>
 #include <QToolButton>
@@ -769,6 +770,49 @@ QRect menuHelpRect(const QRect& row,Qt::LayoutDirection direction) {
         QRect(row.right()-MenuStatusGutter-MenuHelpWidth+1,row.top(),MenuHelpWidth,row.height()));
 }
 
+void paintToggleMark(QPainter& painter,QPointF mark,bool enabled,qreal progress){
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    const qreal opacity=painter.opacity();
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(studioColor(enabled?0xd6ebe2:0xeef1ee));
+    painter.setOpacity(opacity*progress);
+    painter.drawEllipse(mark,8,8);
+    painter.setPen(QPen(studioColor(enabled?0x00675d:0xa4ada7),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    painter.drawPolyline(QPolygonF{mark+QPointF(-3.4,0),mark+QPointF(-1,2.4),mark+QPointF(3.6,-2.5)});
+    painter.setOpacity(opacity*(1-progress));
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(studioColor(enabled?0x6f8b81:0xb0b8b2),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    painter.drawEllipse(mark,6.5,6.5);
+    painter.restore();
+}
+
+class StudioToggleButton final:public QToolButton {
+public:
+    using QToolButton::QToolButton;
+    QSize sizeHint()const override{
+        return {MenuTextInset+fontMetrics().horizontalAdvance(text())+MenuStatusGutter,QToolButton::sizeHint().height()};
+    }
+protected:
+    void paintEvent(QPaintEvent*)override{
+        QStyleOptionToolButton option;
+        initStyleOption(&option);
+        QStylePainter painter(this);
+        auto frame=option;
+        frame.icon=QIcon{};
+        frame.text.clear();
+        painter.drawComplexControl(QStyle::CC_ToolButton,frame);
+        const auto visual=[this](const QRect& area){return QStyle::visualRect(layoutDirection(),rect(),area);};
+        const auto iconRect=visual(QRect(9,rect().center().y()-8,16,16));
+        option.icon.paint(&painter,iconRect,Qt::AlignCenter,isEnabled()?QIcon::Normal:QIcon::Disabled);
+        painter.setPen(studioColor(isEnabled()?0x143d34:0x929b96));
+        const auto label=visual(rect().adjusted(MenuTextInset,0,-MenuStatusGutter,0));
+        painter.drawText(label,QStyle::visualAlignment(layoutDirection(),Qt::AlignLeft|Qt::AlignVCenter),text());
+        const QRect gutter(rect().right()-MenuStatusGutter+1,0,MenuStatusGutter,height());
+        paintToggleMark(painter,visual(gutter).center(),isEnabled(),isChecked()?1:0);
+    }
+};
+
 class StudioMenuStyle final : public QProxyStyle {
     QPointer<QMenu> helpMenu_, helpPressedMenu_;
     QPointer<QAction> helpAction_;
@@ -1136,18 +1180,7 @@ public:
             for(qreal offset:{-4.,0.,4.})painter->drawEllipse(mark+QPointF(offset,0),1.25,1.25);
         } else if (checkable) {
             const double progress=studio_motion::checkProgress(menu,action,item->checked?1:0);
-            const qreal opacity=painter->opacity();
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(studioColor(enabled?0xd6ebe2:0xeef1ee));
-            painter->setOpacity(opacity*progress);
-            painter->drawEllipse(mark, 8, 8);
-            painter->setPen(QPen(studioColor(enabled?0x00675d:0xa4ada7), 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            painter->drawPolyline(QPolygonF{mark + QPointF(-3.4, 0), mark + QPointF(-1, 2.4), mark + QPointF(3.6, -2.5)});
-            painter->setOpacity(opacity*(1-progress));
-            painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(studioColor(enabled?0x6f8b81:0xb0b8b2),1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-            painter->drawEllipse(mark,6.5,6.5);
-            painter->setOpacity(opacity);
+            paintToggleMark(*painter,mark,enabled,progress);
         } else {
             // Direct action: a single solid dot; state toggles retain check/circle.
             painter->setPen(Qt::NoPen);
@@ -1157,6 +1190,15 @@ public:
         painter->restore();
     }
 };
+}
+
+QToolButton* studioToggleButton(QAction* action,QWidget* parent){
+    auto* button=new StudioToggleButton(parent);
+    button->setDefaultAction(action);
+    button->setIconSize({16,16});
+    button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    button->setFocusPolicy(Qt::StrongFocus);
+    return button;
 }
 
 QString studioMenuCaption(const QString& text) {

@@ -32,6 +32,7 @@
 #include <QElapsedTimer>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QSignalBlocker>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QThread>
@@ -100,6 +101,51 @@ void clickNumberInput(QLineEdit* value) {
             type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(value, &mouse);
     }
+}
+
+QJsonArray observeObjModeLayout(QDialog& dialog,const QString& output) {
+    QMap<QString,QWidget*> controls;
+    for(auto* widget:dialog.findChildren<QWidget*>()){
+        const auto field=widget->property("exchange_field").toString();
+        if(field=="path"||field=="units"||field=="legacy_axes"||field=="symmetric")controls.insert(field,widget);
+        if(widget->property("exchange_action")=="import")controls.insert("import",widget);
+    }
+    for(const auto* name:{"ObjImportLayers","ObjImportMethodLabel"})
+        if(auto* widget=dialog.findChild<QWidget*>(name))controls.insert(name,widget);
+    QCheckBox* creases=nullptr;
+    for(auto* check:dialog.findChildren<QCheckBox*>())
+        if(check->property("exchange_field")=="obj_infer_creases")creases=check;
+    const auto* tolerance=dialog.findChild<QLineEdit*>("ObjToleranceValue");
+    const auto cards=dialog.findChildren<QToolButton*>("ObjModeCard");
+    if(cards.size()!=3||!creases||!tolerance||controls.size()<6)return {};
+    const QSize originalSize=dialog.size();
+    QJsonArray layouts;
+    for(const auto& size:{QSize(865,490),QSize(770,520)}){
+        dialog.resize(size);
+        for(auto* card:cards){
+            card->click();
+            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+            QJsonObject positions;
+            const auto capture=[&](const QString& key,const QWidget* widget){
+                const auto pos=widget->mapTo(&dialog,QPoint());
+                positions[key]=QJsonArray{pos.x(),pos.y(),widget->width(),widget->height()};
+            };
+            for(auto item=controls.cbegin();item!=controls.cend();++item)capture(item.key(),item.value());
+            const auto fits=[&](const QToolButton* button){
+                return button->width()>=button->sizeHint().width()&&button->height()>=button->sizeHint().height()
+                    &&button->visibleRegion().boundingRect().contains(button->rect());
+            };
+            for(const auto* other:cards)capture(other->property("obj_import_mode").toString(),other);
+            const auto mode=card->property("obj_import_mode").toString();
+            const auto path=output+QStringLiteral("/obj-%1-%2.png").arg(size.width()).arg(mode);
+            dialog.grab().save(path);
+            layouts.append(QJsonObject{{"requested_width",size.width()},{"actual_width",dialog.width()},{"mode",mode},
+                {"controls",positions},{"cards_complete",std::all_of(cards.cbegin(),cards.cend(),fits)},
+                {"creases_visible",creases->isVisible()},{"tolerance_visible",tolerance->isVisible()},{"image",path}});
+        }
+    }
+    dialog.resize(originalSize);
+    return layouts;
 }
 }
 
@@ -282,6 +328,11 @@ void MainWindow::exchangeStep(const QString& method){
         }
         if(*previewStage==0){
         connect(d,&QDialog::finished,timer,[timer]{timer->stop();timer->deleteLater();});
+        if(c["observe_obj_layout"].toBool()){
+            const QSignalBlocker lock(timer);
+            workflowArtifacts_[key+"_layout"]=observeObjModeLayout(*d,workflowOutput_+"/views");
+            workflowCase(key+".obj-layout-observed",!workflowArtifacts_[key+"_layout"].toArray().isEmpty());
+        }
         if(c["cancel_before_submit"].toBool()){d->reject();return;}
         bool hasPath=false;
         auto* layers=dynamic_cast<ObjImportLayerTree*>(d->findChild<QTreeWidget*>("ObjImportLayers"));
@@ -345,6 +396,22 @@ void MainWindow::exchangeStep(const QString& method){
             }
             const QStringList expected=c["format"]=="obj"?QStringList{"mesh","control","fit"}:QStringList{};
             workflowCase(key+".editable-import-only",modes==expected&&!referenceAxes,modes.join(", "));
+            if(layers&&modes.size()==3){
+                const auto bounds=[d](const QWidget* widget){return QRect(widget->mapTo(d,QPoint()),widget->size());};
+                const auto before=bounds(layers);
+                const auto dialogSize=d->size();
+                bool stable=true;
+                const auto cards=d->findChildren<QToolButton*>("ObjModeCard");
+                QToolButton* restore=nullptr;
+                for(auto* card:cards){
+                    if(card->property("obj_import_mode")==requestedMode)restore=card;
+                    card->click();
+                    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    stable&=bounds(layers)==before&&d->size()==dialogSize;
+                }
+                if(restore)restore->click();
+                workflowCase(key+".obj-mode-keeps-layer-list-in-place",stable);
+            }
         }
         if(c["check_obj_layer_options"].toBool()){
             workflowCase(key+".layer-options-after-file",layers&&!layersBeforeSelection&&layers->isVisible()&&

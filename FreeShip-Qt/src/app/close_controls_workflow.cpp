@@ -43,6 +43,8 @@
 #include <QMouseEvent>
 #include <QLabel>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QTimer>
 #include <QStyleOptionButton>
 #include <QToolButton>
@@ -86,6 +88,89 @@ void MainWindow::auditCloseControls(){
         if(qobject_cast<QMessageBox*>(dialog)&&
             (scope=="confirmation"||scope.startsWith("message-")))
             workflowCase("short-message-default-width-"+scope,dialog->width()>=400);
+        if(scope=="station-editor"){
+            auto* selection=stationCanvas_->findChild<QToolButton*>("StationEditorSelectionMode");
+            auto* placement=stationCanvas_->findChild<QToolButton*>("StationEditorPlacementButton");
+            auto* table=dialog->findChild<QTableView*>("StationEditorStations");
+            if(selection&&placement&&selection->menu()&&table&&selection->isEnabled()){
+                const auto modes=selection->menu()->actions();
+                const auto point=std::find_if(modes.cbegin(),modes.cend(),[](const auto* action){
+                    return action->objectName()=="StationEditorSelectPoint";
+                });
+                const auto edge=std::find_if(modes.cbegin(),modes.cend(),[](const auto* action){
+                    return action->objectName()=="StationEditorSelectEdge";
+                });
+                if(point!=modes.cend()&&edge!=modes.cend()){
+                    (*edge)->trigger();
+                    const bool edgeActive=(*edge)->isChecked()&&stationCanvas_->selectionKind()==HullEntity::Edge&&
+                        selection->icon().cacheKey()==(*edge)->icon().cacheKey();
+                    (*point)->trigger();
+                    workflowCase("station-editor-selection-button-switches-icon-and-mode",edgeActive&&(*point)->isChecked()&&
+                        stationCanvas_->selectionKind()==HullEntity::Point&&selection->icon().cacheKey()==(*point)->icon().cacheKey());
+                    const auto press=[](QWidget* target,int key){
+                        const QString text(QChar(u'0'+key-Qt::Key_0));
+                        QKeyEvent overrideEvent(QEvent::ShortcutOverride,key,Qt::NoModifier,text);
+                        QApplication::sendEvent(target,&overrideEvent);
+                        QKeyEvent event(QEvent::KeyPress,key,Qt::NoModifier,text);
+                        QApplication::sendEvent(target,&event);
+                    };
+                    press(stationCanvas_,Qt::Key_2);
+                    const bool edgeKey=(*edge)->isChecked()&&stationCanvas_->selectionKind()==HullEntity::Edge;
+                    {
+                        QLineEdit input(stationCanvas_);
+                        input.show();
+                        press(&input,Qt::Key_1);
+                        workflowCase("station-editor-number-keys-respect-text-input",
+                                     input.text()=="1"&&stationCanvas_->selectionKind()==HullEntity::Edge);
+                    }
+                    press(stationCanvas_,Qt::Key_1);
+                    workflowCase("station-editor-selection-keys-on-canvas",edgeKey&&(*point)->isChecked()&&
+                        stationCanvas_->selectionKind()==HullEntity::Point);
+                    auto* menu=selection->menu();
+                    menu->popup(selection->mapToGlobal(selection->rect().bottomLeft()));
+                    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    press(menu,Qt::Key_2);
+                    const bool edgeInMenu=menu->isVisible()&&(*edge)->isChecked()&&stationCanvas_->selectionKind()==HullEntity::Edge;
+                    menu->grab().save(workflowOutput_+"/views/station-selection-menu.png");
+                    press(menu,Qt::Key_1);
+                    workflowCase("station-editor-selection-keys-keep-menu-open",edgeInMenu&&menu->isVisible()&&
+                        (*point)->isChecked()&&stationCanvas_->selectionKind()==HullEntity::Point&&
+                        menu->property("studio_menu_keycaps").toBool()&&(*point)->text().endsWith("\t1")&&(*edge)->text().endsWith("\t2"));
+                    menu->hide();
+                }
+                const bool initiallyOff=!placement->isChecked()&&placement->text()==uiText("放置控制点");
+                placement->click();
+                const bool enabled=placement->isChecked()&&stationCanvas_->pointPlacement()&&placement->text()==uiText("放置控制点");
+                placement->grab().save(workflowOutput_+"/views/station-placement-checked.png");
+                placement->click();
+                workflowCase("station-editor-placement-button-toggles",initiallyOff&&enabled&&
+                    !placement->isChecked()&&!stationCanvas_->pointPlacement()&&placement->text()==uiText("放置控制点"));
+                const auto selectionAt=selection->mapTo(stationCanvas_,QPoint{});
+                const auto placementAt=placement->mapTo(stationCanvas_,QPoint{});
+                workflowCase("station-editor-mode-buttons-in-canvas-top-left",selection->isVisible()&&placement->isVisible()&&
+                    selectionAt.x()>=0&&selectionAt.x()<selection->width()&&selectionAt.y()>=0&&selectionAt.y()<selection->height()&&
+                    placementAt.y()==selectionAt.y()&&placementAt.x()>=selectionAt.x()+selection->width());
+
+                int trailing=0;
+                int rowY=-1;
+                bool horizontal=true;
+                const auto tableY=table->mapTo(dialog,QPoint{}).y();
+                const auto buttons=dialog->findChildren<QToolButton*>();
+                for(auto* command:stationCommands_){
+                    const auto button=std::find_if(buttons.cbegin(),buttons.cend(),[command](const auto* tool){
+                        return tool->defaultAction()==command;
+                    });
+                    if(button==buttons.cend()){horizontal=false;break;}
+                    const auto at=(*button)->mapTo(dialog,QPoint{});
+                    if(rowY<0)rowY=at.y();
+                    horizontal=horizontal&&(*button)->isVisible()&&at.y()==rowY&&at.x()>=trailing&&
+                        at.y()+(*button)->height()<=tableY;
+                    trailing=at.x()+(*button)->width();
+                }
+                workflowCase("station-editor-edit-commands-visible-in-one-row",horizontal&&!stationCommands_.isEmpty());
+            }else workflowCases_.append(QJsonObject{{"name","station-editor-controls"},{"status","not_run"},
+                {"reason","The station editor does not have an editable station or matching controls."}});
+        }
         if(scope=="plates"){
             auto* tree=dialog->findChild<QTreeWidget*>("PlateLayerTree");
             QSet<qulonglong> listed;
@@ -295,41 +380,96 @@ void MainWindow::auditCloseControls(){
         }
         if(auto* hydro=dynamic_cast<HydroDialog*>(dialog);hydro&&hydro->findChild<QWidget*>("AuxiliaryReportBar")){
             const auto oldSize=hydro->size();
-            // This layout probe needs a populated auxiliary page to open it.
             const QJsonArray files{QJsonObject{{"name","Bonjean.txt"},{"text",""}}};
-            hydro->receive(QJsonObject{{"mode","auxiliary"},{"units","metric"},{"auxiliary",QJsonObject{{"files",files}}}});
+            const QJsonArray skipped{6.5616798,8.2020998,9.8425198,11.48294,13.12336};
+            const auto receiveWarning=[&](const QJsonArray& elevations) {
+                hydro->receive(QJsonObject{{"mode","auxiliary"},{"units","imperial"},
+                    {"inputs",QJsonObject{{"report","sections"}}},
+                    {"auxiliary",QJsonObject{{"status","partial"},{"files",files},
+                        {"waterline_leak_z",6.4829397},{"skipped_waterlines",elevations}}}});
+            };
+            receiveWarning(skipped);
             workflowCase("auxiliary-layout-opens-with-result",hydro->selectAuxiliary(0));
-            auto* notice=dynamic_cast<StudioMessage*>(hydro->findChild<QLabel*>("AuxiliaryReportNotice"));
+            auto* notice=hydro->findChild<QLabel*>("AuxiliaryReportNotice");
             auto* bar=hydro->findChild<QWidget*>("AuxiliaryReportBar");
-            const auto oldText=notice->text();
-            // Known sample copy tests layout only, never numerical results.
-            notice->setText(QString::fromUtf8("船体最低漏点 Z = 14.97 m。已跳过水线 Z = 15.19 m。"));
-            for(int width:{1536,1100}){
-                hydro->resize(width,900);QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                for(auto* layout:hydro->findChildren<QLayout*>())layout->activate();
-                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-                workflowCase("auxiliary-warning-contained-"+QString::number(width),bar->rect().contains(QRect(notice->mapTo(bar,QPoint{}),notice->size())));
-                // User's 2026-11-14 placement: beside the top-level tabs,
-                // rather than beside the lower report selector.
-                if(width==1536)workflowCase("auxiliary-warning-top-tab-row-wide",bar->property("studio_warning_layout")=="tab-row"&&
-                    hydro->rect().contains(QRect(bar->mapTo(hydro,QPoint{}),bar->size())));
+            auto* tableStack=hydro->findChild<QWidget*>("AuxiliaryReportStack");
+            auto* selector=hydro->findChild<QWidget*>("AuxiliaryReportSelector");
+            const auto settle=[] {
+                QEventLoop turn;
+                QTimer::singleShot(50,&turn,&QEventLoop::quit);
+                turn.exec(QEventLoop::ExcludeUserInputEvents);
+            };
+            for(int width:{1180,770}){
+                hydro->resize(width,900);
+                settle();
+                const auto before=tableStack->geometry();
+                const auto warning=notice->text();
+                const auto visible=[&] {
+                    return notice->isVisible()&&notice->text()==warning&&warning.contains("13.12336")
+                        &&notice->height()>=notice->heightForWidth(notice->width())
+                        &&QRegion(notice->rect()).subtracted(notice->visibleRegion()).isEmpty();
+                };
+                const bool initiallyVisible=visible();
+                const bool switched=hydro->selectAuxiliary(2);
+                settle();
+                const bool hiddenInPlace=switched&&notice->isHidden()&&before==tableStack->geometry();
+                const bool restored=hydro->selectAuxiliary(0);
+                settle();
+                workflowCase("auxiliary-warning-fully-visible-without-scrollbar-"+QString::number(width),
+                    initiallyVisible&&visible()&&!qobject_cast<QScrollArea*>(bar)&&bar->findChildren<QScrollBar*>().isEmpty());
+                workflowCase("auxiliary-warning-keeps-table-fixed-"+QString::number(width),before==tableStack->geometry()&&
+                    hiddenInPlace&&restored);
+                const QRect barBounds(bar->mapTo(hydro,QPoint()),bar->size());
+                const QRect selectorBounds(selector->mapTo(hydro,QPoint()),selector->size());
+                workflowCase("auxiliary-warning-stays-clear-of-controls-"+QString::number(width),
+                    !barBounds.intersects(selectorBounds)&&!barBounds.intersects(QRect(tableStack->mapTo(hydro,QPoint()),tableStack->size())));
                 hydro->grab().save(workflowOutput_+"/views/auxiliary-layout-"+QString::number(width)+".png");
             }
-            // Even a wide window has a finite slot beside the tabs. Long
-            // translations belong in the page so the final line stays visible.
-            hydro->resize(1536,900);
-            notice->setText(QStringLiteral("The lowest hull opening is above the requested level. ").repeated(4)+"The remaining waterlines were calculated.");
-            QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
-            for(auto* layout:hydro->findChildren<QLayout*>())layout->activate();
-            QEventLoop settle;
-            QTimer::singleShot(180,&settle,&QEventLoop::quit);
-            settle.exec(QEventLoop::ExcludeUserInputEvents);
-            workflowCase("auxiliary-long-warning-wraps-below-tabs",bar->property("studio_warning_layout")=="wrapped"&&notice->isVisible()&&
-                notice->height()>=notice->heightForWidth(notice->width())&&
-                hydro->rect().contains(QRect(notice->mapTo(hydro,QPoint{}),notice->size())),
-                QString("%1: %2x%3, required %4, visible %5").arg(bar->property("studio_warning_layout").toString())
-                    .arg(notice->width()).arg(notice->height()).arg(notice->heightForWidth(notice->width())).arg(notice->isVisible()));
-            notice->setText(oldText);hydro->resize(oldSize);
+            hydro->resize(1180,900);
+            auto manyWaterlines=skipped;
+            for(int i=0;i<90;++i)manyWaterlines.append(14.1234567+i);
+            receiveWarning(manyWaterlines);
+            settle();
+            workflowCase("auxiliary-long-warning-fits-in-footer",
+                notice->isVisible()&&notice->text().contains("103.12346")
+                &&notice->height()>=notice->heightForWidth(notice->width())
+                &&QRegion(notice->rect()).subtracted(notice->visibleRegion()).isEmpty()
+                &&bar->mapTo(hydro,QPoint()).y()>=tableStack->mapTo(hydro,tableStack->rect().bottomLeft()).y());
+            hydro->resize(oldSize);
+        }
+        if(auto* hydro=dynamic_cast<HydroDialog*>(dialog);hydro&&hydro->property("hydro_dialog")=="cross"){
+            QComboBox* rule=nullptr;
+            QList<QWidget*> fields;
+            for(auto* widget:hydro->findChildren<QWidget*>()){
+                const auto key=widget->property("field").toString();
+                if(key=="legacy_rule")rule=qobject_cast<QComboBox*>(widget);
+                else if(key.startsWith("legacy_"))fields.append(widget);
+            }
+            if(rule&&rule->isVisible()&&!fields.isEmpty()){
+                const auto oldSize=hydro->size();
+                const int initial=rule->currentIndex();
+                auto* group=rule->parentWidget()->parentWidget();
+                for(int width:{1180,920}){
+                    hydro->resize(width,760);
+                    QRect original;
+                    QHash<QWidget*,QRect> positions;
+                    bool stable=true;
+                    for(int index=0;index<rule->count();++index){
+                        rule->setCurrentIndex(index);
+                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                        const QRect bounds(group->mapTo(hydro,QPoint()),group->size());
+                        if(index==0)original=bounds;else stable&=bounds==original;
+                        for(auto* field:fields)if(field->isVisible()){
+                            const QRect pos(field->mapTo(group,QPoint()),field->size());
+                            if(positions.contains(field))stable&=positions[field]==pos;
+                            else positions.insert(field,pos);
+                        }
+                    }
+                    workflowCase("stability-rule-keeps-fields-in-place-"+QString::number(width),stable&&!positions.isEmpty());
+                }
+                rule->setCurrentIndex(initial);
+                hydro->resize(oldSize);
+            }
         }
         QJsonArray dropdowns,reportExports;
         QWidget* pages=nullptr;for(auto* item:dialog->findChildren<QWidget*>())if(item->property("calculation_pages").toBool()){pages=item;break;}

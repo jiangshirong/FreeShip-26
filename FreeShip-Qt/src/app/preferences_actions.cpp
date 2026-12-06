@@ -98,30 +98,33 @@ void MainWindow::updatePreferenceAppearance(){
 }
 bool MainWindow::eventFilter(QObject* watched,QEvent* event){
     const auto viewportFor=[this](const QWidget* widget)->HullView*{
+        if(stationCanvas_&&widget&&stationCanvas_->isVisible()&&
+           (widget==stationCanvas_||stationCanvas_->isAncestorOf(widget)))return stationCanvas_;
         for(const auto* at=widget;at&&at->window()==window();at=at->parentWidget())
             for(auto* view:views_)if(view&&view==at&&view->isVisibleTo(this))return view;
         return nullptr;
     };
     if(event->type()==QEvent::FocusIn){
-        if(auto* view=viewportFor(qobject_cast<QWidget*>(watched)))lastSelectionView_=view;
+        if(auto* view=viewportFor(qobject_cast<QWidget*>(watched));view&&view!=stationCanvas_)lastSelectionView_=view;
     }
     if(event->type()==QEvent::KeyPress&&!QApplication::activePopupWidget()){
         auto* key=static_cast<QKeyEvent*>(event);
         auto* focus=qobject_cast<QWidget*>(watched);
-        if(key->modifiers()==Qt::NoModifier&&key->key()>=Qt::Key_1&&key->key()<=Qt::Key_6&&
-           focus&&focus->window()==window()&&isAncestorOf(focus)){
+        const bool station=focus&&stationEditor_&&focus->window()==stationEditor_;
+        if(key->modifiers()==Qt::NoModifier&&key->key()>=Qt::Key_1&&key->key()<=(station?Qt::Key_2:Qt::Key_6)&&
+           focus&&(station||(focus->window()==window()&&isAncestorOf(focus)))){
             bool typing=false;
             for(auto* at=focus;at&&at!=this;at=at->parentWidget())
                 if(qobject_cast<QLineEdit*>(at)||qobject_cast<QAbstractSpinBox*>(at)||qobject_cast<QTextEdit*>(at)||
                    qobject_cast<QPlainTextEdit*>(at)||qobject_cast<QComboBox*>(at)){typing=true;break;}
             auto* keyboardView=viewportFor(focus);
             auto* target=viewportFor(QApplication::widgetAt(QCursor::pos()));
-            if(!target)target=keyboardView;
+            if(!target||target->window()!=focus->window())target=keyboardView;
             if(!typing&&target&&(!keyboardView||keyboardView->canChooseSelectionMode())&&
                target->canChooseSelectionMode()){
                 if(!key->isAutoRepeat()){
                     target->chooseSelectionModeByKey(key->key());
-                    lastSelectionView_=target;
+                    if(!station)lastSelectionView_=target;
                     target->setFocus(Qt::ShortcutFocusReason);
                 }
                 key->accept();

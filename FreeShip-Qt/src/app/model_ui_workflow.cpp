@@ -498,7 +498,10 @@ void MainWindow::modelUiStep(){
                 if(field->property("point_popup_axis")!=1||!field->isVisible())continue;
                 field->selectAll();
                 QKeyEvent type(QEvent::KeyPress,Qt::Key_unknown,Qt::NoModifier,field->locale().toString(1.5,'f',1));
-                QApplication::sendEvent(field->findChild<QLineEdit*>(),&type);
+                auto* input=field->findChild<QLineEdit*>();
+                QApplication::sendEvent(input,&type);
+                QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                QApplication::sendEvent(input,&enter);
                 return;
             }
             throw std::runtime_error("Point popup Y field unavailable");

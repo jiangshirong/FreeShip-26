@@ -10,7 +10,9 @@
 #include <utility>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QDir>
 #include <QDragEnterEvent>
+#include <QHash>
 #include <QMimeData>
 #include "view.h"
 #include <QUrl>
@@ -26,11 +28,64 @@
 #include <QPainter>
 #include <QPromise>
 #include <QScreen>
+#include <QSet>
+#include <QSplitter>
 #include <QStatusBar>
 #include <QThreadPool>
 #include <QTimer>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 namespace {
+constexpr int recentDirectoryRole=Qt::UserRole+2;
+
+QString recentDirectoryKey(const QString& directory){
+#ifdef Q_OS_WIN
+    return directory.toCaseFolded();
+#else
+    return directory;
+#endif
+}
+
+QTreeWidgetItem* addRecentDirectory(const QString& directory,QTreeWidgetItem* parent,
+                                    QHash<QString,QTreeWidgetItem*>& folders,const QIcon& icon){
+    // Keep each Windows volume or UNC share together as a root folder.
+    qsizetype rootEnd=directory.indexOf('/');
+#ifdef Q_OS_WIN
+    if(directory.startsWith("//")){
+        const auto serverEnd=directory.indexOf('/',2);
+        if(serverEnd>=0)rootEnd=directory.indexOf('/',serverEnd+1);
+    }
+#endif
+    for(qsizetype start=0,end=rootEnd;end>=0;start=end+1,end=directory.indexOf('/',start)){
+        const auto path=directory.left(end+1);
+        const auto key=recentDirectoryKey(path);
+        auto* folder=folders.value(key);
+        if(!folder){
+            const auto name=start==0?QDir::toNativeSeparators(path):directory.mid(start,end-start);
+            folder=new QTreeWidgetItem(parent,{name});
+            folder->setIcon(0,icon);
+            folder->setData(0,Qt::UserRole,path);
+            folder->setToolTip(0,"<qt>"+QDir::toNativeSeparators(path).toHtmlEscaped()+"</qt>");
+            folders.insert(key,folder);
+        }
+        parent=folder;
+    }
+    return parent;
+}
+
+void compactRecentFolderBranches(QTreeWidgetItem* parent,const QSet<QTreeWidgetItem*>& modelFolders){
+    for(int row=0;row<parent->childCount();++row){
+        auto* folder=parent->child(row);
+        while(folder->childCount()==1&&!modelFolders.contains(folder)){
+            auto* child=folder->takeChild(0);
+            delete parent->takeChild(row);
+            parent->insertChild(row,child);
+            folder=child;
+        }
+        compactRecentFolderBranches(folder,modelFolders);
+    }
+}
+
 QImage recentThumbnail(const QString& path){
     if(QFileInfo(path).suffix().compare("fbm",Qt::CaseInsensitive)!=0)return {};
     QFile file(path);
@@ -187,7 +242,23 @@ void MainWindow::openRecentFiles(){
         showStudioDialog(*dialog);
         return;
     }
-    auto* list=new QListWidget(dialog);
+    auto* splitter=new QSplitter(Qt::Horizontal,dialog);
+    splitter->setChildrenCollapsible(false);
+    auto* tree=new QTreeWidget(splitter);
+    tree->setObjectName("RecentModelDirectories");
+    bindUiText(tree,"accessibleName","目录");
+    tree->setHeaderHidden(true);
+    tree->setUniformRowHeights(true);
+    tree->setMinimumWidth(136);
+    tree->setIndentation(17);
+    tree->setTextElideMode(Qt::ElideMiddle);
+    applyStudioScrollbars(tree);
+    auto* all=new QTreeWidgetItem(tree,{uiText("全部船模")});
+    bindUiRefresh(tree,[all]{all->setText(0,uiText("全部船模"));});
+    const auto folderIcon=studioIcon("OpenFile");
+    QHash<QString,QTreeWidgetItem*> folders;
+    QSet<QTreeWidgetItem*> modelFolders;
+    auto* list=new QListWidget(splitter);
     list->setObjectName("RecentModels");
     list->setAccessibleName(uiText("最近打开"));
     list->setViewMode(QListView::IconMode);
@@ -200,22 +271,29 @@ void MainWindow::openRecentFiles(){
     list->setTextElideMode(Qt::ElideMiddle);
     list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    layout->addWidget(list);
+    splitter->setStretchFactor(0,0);
+    splitter->setStretchFactor(1,1);
+    layout->addWidget(splitter);
     // Leave room for four columns, four rows, and the list's margins.
-    const QSize preferred(cardSize.width()*4+80,cardSize.height()*4+40);
+    constexpr int sidebarWidth=200;
+    const QSize preferred(cardSize.width()*4+80+sidebarWidth+splitter->handleWidth(),cardSize.height()*4+40);
     const auto* screen=this->screen();
     dialog->resize(screen?preferred.boundedTo(screen->availableGeometry().size()-QSize(32,48)):preferred);
     QPixmap emptyPreview(400,300);
     emptyPreview.fill(list->palette().color(QPalette::AlternateBase));
     {
         QPainter painter(&emptyPreview);
-        studioIcon("OpenFile").paint(&painter,QRect(164,114,72,72));
+        folderIcon.paint(&painter,QRect(164,114,72,72));
     }
     const QIcon placeholder(emptyPreview);
     for(const auto& path:state.paths){
         const QFileInfo file(path);
+        auto directory=QDir::cleanPath(file.absolutePath());
+        if(!directory.endsWith('/'))directory+='/';
+        modelFolders.insert(addRecentDirectory(directory,all,folders,folderIcon));
         auto* item=new QListWidgetItem(placeholder,file.fileName(),list);
         item->setData(Qt::UserRole,path);
+        item->setData(recentDirectoryRole,recentDirectoryKey(directory));
         item->setSizeHint(QSize(214,176));
         item->setToolTip("<qt>"+path.toHtmlEscaped()+"</qt>");
         if(!file.isFile()){
@@ -239,6 +317,23 @@ void MainWindow::openRecentFiles(){
             preview.finish();
         });
     }
+    folders.clear();
+    for(int row=0;row<all->childCount();++row)
+        compactRecentFolderBranches(all->child(row),modelFolders);
+    tree->sortItems(0,Qt::AscendingOrder);
+    tree->expandAll();
+    tree->setCurrentItem(all);
+    list->setFocus();
+    connect(tree,&QTreeWidget::currentItemChanged,dialog,[list](QTreeWidgetItem* folder){
+        const auto directory=folder?recentDirectoryKey(folder->data(0,Qt::UserRole).toString()):QString{};
+        list->clearSelection();
+        list->setCurrentRow(-1);
+        for(int row=0;row<list->count();++row){
+            auto* item=list->item(row);
+            item->setHidden(!item->data(recentDirectoryRole).toString().startsWith(directory));
+        }
+        list->scrollToTop();
+    });
     const auto open=[this,dialog](QListWidgetItem* item){
         if(!dialog->isVisible()||!item||!item->flags().testFlag(Qt::ItemIsEnabled))return;
         const auto path=item->data(Qt::UserRole).toString();
@@ -247,6 +342,7 @@ void MainWindow::openRecentFiles(){
     };
     connect(list,&QListWidget::itemClicked,dialog,open);
     connect(list,&QListWidget::itemActivated,dialog,open);
+    splitter->setSizes({sidebarWidth,preferred.width()-sidebarWidth});
     showStudioDialog(*dialog);
 }
 void MainWindow::rememberFile(const QString& path){

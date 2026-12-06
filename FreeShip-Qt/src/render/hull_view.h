@@ -77,6 +77,7 @@ public:
     bool chooseSelectionMode(HullEntity kind);
     bool chooseSelectionModeByKey(int key);
     void installSelectionModeButton(const std::function<QIcon(const QString&)>& icon);
+    QToolButton* installStationSelectionModeButton(QWidget* parent,const std::function<QIcon(const QString&)>& icon);
     void setSelectedEntities(QSet<fs::EntityId> ids);
     void setSelectedEntities(HullEntity kind,QSet<fs::EntityId> ids);
     QSet<fs::EntityId> selectedEntities() const;
@@ -212,6 +213,7 @@ private:
     Qt::Corner displayModeCorner_=Qt::TopRightCorner;
     void refreshDisplayModeButton();
     void refreshSelectionModeButton();
+    QToolButton* createSelectionModeButton(QWidget* parent,const std::function<QIcon(const QString&)>& icon,bool station);
     void positionDisplayModeButton();
     fs::EntityId repeatPoint_=0;
     QString projectionSourceKey() const;

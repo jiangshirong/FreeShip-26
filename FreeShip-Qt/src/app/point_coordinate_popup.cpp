@@ -9,6 +9,7 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include "studio_sliding_choice.h"
+#include "studio_motion.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -20,6 +21,7 @@
 #include <QMouseEvent>
 #include <QScopedValueRollback>
 #include <QTimer>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <limits>
@@ -46,9 +48,17 @@ public:
     }
 };
 }
-PointCoordinatePopup::PointCoordinatePopup(QWidget* parent):QFrame(parent),editTimer_(new QTimer(this)){
+PointCoordinatePopup::PointCoordinatePopup(QWidget* parent):QFrame(parent),editTimer_(new QTimer(this)),
+    positionMotion_(new QVariantAnimation(this)){
     editTimer_->setSingleShot(true);
     connect(editTimer_,&QTimer::timeout,this,&PointCoordinatePopup::applyEdit);
+    positionMotion_->setDuration(studio_motion::StateMs);
+    positionMotion_->setEasingCurve(QEasingCurve::OutCubic);
+    connect(positionMotion_,&QVariantAnimation::valueChanged,this,[this](const QVariant& value){
+        if(positionMotion_->state()!=QAbstractAnimation::Running)return;
+        move(value.toPoint());
+        updatePlacementEvidence();
+    });
     setObjectName("PointCoordinatePopup");setProperty("studio_content_role","point_coordinates");setProperty("studio_overlay",true);
     setStudioStyle(this,"QFrame#PointCoordinatePopup{background:#f8fbf8;border:1px solid #adc7bc;border-radius:8px;}"
                   "QFrame#PointCoordinatePopup QLabel{color:#24463d;border:0;background:transparent;}");
@@ -72,10 +82,9 @@ PointCoordinatePopup::PointCoordinatePopup(QWidget* parent):QFrame(parent),editT
         });
         connect(field->editor(),&QLineEdit::textEdited,this,[this,axis,field]{
             changed_[axis]=field->hasAcceptableInput()&&field->hasDraft();
-            if(changed_[axis])editTimer_->start(typingPauseMs);
         });
         connect(field,&QDoubleSpinBox::editingFinished,this,[this]{
-            if(editTimer_->isActive())editTimer_->start(0);
+            if(!loading_&&hasPendingEdit())editTimer_->start(0);
         });
     }
     const auto addIconRow=[](QGridLayout* grid,int row,QLabel* title,QWidget* field,Qt::Alignment labelAlignment){
@@ -125,10 +134,10 @@ void PointCoordinatePopup::showPage(Page page){
     page_=page;
     for(auto* widget:pages_)widget->setVisible(widget==pageWidget(page_));
 }
-void PointCoordinatePopup::fitContent(){
+void PointCoordinatePopup::fitContent(bool preserveEditor){
     layout()->activate();
     adjustSize();
-    place();
+    place(preserveEditor);
 }
 void PointCoordinatePopup::refreshProperties(const QString& name,int type){
     if(name_->text()!=name)name_->setText(name);
@@ -161,7 +170,7 @@ void PointCoordinatePopup::present(fs::EntityId id,fs::Vec3 position,const QStri
     auto* form=qobject_cast<QFormLayout*>(pageWidget(Page::Coordinates)->layout());
     for(int axis=0;axis<3;++axis)form->setRowVisible(fields_[axis],axis!=hidden);
     changed_.fill(false);loading_=false;setProperty("point_id",qulonglong(id));
-    fitContent();show();raise();
+    fitContent(false);show();raise();
     if(focusField&&!properties)for(auto* field:fields_)if(field->isVisible()){field->setFocus(Qt::OtherFocusReason);field->selectAll();break;}
 }
 void PointCoordinatePopup::presentEntity(bool edge,const QPoint& anchor,QList<fs::Layer> layers,int count,bool crease){
@@ -176,7 +185,7 @@ void PointCoordinatePopup::presentEntity(bool edge,const QPoint& anchor,QList<fs
     auto* info=qobject_cast<QGridLayout*>(pageWidget(Page::EntityProperties)->layout());
     for(int column=0;column<info->columnCount();++column)
         info->itemAtPosition(creasePropertyRow,column)->widget()->setVisible(edge);
-    fitContent();show();raise();
+    fitContent(false);show();raise();
 }
 void PointCoordinatePopup::follow(fs::Vec3 position,const QPoint& anchor){
     if(position.x!=original_.x||position.y!=original_.y||position.z!=original_.z){
@@ -190,6 +199,10 @@ void PointCoordinatePopup::follow(fs::Vec3 position,const QPoint& anchor){
 void PointCoordinatePopup::setEditingEnabled(bool enabled,bool movable,bool typeEditable){
     for(auto* field:fields_)field->setReadOnly(!(enabled&&movable));
     name_->setReadOnly(!enabled);type_->setEnabled(enabled&&typeEditable);
+}
+bool PointCoordinatePopup::hasPendingEdit()const{
+    return editTimer_->isActive()||(page_==Page::Coordinates&&
+        std::any_of(changed_.begin(),changed_.end(),[](bool changed){return changed;}));
 }
 void PointCoordinatePopup::applyEdit(){
     editTimer_->stop();
@@ -214,20 +227,64 @@ void PointCoordinatePopup::applyEdit(){
     }
     if(edited&&onApply)onApply(id_,next);
 }
-void PointCoordinatePopup::place(){
+void PointCoordinatePopup::place(bool preserveEditor){
     const auto available=parentWidget()->rect().adjusted(8,8,-8,-8);const int w=width(),h=height();
+    const auto bounded=[&](QPoint at){
+        return QPoint(std::clamp(at.x(),available.left(),std::max(available.left(),available.right()-w+1)),
+                      std::clamp(at.y(),available.top(),std::max(available.top(),available.bottom()-h+1)));
+    };
+    const auto* focus=QApplication::focusWidget();
+    if(preserveEditor&&isVisible()&&page_==Page::Coordinates&&focus&&pageWidget(page_)->isAncestorOf(focus)){
+        const bool animating=positionMotion_->state()==QAbstractAnimation::Running;
+        const QPoint origin=animating?positionMotion_->endValue().toPoint():pos();
+        QPoint next=bounded(origin);
+        // During text entry the editor is the mouse target. If the moving point
+        // comes under it, clear the point by the shortest in-bounds move.
+        const QRect point(anchor_-QPoint(8,8),QSize(17,17));
+        if(QRect(next,size()).intersects(point)){
+            const std::array candidates{QPoint(point.left()-w,next.y()),QPoint(point.right()+1,next.y()),
+                                        QPoint(next.x(),point.top()-h),QPoint(next.x(),point.bottom()+1)};
+            int bestDistance=std::numeric_limits<int>::max();
+            for(auto candidate:candidates){
+                candidate=bounded(candidate);
+                const int distance=(candidate-origin).manhattanLength();
+                if(!QRect(candidate,size()).intersects(point)&&distance<bestDistance){
+                    next=candidate;
+                    bestDistance=distance;
+                }
+            }
+        }
+        if(next!=origin){
+            positionMotion_->stop();
+            if(studio_motion::enabled()&&next!=pos()){
+                positionMotion_->setCurrentTime(0);
+                positionMotion_->setStartValue(pos());
+                positionMotion_->setEndValue(next);
+                positionMotion_->start();
+            }else move(next);
+        }
+        updatePlacementEvidence();
+        return;
+    }
+    positionMotion_->stop();
     const int gap=clearance_+4;const QRect keep(anchor_-QPoint(clearance_,clearance_),QSize(2*clearance_+1,2*clearance_+1));
     const QList<QPoint> candidates{anchor_+QPoint(gap,-h/2),anchor_+QPoint(-w-gap,-h/2),anchor_+QPoint(-w/2,gap),anchor_+QPoint(-w/2,-h-gap)};
     QPoint best;double bestScore=std::numeric_limits<double>::max();
-    for(auto at:candidates){at.setX(std::clamp(at.x(),available.left(),std::max(available.left(),available.right()-w+1)));
-        at.setY(std::clamp(at.y(),available.top(),std::max(available.top(),available.bottom()-h+1)));
+    for(auto at:candidates){at=bounded(at);
         const QRect rectangle(at,size());const auto center=rectangle.center()-anchor_;
         const double score=(double(rectangle.intersected(keep).width())*rectangle.intersected(keep).height()*1e5)+center.manhattanLength();
         if(score<bestScore){bestScore=score;best=at;}
     }move(best);
-    setProperty("avoids_handles",!geometry().intersects(keep));setProperty("anchor",anchor_);setProperty("avoids_anchor",!geometry().intersects(QRect(anchor_-QPoint(8,8),QSize(16,16))));
+    updatePlacementEvidence();
+}
+void PointCoordinatePopup::updatePlacementEvidence(){
+    const QRect keep(anchor_-QPoint(clearance_,clearance_),QSize(2*clearance_+1,2*clearance_+1));
+    setProperty("avoids_handles",!geometry().intersects(keep));
+    setProperty("anchor",anchor_);
+    setProperty("avoids_anchor",!geometry().intersects(QRect(anchor_-QPoint(8,8),QSize(17,17))));
 }
 bool PointCoordinatePopup::eventFilter(QObject* object,QEvent* event){
+    if(object==this&&event->type()==QEvent::Hide)positionMotion_->stop();
     if(!isVisible())return QFrame::eventFilter(object,event);
     if(object==this&&event->type()==QEvent::LayoutRequest)
         QTimer::singleShot(0,this,[this]{if(isVisible())fitContent();});
@@ -247,7 +304,7 @@ bool PointCoordinatePopup::eventFilter(QObject* object,QEvent* event){
             }
             key->accept();
             if(event->type()==QEvent::KeyPress){
-                if(editTimer_->isActive())applyEdit();
+                if(hasPendingEdit())applyEdit();
                 if(onHistory)onHistory(redo);
             }
             return true;
@@ -255,7 +312,16 @@ bool PointCoordinatePopup::eventFilter(QObject* object,QEvent* event){
     }
     if(inside&&event->type()==QEvent::KeyPress){auto* key=static_cast<QKeyEvent*>(event);
         if(key->key()==Qt::Key_Escape){
-            if(editTimer_->isActive())applyEdit();
+            if(page_==Page::Coordinates){
+                editTimer_->stop();
+                changed_.fill(false);
+                QScopedValueRollback loading(loading_,true);
+                for(auto* field:fields_)field->setValue(field->value());
+                hide();
+                if(onClose)onClose();
+                return true;
+            }
+            if(hasPendingEdit())applyEdit();
             hide();if(onClose)onClose();return true;
         }
     }
@@ -263,13 +329,13 @@ bool PointCoordinatePopup::eventFilter(QObject* object,QEvent* event){
         // The view owns point selection and Escape cancellation. Ordinary keys
         // (including axis shortcuts and modifiers) are not dismissal gestures.
         if(event->type()==QEvent::MouseButtonPress){
-            if(editTimer_->isActive())applyEdit();
+            if(hasPendingEdit())applyEdit();
             const auto* mouse=static_cast<QMouseEvent*>(event);
             const bool pointGesture=dynamic_cast<HullView*>(widget)&&mouse->button()==Qt::LeftButton&&!mouse->modifiers();
             if(!pointGesture||page_==Page::EntityProperties)hide();
-        }else if(event->type()==QEvent::Wheel){if(editTimer_->isActive())applyEdit();hide();}
+        }else if(event->type()==QEvent::Wheel){if(hasPendingEdit())applyEdit();hide();}
     }
-    if(event->type()==QEvent::ApplicationDeactivate){if(editTimer_->isActive())applyEdit();hide();}
+    if(event->type()==QEvent::ApplicationDeactivate){if(hasPendingEdit())applyEdit();hide();}
     if(object==parentWidget()&&event->type()==QEvent::Resize)hide();
     return QFrame::eventFilter(object,event);
 }

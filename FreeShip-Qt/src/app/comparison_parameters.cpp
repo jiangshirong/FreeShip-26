@@ -4,12 +4,14 @@
 #include "document/hydrostatics.h"
 #include "ui_language.h"
 #include "studio_ui.h"
+#include "studio_flow_layout.h"
 #include "studio_table.h"
 #include "solve_status_table.h"
 #include "table_number.h"
 #include "studio_sliding_choice.h"
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFile>
 #include <QFutureWatcher>
 #include <QGridLayout>
@@ -19,6 +21,8 @@
 #include <QPromise>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStyleOptionSpinBox>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -40,6 +44,52 @@ constexpr Metric metrics[]={
     {"lwl_m","水线长","m"},{"bwl_m","水线宽","m"},
     {"wetted_area_m2","湿表面积","m²"},{"cp","棱形系数",""},{"lcb_m","浮心 X","m"}
 };
+
+class ComparisonNumber final : public QDoubleSpinBox {
+public:
+    explicit ComparisonNumber(double widthExample):widthExample_(widthExample){}
+
+    QSize sizeHint() const override {
+        auto size=QDoubleSpinBox::sizeHint();
+        QStyleOptionSpinBox option;
+        initStyleOption(&option);
+        option.rect=QRect(0,0,1000,size.height());
+        const auto edit=style()->subControlRect(QStyle::CC_SpinBox,&option,QStyle::SC_SpinBoxEditField,this);
+        const auto text=prefix()+textFromValue(widthExample_)+suffix();
+        size.setWidth(option.rect.width()-edit.width()+fontMetrics().horizontalAdvance(text)+8);
+        return size;
+    }
+    QSize minimumSizeHint() const override {return sizeHint();}
+
+private:
+    double widthExample_;
+};
+
+class ComparisonConditionPages final : public QStackedWidget {
+public:
+    QSize minimumSizeHint() const override {
+        auto size=QStackedWidget::minimumSizeHint();
+        // Each field group can wrap to its own row, and must fit on that row.
+        for(int page=0;page<count();++page){
+            const auto* flow=widget(page)->layout();
+            for(int group=0;group<flow->count();++group)
+                size.setWidth(qMax(size.width(),flow->itemAt(group)->widget()->minimumSizeHint().width()));
+        }
+        return size;
+    }
+
+protected:
+    bool event(QEvent* event) override {
+        const bool handled=QStackedWidget::event(event);
+        if(event->type()==QEvent::Resize||event->type()==QEvent::LayoutRequest){
+            int height=0;
+            for(int page=0;page<count();++page)
+                height=qMax(height,widget(page)->layout()->heightForWidth(contentsRect().width()));
+            if(height>0&&height!=minimumHeight())setFixedHeight(height);
+        }
+        return handled;
+    }
+};
 }
 
 struct ComparisonParameters::Solvers {
@@ -53,33 +103,76 @@ struct ComparisonParameters::Solvers {
 };
 
 ComparisonParameters::ComparisonParameters(QString currentName,double designDraftM,QWidget* parent):QWidget(parent){
-    auto* layout=new QVBoxLayout(this);auto* fields=new QGridLayout;layout->addLayout(fields);
+    auto* layout=new QVBoxLayout(this);
+    auto* common=new QHBoxLayout;
+    layout->addLayout(common);
     mode_=new StudioOptionButtons;mode_->setObjectName("ComparisonMode");
     addUiItem(mode_,"固定吃水");addUiItem(mode_,"固定装载");
-    fields->addWidget(mode_,0,0,1,2);
-    auto field=[&](const char* key,const char* label,const char* unit,int row,int col,double min,double max,double value){
-        auto* title=new QLabel(uiText(label));auto* box=new QDoubleSpinBox;
-        box->setObjectName(key);box->setDecimals(5);box->setRange(min,max);box->setValue(value);
-        box->setKeyboardTracking(false);box->setSuffix(QStringLiteral(" ")+QString::fromUtf8(unit));
-        fields->addWidget(title,row,col);fields->addWidget(box,row,col+1);
-        if(row>0){
-            const bool load=row>=2;
-            auto visibility=[=](int index){box->setVisible((index==1)==load);title->setVisible((index==1)==load);};
-            visibility(0);connect(mode_,&QComboBox::currentIndexChanged,box,visibility);
-        }
-        connect(box,&QDoubleSpinBox::valueChanged,this,[this]{invalidate();});return box;
+    common->addWidget(mode_);
+
+    const auto field=[this](QBoxLayout* row,const char* key,const char* caption,const char* label,
+                          const char* unit,double min,double max,double value,double widthExample=0){
+        auto* title=new QLabel;
+        auto* box=widthExample?new ComparisonNumber(widthExample):new QDoubleSpinBox;
+        box->setObjectName(key);
+        box->setDecimals(5);
+        box->setRange(min,max);
+        box->setValue(value);
+        box->setKeyboardTracking(false);
+        // Reserve a stable width so edits never change the wrap point.
+        box->setProperty("studio_numeric_fixed_width",true);
+        if(*unit)box->setSuffix(QStringLiteral(" ")+QString::fromUtf8(unit));
+        const auto refresh=[=]{title->setText(uiText(caption));box->setAccessibleName(uiText(label));};
+        refresh();bindUiRefresh(title,refresh);
+        title->setBuddy(box);
+        row->addWidget(title);
+        row->addWidget(box);
+        connect(box,&QDoubleSpinBox::valueChanged,this,[this]{invalidate();});
+        return box;
     };
-    density_=field("ComparisonDensity","水密度","kg/m³",0,2,.00001,1e5,1025);
-    draft_=field("ComparisonDraft","吃水","m",1,0,0,1e5,designDraftM);
-    trim_=field("ComparisonTrim","纵倾差","m",1,2,-1e5,1e5,0);
-    mass_=field("ComparisonMass","总质量","kg",2,0,.00001,1e12,1);
-    lcg_=field("ComparisonLCG","重心 X","m",2,2,-1e5,1e5,0);
-    tcg_=field("ComparisonTCG","重心 Y","m",3,2,-1e5,1e5,0);
-    kg_=field("ComparisonKG","重心 Z","m",3,4,-1e5,1e5,0);
+    density_=field(common,"ComparisonDensity","水密度","水密度","kg/m³",.00001,1e5,1025);
+    common->addStretch();
+    calculate_=new QPushButton(uiText("计算"));
+    calculate_->setObjectName("ComparisonCalculate");
+    common->addWidget(calculate_);
+
+    auto* conditions=new ComparisonConditionPages;
+    layout->addWidget(conditions);
+    const auto page=[conditions]{
+        auto* widget=new QWidget;
+        QSizePolicy policy(QSizePolicy::Preferred,QSizePolicy::Fixed);
+        policy.setHeightForWidth(true);
+        widget->setSizePolicy(policy);
+        auto* flow=new StudioFlowLayout;
+        flow->setSpacing(8);
+        widget->setLayout(flow);
+        conditions->addWidget(widget);
+        return flow;
+    };
+    const auto group=[](StudioFlowLayout* flow){
+        auto* widget=new QWidget;
+        auto* row=new QHBoxLayout(widget);
+        row->setContentsMargins(0,0,0,0);
+        flow->addWidget(widget);
+        return row;
+    };
+    auto* fixedDraft=page();
+    draft_=field(group(fixedDraft),"ComparisonDraft","吃水","吃水","m",0,1e5,designDraftM);
+    trim_=field(group(fixedDraft),"ComparisonTrim","纵倾差","纵倾差","m",-1e5,1e5,0);
+    auto* fixedLoad=page();
+    mass_=field(group(fixedLoad),"ComparisonMass","总质量","总质量","kg",.00001,1e12,1,888888888);
+    auto* gravity=group(fixedLoad);
+    auto* gravityTitle=new QLabel;
+    const auto refreshGravity=[gravityTitle]{gravityTitle->setText(QString(uiText("重心 (%1)")).arg("m"));};
+    refreshGravity();bindUiRefresh(gravityTitle,refreshGravity);
+    gravity->addWidget(gravityTitle);
+    lcg_=field(gravity,"ComparisonLCG","X","重心 X","",-1e5,1e5,0,-888);
+    tcg_=field(gravity,"ComparisonTCG","Y","重心 Y","",-1e5,1e5,0,-888);
+    kg_=field(gravity,"ComparisonKG","Z","重心 Z","",-1e5,1e5,0,-888);
     connect(mass_,&QDoubleSpinBox::valueChanged,this,[this]{seedLoad_=false;});
     connect(lcg_,&QDoubleSpinBox::valueChanged,this,[this]{seedLoad_=false;});
-    calculate_=new QPushButton(uiText("计算"));calculate_->setObjectName("ComparisonCalculate");fields->addWidget(calculate_,0,5);
     connect(calculate_,&QPushButton::clicked,this,&ComparisonParameters::calculate);
+    connect(mode_,&QComboBox::currentIndexChanged,conditions,&QStackedWidget::setCurrentIndex);
     connect(mode_,&QComboBox::currentIndexChanged,this,[this]{invalidate();});
     table_=new SolveStatusTable;table_->setColumnCount(FirstMetricColumn+int(std::size(metrics)));
     table_->setObjectName("ComparisonParameters");
@@ -103,8 +196,13 @@ ComparisonParameters::ComparisonParameters(QString currentName,double designDraf
     };
     refreshHeader();bindUiRefresh(table_,refreshHeader);
     configureStudioResultTable(table_,true);
-    layout->addWidget(table_,1);status_=new QLabel;status_->setObjectName("ComparisonProgress");
-    status_->setWordWrap(true);layout->addWidget(status_);
+    layout->addWidget(table_,1);
+    status_=new QLabel;
+    status_->setObjectName("ComparisonProgress");
+    QSizePolicy statusPolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    statusPolicy.setRetainSizeWhenHidden(true);
+    status_->setSizePolicy(statusPolicy);
+    layout->addWidget(status_);
     setModels({{std::move(currentName),{},{}}},true);
 }
 ComparisonParameters::~ComparisonParameters(){
