@@ -197,3 +197,21 @@ Qt 已统一界面、帮助、结果与参数文件为 **kg·m²、单根桨轴�
 依据：[原窗口标签](https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Forms/FreeHydrodyn_RVRSDlg.lfm#L275)、[原输入取值](https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Forms/FreeHydrodyn_RVRSDlg.pas#L413-L421)；当前 [hydrodynamics.cpp](../../src/document/hydrodynamics.cpp) 和 `hydrodynamics_tables.h`。
 
 `qt_inertia_identification.py` 对实际程序做 14 组角动量辨识：固定桨参数时，输入惯量增加 630，反算等效惯量约增加 630 kg·m²，而非 630000。核定求解器 SHA-256 为 `50b9b1c79d27fb05a12902181b0c23d5b98050c764bcfcdfb3351d16336ec2e6`。其他版本不能无条件套用；惯性附加项本身的经验精度未认证。完整依据见[惯性矩复核](../migration/INERTIA-WIND-REVIEW.md)。
+
+<a id="u23"></a>
+## 23 · 横倾平衡未达到目标排水量，仍把结果写入稳性曲线〔重点〕
+
+固定排水量、固定纵倾求解时，原版在对试算的吃水和排水量插值后将求解标为成功，随后按插值得到的吃水减去 0.01 m 重新计算容积。返回前没有核对实际排水量与目标排水量是否相符。若返回零排水量，后续仍可能把对应的 GZ 写入曲线，用来求复原力臂消失角和气象衡准 K。见[固定上游的求解返回](https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Units/FreeHydrostaticCalc.inc#L1214-L1246)和[转折检测](https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Forms/FreeCrosscurvesDlg.pas#L1179-L1200)。
+
+2026-12-06 数值复现使用测试工程的 `fixtures/parity-models/FREE!ship demo 3.fbm`，SHA-256 为 `5045ec9e2ea88f063d380515ea617b768b021c94371ea4c83159f6fa6c92acbf`。目标排水量 7,426.11 t，船模坐标重心 Z = 5.760 m，无横向偏置，纵倾固定为 0。选择俄船级社 2010、无限航区，受风面积 226.312494 m²，受风形心高度 3.75 m，舭龙骨和中龙骨面积分别为 2 m² 和 1 m²，稳心高度减量 0.04 m，甲板边缘入水角 70°。横倾角依次取 0、1、5、10、15、20、25、30、35、40、45、50、55、60、70、80、90°。用从本地 Lazarus 源码构建的采样程序调用原计算，并逐段比对了求解与转折检测代码和上述固定上游提交。
+
+| 横倾角 | Lazarus 返回的实际排水量 | Lazarus 写入曲线的 GZ |
+|---|---:|---:|
+| 50° | 7,405.522 t | 2.872421 m |
+| 55° | 0 t | −4.718636 m |
+
+原报告随后给出消失角 51.892°。气象衡准代码把 50° 处识别为转折点，将其写入角度上限，再按 80% 阈值逐度积分，在 40.215° 停止，得到 K = 4.579073。55° 的输出未达到目标排水量，不能用于推断实际船体的消失角或复原面积。见[固定上游的积分终止条件](https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Forms/FreeCrosscurvesDlg.pas#L1245-L1284)。
+
+FS26 将 55° 标为该排水量下的失败点，未据此填报消失角。FS26 在此算例给出 K = 7.028946，把旧版有效采样点交给同一 FS26 规则实现复算得到 K = 7.021917。该复算用于定位差异，K 的正式规则依据及有效进水角仍待核定。见 [FS26 曲线计算](../../src/document/hydrostatics.cpp)。
+
+本地原始日志保存在测试目录 `lazarus-rule-parity-20261206/demo3-k-area-trace/lazarus-raw.log`，SHA-256 为 `ec0a41279e7bce016028b310b760068a672c61a0cfa193f3e6c2a34e29737ae5`。以上结论覆盖这一算例和核对过的代码路径。后续 Lazarus 发行版是否修复尚未验证。
