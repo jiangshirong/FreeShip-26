@@ -1,5 +1,18 @@
 <a name="fs26-top"></a>
 
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="README.ru.md">Русский</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/cover.webp" width="540" alt="FreeShip 26 — 开源船体设计与分析软件"></p>
+
+<p align="center"><strong><a href="#fs26-install">下载与安装</a></strong> · <a href="https://github.com/jiangshirong/FreeShip-26/releases/latest">最新发布</a></p>
+
+<p align="center"><a href="#fs26-appearance"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/views.png" width="16"/> <strong>软件界面</strong></a>   ·   <a href="#fs26-new"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/features.png" width="16"/> <strong>新增功能</strong></a>   ·   <a href="#fs26-fixes"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" width="16"/> <strong>旧版修复</strong></a>   ·   <a href="#fs26-install"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/download.png" width="16"/> <strong>各系统安装</strong></a>   ·   <a href="#fs26-credits"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/credits.png" width="16"/> <strong>致谢</strong></a></p>
+
+<details>
+<summary>展开文字版</summary>
+
+<!-- readme-text:begin -->
+
 # <img src="FreeShip-Qt/docs/assets/readme/contents/logo.png" alt="" width="20"> FreeShip 26
 
 [English](README.md) · **简体中文** · [Русский](README.ru.md)
@@ -11,8 +24,6 @@
 **[下载与安装](#fs26-install)** · [最新发布](https://github.com/jiangshirong/FreeShip-26/releases/latest)
 
 [<img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="16"> **软件界面**](#fs26-appearance) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="16"> **新增功能**](#fs26-new) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="16"> **旧版修复**](#fs26-fixes) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="16"> **各系统安装**](#fs26-install) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="16"> **致谢**](#fs26-credits)
-
-<a name="fs26-appearance"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="20"> 看起来长什么样
 
@@ -27,8 +38,6 @@
 <a href="FreeShip-Qt/docs/assets/readme/raw/plates.png"><img src="FreeShip-Qt/docs/assets/readme/raw/plates.png" alt="板材展开。在二维画布上摆放板片，查看展开后的形状。" width="700"></a>
 
 *板材展开。在二维画布上摆放板片，查看展开后的形状。*
-
-<a name="fs26-new"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="20"> 相比旧版的新增功能
 
@@ -95,8 +104,6 @@ Windows 工作版可从「重工具 → OpenFOAM」提交算例，查看网格�
 <a href="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png"><img src="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png" alt="Windows 工作版 · OpenFOAM 的两组纵向力曲线与时间窗统计。" width="800"></a>
 
 *Windows 工作版 · OpenFOAM 的两组纵向力曲线与时间窗统计。*
-
-<a name="fs26-fixes"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="20"> 修复了旧版 FS 的哪些 Bug
 
@@ -271,8 +278,6 @@ Windows 工作版可从「重工具 → OpenFOAM」提交算例，查看网格�
 
 [记录 22](FreeShip-Qt/docs/upstream-fixes/catalog.md#u22)
 
-<a name="fs26-install"></a>
-
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="20"> 各系统如何安装
 
 ### <img src="FreeShip-Qt/docs/assets/readme/contents/windows.png" alt="" width="20"> Windows
@@ -301,8 +306,6 @@ macOS 15 或更高版本
 
 > <img src="FreeShip-Qt/docs/assets/readme/contents/warning.png" alt="" width="16"> 这两个包尚未经过 Apple 公证。如果首次打开被拦截，请核对文件来自项目发布页，再参考 Apple 的说明。 [Apple 官方说明](https://support.apple.com/zh-cn/102445)
 
-<a name="fs26-credits"></a>
-
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="20"> 致谢
 
 ### 上游项目
@@ -318,3 +321,129 @@ macOS 15 或更高版本
 FreeShip 26 以 GPLv3 或更高版本发布。随附的外部计算工具各有分发条件。
 
 [许可证](COPYING) · [署名与来源](NOTICE.md) · [外部计算工具](FreeShip-Qt/docs/CALCULATION-TOOLS.md) · [回到顶部](#fs26-top)
+
+<!-- readme-text:end -->
+
+</details>
+
+<a name="fs26-appearance"></a>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/appearance.webp" width="540" alt="看起来长什么样"></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/interface-1.webp" width="540" alt="主窗口四视图。用正交视图检查线型，用透视视图观察整体船形。"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/main-window.png" title="主窗口四视图。用正交视图检查线型，用透视视图观察整体船形。">查看原尺寸截图</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/interface-2.webp" width="540" alt="型线图。将纵剖线、横剖线和半宽水线排在同一张图上。"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/linesplan.png" title="型线图。将纵剖线、横剖线和半宽水线排在同一张图上。">查看原尺寸截图</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/interface-3.webp" width="540" alt="板材展开。在二维画布上摆放板片，查看展开后的形状。"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/plates.png" title="板材展开。在二维画布上摆放板片，查看展开后的形状。">查看原尺寸截图</a></p>
+
+<a name="fs26-new"></a>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/new.webp" width="540" alt="相比旧版的新增功能"></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-01.webp" width="540" alt="多船模与实时对照"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/document-tabs.png" title="在同一窗口切换已打开的船模。">查看原尺寸截图 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/station-comparison.png" title="横剖面对照。图中同时显示参考剖线与当前船模剖线。">查看原尺寸截图 2</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-02.webp" width="540" alt="装载工况与结果表"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/loading-conditions.png" title="装载工况工作区。选中满载工况后，可查看该工况的液舱数据和共用的固定重量。">查看原尺寸截图</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-03.webp" width="540" alt="造模样板与插接模架"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/station-template.png" title="扣除 6 mm 外板厚度的造模样板预览。">查看原尺寸截图 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/station-assembly-guide.png" title="样板 A4 拼接示意。按页码和标记对齐。">查看原尺寸截图 2</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-04.webp" width="540" alt="3D 打印船壳"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/print-hull-stl.png" title="导出的 STL。示例成品船长 250 mm。">查看原尺寸截图 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/print-hull-cross-section.png" title="同一 STL 的横截面，可查看外壁、内壁和舷缘。">查看原尺寸截图 2</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-05.webp" width="540" alt="可选的 OBJ 导入方式"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/obj-import.png" title="OBJ 导入窗口。选择拟合船体曲面后，可调整最大允许采样偏差。">查看原尺寸截图</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-06.webp" width="540" alt="异常恢复与后台计算"></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/feature-07.webp" width="540" alt="OpenFOAM 联调"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png" title="Windows 工作版 · OpenFOAM 的两组纵向力曲线与时间窗统计。">查看原尺寸截图</a></p>
+
+<a name="fs26-fixes"></a>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fixes.webp" width="540" alt="修复了旧版 FS 的哪些 Bug"></p>
+
+<p align="center"><a href="https://github.com/markmal/freeship-plus-in-lazarus/tree/1de17e99fb2b1cc559cdf27c5cafb595a627a641">1de17e99</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md">完整修复记录</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-1-1.webp" width="540" alt="保存失败后原文件可能不完整; 打不开新文件时丢掉当前工作"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u01">记录 01</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u02">记录 02</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-1-2.webp" width="540" alt="读写无法继续时卡住; 损坏文件可能被读成错连的模型"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u03">记录 03</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u04">记录 04</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-1-3.webp" width="540" alt="重建失败后无法继续刷新; 加载时提前通知中间状态"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u08">记录 08</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u09">记录 09</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-1-4.webp" width="540" alt="取消操作仍可能丢失重做; 导入 JPEG 背景图时异常"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u10">记录 10</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u14">记录 14</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-1-5.webp" width="540" alt="部分旧 FBM 船模无法打开"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u17">记录 17</a> · <a href="https://github.com/markmal/freeship-plus-in-lazarus/issues/111">上游 Issue #111</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-2-1.webp" width="540" alt="密度和排水质量换算错误; 切换单位后剖面跑位"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u05">记录 05</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u06">记录 06</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-2-2.webp" width="540" alt="最大横剖面受模型摆放位置影响; 吃水表重复终点"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u07">记录 07</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u12">记录 12</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-2-3.webp" width="540" alt="静水力计算会隐式写文件; 生成报告可能改动船形，部分设置也会失效"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u15">记录 15</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u18">记录 18</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-2-4.webp" width="540" alt="月池和多个浮体的面积积分错误; 未达到目标排水量的点被写入 GZ 曲线"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u19">记录 19</a> · <a href="https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Units/FreeHydrostaticCalc.inc#L1214-L1246">记录 23</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u23">本次复现记录</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-3-1.webp" width="540" alt="外部计算失败后继续等待或读结果; STL 多出镜像面"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u11">记录 11</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u13">记录 13</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-3-2.webp" width="540" alt="板材展开误差与方案评分不准确; Archimedes HLL 导出的 XML 和参考位置有误"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u16">记录 16</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u20">记录 20</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/fix-3-3.webp" width="540" alt="PAM 导出把英尺换成米的方向写反; 加速与制动计算的主机惯性矩单位前后不一致"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u21">记录 21</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u22">记录 22</a></p>
+
+<a name="fs26-install"></a>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/install.webp" width="540" alt="各系统如何安装"></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/windows.webp" width="540" alt="Windows"></p>
+
+<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-Windows-x64-Setup.exe"><strong>下载 Windows 安装程序</strong></a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/linux.webp" width="540" alt="Linux"></p>
+
+<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-Linux-x86_64.flatpak"><strong>下载 Linux Flatpak</strong></a> · <a href="FreeShip-Qt/docs/linux-install.md">Linux 安装教程</a></p>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/macos.webp" width="540" alt="macOS"></p>
+
+<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-macos-arm64.dmg"><strong>下载 Apple Silicon 版</strong></a> · <a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-macos-x86_64.dmg"><strong>下载 Intel 版</strong></a> · <a href="https://support.apple.com/zh-cn/102445">Apple 官方说明</a></p>
+
+<a name="fs26-credits"></a>
+
+<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/zh-CN/credits.webp" width="540" alt="致谢"></p>
+
+<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/about.png" title="FreeShip 26 英文「关于」窗口中的贡献名单。">查看原尺寸截图</a> · <a href="COPYING">许可证</a> · <a href="NOTICE.md">署名与来源</a> · <a href="FreeShip-Qt/docs/CALCULATION-TOOLS.md">外部计算工具</a> · <a href="#fs26-top">回到顶部</a></p>
