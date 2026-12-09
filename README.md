@@ -1,18 +1,5 @@
 <a name="fs26-top"></a>
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ru.md">Русский</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/cover.webp" width="540" alt="FreeShip 26 — Open-source hull design and analysis software"></p>
-
-<p align="center"><strong><a href="#fs26-install">Download and install</a></strong> · <a href="https://github.com/jiangshirong/FreeShip-26/releases/latest">Latest release</a></p>
-
-<p align="center"><a href="#fs26-appearance"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/views.png" width="16"/> <strong>Interface</strong></a>   ·   <a href="#fs26-new"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/features.png" width="16"/> <strong>New features</strong></a>   ·   <a href="#fs26-fixes"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" width="16"/> <strong>Bug fixes</strong></a>   ·   <a href="#fs26-install"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/download.png" width="16"/> <strong>Installation</strong></a>   ·   <a href="#fs26-credits"><img alt="" src="FreeShip-Qt/docs/assets/readme/contents/credits.png" width="16"/> <strong>Credits</strong></a></p>
-
-<details>
-<summary>Read the text edition</summary>
-
-<!-- readme-text:begin -->
-
 # <img src="FreeShip-Qt/docs/assets/readme/contents/logo.png" alt="" width="20"> FreeShip 26
 
 **English** · [简体中文](README.zh-CN.md) · [Русский](README.ru.md)
@@ -24,6 +11,8 @@ Edit hull surfaces through a control mesh, calculate hydrostatics and stability,
 **[Download and install](#fs26-install)** · [Latest release](https://github.com/jiangshirong/FreeShip-26/releases/latest)
 
 [<img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="16"> **Interface**](#fs26-appearance) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="16"> **New features**](#fs26-new) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="16"> **Bug fixes**](#fs26-fixes) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="16"> **Installation**](#fs26-install) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="16"> **Credits**](#fs26-credits)
+
+<a name="fs26-appearance"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="20"> What it looks like
 
@@ -38,6 +27,8 @@ Edit hull surfaces through a control mesh, calculate hydrostatics and stability,
 <a href="FreeShip-Qt/docs/assets/readme/raw/plates.png"><img src="FreeShip-Qt/docs/assets/readme/raw/plates.png" alt="Plate development. Arrange flattened plates on a 2D canvas and inspect their outlines." width="700"></a>
 
 *Plate development. Arrange flattened plates on a 2D canvas and inspect their outlines.*
+
+<a name="fs26-new"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="20"> What is new in FreeShip 26
 
@@ -104,6 +95,8 @@ In the Windows development build, open **Heavy Tools → OpenFOAM** to submit a 
 <a href="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png"><img src="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png" alt="Windows development build. OpenFOAM longitudinal-force curves and time-window statistics for two cases." width="800"></a>
 
 *Windows development build. OpenFOAM longitudinal-force curves and time-window statistics for two cases.*
+
+<a name="fs26-fixes"></a>
 
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="20"> Bugs fixed from the original FreeShip
 
@@ -278,6 +271,8 @@ The original version refers to FREE!ship Plus in Lazarus at [commit 1de17e99](ht
 
 [Record 22](FreeShip-Qt/docs/upstream-fixes/catalog.md#u22)
 
+<a name="fs26-install"></a>
+
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="20"> Installation
 
 ### <img src="FreeShip-Qt/docs/assets/readme/contents/windows.png" alt="" width="20"> Windows
@@ -306,6 +301,8 @@ macOS 15 or later
 
 > <img src="FreeShip-Qt/docs/assets/readme/contents/warning.png" alt="" width="16"> Apple has yet to notarize these packages. If macOS blocks the first launch, verify that the file came from the project’s release page and follow Apple’s instructions. [Apple support instructions](https://support.apple.com/en-us/102445)
 
+<a name="fs26-credits"></a>
+
 ## <img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="20"> Credits
 
 ### Upstream projects
@@ -321,129 +318,3 @@ Thanks to Martijn van Engeland for creating FREE!ship, Timoshenko Victor F. for 
 FreeShip 26 is released under the GPLv3 or later. Bundled external calculation tools have their own distribution terms.
 
 [License](COPYING) · [Attribution and sources](NOTICE.md) · [External calculation tools](FreeShip-Qt/docs/CALCULATION-TOOLS.md) · [Back to top](#fs26-top)
-
-<!-- readme-text:end -->
-
-</details>
-
-<a name="fs26-appearance"></a>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/appearance.webp" width="540" alt="What it looks like"></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/interface-1.webp" width="540" alt="The four-view workspace. Check the lines in orthographic views and inspect the overall hull in perspective."></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/main-window.png" title="The four-view workspace. Check the lines in orthographic views and inspect the overall hull in perspective.">Open the full-size screenshot</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/interface-2.webp" width="540" alt="Lines plan. Profile, body plan and half-breadth plan on one sheet."></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/linesplan.png" title="Lines plan. Profile, body plan and half-breadth plan on one sheet.">Open the full-size screenshot</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/interface-3.webp" width="540" alt="Plate development. Arrange flattened plates on a 2D canvas and inspect their outlines."></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/raw/plates.png" title="Plate development. Arrange flattened plates on a 2D canvas and inspect their outlines.">Open the full-size screenshot</a></p>
-
-<a name="fs26-new"></a>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/new.webp" width="540" alt="What is new in FreeShip 26"></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-01.webp" width="540" alt="Multiple models and live comparison"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/document-tabs.png" title="Switching between open hull models in one window.">Open the full-size screenshot 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/station-comparison.png" title="Transverse-section comparison. The reference and current hull sections are shown together.">Open the full-size screenshot 2</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-02.webp" width="540" alt="Loading conditions and results tables"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/loading-conditions.png" title="Loading conditions workspace. The full-load case shows its tanks and the fixed weights shared by all cases.">Open the full-size screenshot</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-03.webp" width="540" alt="Station templates and slotted mould frames"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/station-template.png" title="Station template preview with a 6 mm shell-thickness allowance.">Open the full-size screenshot 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/station-assembly-guide.png" title="A4 assembly guide. Align the sheets using the page numbers and registration marks.">Open the full-size screenshot 2</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-04.webp" width="540" alt="Hull shells for 3D printing"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/print-hull-stl.png" title="Exported STL shell. The finished hull in this example is 250 mm long.">Open the full-size screenshot 1</a> · <a href="FreeShip-Qt/docs/assets/readme/en/print-hull-cross-section.png" title="Cross-section of the same STL showing the outer wall, inner wall and sheer edge.">Open the full-size screenshot 2</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-05.webp" width="540" alt="OBJ import modes"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/obj-import.png" title="OBJ import dialog. Hull surface fitting lets you adjust the maximum permitted sampled deviation.">Open the full-size screenshot</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-06.webp" width="540" alt="Crash recovery and background calculations"></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/feature-07.webp" width="540" alt="OpenFOAM integration in progress"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/openfoam-case-comparison.png" title="Windows development build. OpenFOAM longitudinal-force curves and time-window statistics for two cases.">Open the full-size screenshot</a></p>
-
-<a name="fs26-fixes"></a>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fixes.webp" width="540" alt="Bugs fixed from the original FreeShip"></p>
-
-<p align="center"><a href="https://github.com/markmal/freeship-plus-in-lazarus/tree/1de17e99fb2b1cc559cdf27c5cafb595a627a641">commit 1de17e99</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md">Full upstream issue catalog</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-1-1.webp" width="540" alt="A failed save could leave an incomplete project file; Opening an unreadable file could discard the current work"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u01">Record 01</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u02">Record 02</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-1-2.webp" width="540" alt="Stalled file I/O could hang the application; A corrupt FBM file could load with incorrect geometry"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u03">Record 03</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u04">Record 04</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-1-3.webp" width="540" alt="A failed rebuild could prevent further refreshes; Loading could notify listeners before the model was ready"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u08">Record 08</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u09">Record 09</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-1-4.webp" width="540" alt="Cancelling an operation could erase redo history; Importing a JPEG background image could fail"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u10">Record 10</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u14">Record 14</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-1-5.webp" width="540" alt="Some legacy FBM models would not open"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u17">Record 17</a> · <a href="https://github.com/markmal/freeship-plus-in-lazarus/issues/111">Upstream issue #111</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-2-1.webp" width="540" alt="Incorrect density and displacement mass conversions; Section positions could shift when switching units"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u05">Record 05</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u06">Record 06</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-2-2.webp" width="540" alt="The largest immersed transverse section depended on hull position; The hydrostatic draught table could repeat its last entry"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u07">Record 07</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u12">Record 12</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-2-3.webp" width="540" alt="Hydrostatic calculations wrote a file implicitly; Generating a report could deform the hull or ignore settings"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u15">Record 15</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u18">Record 18</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-2-4.webp" width="540" alt="Incorrect integration for moonpools and multiple hulls; Points that missed the target displacement could enter the GZ curve"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u19">Record 19</a> · <a href="https://github.com/markmal/freeship-plus-in-lazarus/blob/1de17e99fb2b1cc559cdf27c5cafb595a627a641/Units/FreeHydrostaticCalc.inc#L1214-L1246">Record 23</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u23">Reproduction notes</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-3-1.webp" width="540" alt="An external solver failure could leave the application waiting or reading results; STL export could add unwanted mirrored faces"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u11">Record 11</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u13">Record 13</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-3-2.webp" width="540" alt="Incorrect plate development error and candidate scoring; Incorrect XML and reference positions in Archimedes HLL export"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u16">Record 16</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u20">Record 20</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/fix-3-3.webp" width="540" alt="PAM export used the inverse feet-to-metres conversion; Inconsistent machinery inertia units in acceleration and braking calculations"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u21">Record 21</a> · <a href="FreeShip-Qt/docs/upstream-fixes/catalog.md#u22">Record 22</a></p>
-
-<a name="fs26-install"></a>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/install.webp" width="540" alt="Installation"></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/windows.webp" width="540" alt="Windows"></p>
-
-<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-Windows-x64-Setup.exe"><strong>Download the Windows installer</strong></a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/linux.webp" width="540" alt="Linux"></p>
-
-<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-Linux-x86_64.flatpak"><strong>Download the Linux Flatpak</strong></a> · <a href="FreeShip-Qt/docs/linux-install.md">Linux installation guide</a></p>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/macos.webp" width="540" alt="macOS"></p>
-
-<p align="center"><a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-macos-arm64.dmg"><strong>Download for Apple Silicon</strong></a> · <a href="https://github.com/jiangshirong/FreeShip-26/releases/latest/download/FreeShip-26-macos-x86_64.dmg"><strong>Download for Intel</strong></a> · <a href="https://support.apple.com/en-us/102445">Apple support instructions</a></p>
-
-<a name="fs26-credits"></a>
-
-<p align="center"><img src="FreeShip-Qt/docs/assets/readme/visual/en/credits.webp" width="540" alt="Credits"></p>
-
-<p align="center"><a href="FreeShip-Qt/docs/assets/readme/en/about.png" title="Credits in the English About window.">Open the full-size screenshot</a> · <a href="COPYING">License</a> · <a href="NOTICE.md">Attribution and sources</a> · <a href="FreeShip-Qt/docs/CALCULATION-TOOLS.md">External calculation tools</a> · <a href="#fs26-top">Back to top</a></p>
