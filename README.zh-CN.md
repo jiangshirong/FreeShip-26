@@ -8,7 +8,7 @@
 
 用控制网编辑船体曲面，计算静水力与稳性，并从同一份船模生成图纸和制作文件。FreeShip 26 延续 FREE!ship Plus 的建模方式和 FBM 格式，采用 C++ 与 Qt 6。
 
-**[下载与安装](#fs26-install)** · [最新发布](https://github.com/jiangshirong/FreeShip-26/releases/latest)
+**[下载与安装](#fs26-install)** · [最新发布](https://github.com/jiangshirong/FreeShip-26/releases/latest) · [从源码编译](docs/BUILD.md)
 
 [<img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="16"> **软件界面**](#fs26-appearance) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="16"> **新增功能**](#fs26-new) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="16"> **旧版修复**](#fs26-fixes) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="16"> **各系统安装**](#fs26-install) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="16"> **致谢**](#fs26-credits)
 

@@ -8,7 +8,7 @@
 
 Редактируйте поверхность корпуса с помощью управляющей сетки, рассчитывайте гидростатику и остойчивость, выпускайте чертежи и файлы для изготовления по одной модели. FreeShip 26 сохраняет подход к моделированию и формат FBM из FREE!ship Plus и реализован на C++ и Qt 6.
 
-**[Скачать и установить](#fs26-install)** · [Последний выпуск](https://github.com/jiangshirong/FreeShip-26/releases/latest)
+**[Скачать и установить](#fs26-install)** · [Последний выпуск](https://github.com/jiangshirong/FreeShip-26/releases/latest) · [Сборка из исходного кода](docs/BUILD.md)
 
 [<img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="16"> **Интерфейс**](#fs26-appearance) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="16"> **Новые возможности**](#fs26-new) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="16"> **Исправления**](#fs26-fixes) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="16"> **Установка**](#fs26-install) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="16"> **Благодарности**](#fs26-credits)
 

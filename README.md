@@ -8,7 +8,7 @@
 
 Edit hull surfaces through a control mesh, calculate hydrostatics and stability, and produce drawings and fabrication files from the same model. FreeShip 26 carries forward the FREE!ship Plus modelling workflow and FBM format in C++ and Qt 6.
 
-**[Download and install](#fs26-install)** · [Latest release](https://github.com/jiangshirong/FreeShip-26/releases/latest)
+**[Download and install](#fs26-install)** · [Latest release](https://github.com/jiangshirong/FreeShip-26/releases/latest) · [Build from source](docs/BUILD.md)
 
 [<img src="FreeShip-Qt/docs/assets/readme/contents/views.png" alt="" width="16"> **Interface**](#fs26-appearance) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/features.png" alt="" width="16"> **New features**](#fs26-new) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/fixes.png" alt="" width="16"> **Bug fixes**](#fs26-fixes) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/download.png" alt="" width="16"> **Installation**](#fs26-install) &nbsp; · &nbsp; [<img src="FreeShip-Qt/docs/assets/readme/contents/credits.png" alt="" width="16"> **Credits**](#fs26-credits)
 
