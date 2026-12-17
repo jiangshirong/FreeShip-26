@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "openfoam_run.h"
+#include "openfoam_runtime.h"
 #include "document/cfd_geometry.h"
 #include "openfoam_case_templates.h"
 #include "snapshot_sha256.h"
@@ -38,11 +39,11 @@
 namespace fs {
 namespace {
 
-constexpr auto platformPath = "platforms/linuxmingw-w64GccDPInt32Opt";
+
 constexpr auto singlePhaseSolver = "incompressibleFluid";
 constexpr auto freeSurfaceSolver = "incompressibleVoF";
 constexpr auto extensionFoamBuild = "14-cf21a6baebd5";
-constexpr auto propellerReactionLibrary = "fs26PropellerReaction.dll";
+constexpr auto propellerReactionLibrary = foam14::library;
 
 struct Cancelled {};
 
@@ -93,8 +94,8 @@ QJsonObject meshInputHashes(const QDir& folder) {
 
 QJsonObject meshRuntimeHashes(const QDir& runtime) {
     QJsonObject hashes;
-    for (const auto* name : {"blockMesh.exe", "snappyHexMesh.exe"}) {
-        const auto path = QString(platformPath) + "/bin/" + name;
+    for (const auto* name : {"blockMesh", "snappyHexMesh"}) {
+        const auto path = foam14::platform() + "/bin/" + name + foam14::suffix;
         hashes[path] = fileSha256(runtime.filePath(path));
     }
     const auto* quality = "etc/caseDicts/mesh/generation/meshQualityDict.cfg";
@@ -483,6 +484,10 @@ OpenFoamRun::OpenFoamRun(OpenFoamRequest request, std::shared_ptr<const ModelSna
             std::abs(wave.directionDegrees) > openFoamMaxWaveDirectionDegrees)
             fail("Regular waves require hull motion, a positive height at most one seventh of the wavelength, and a direction within 45 degrees of head seas.");
     }
+#ifdef Q_OS_LINUX
+    if (request_.propellerDisk && request_.hullMotion && !request_.meshOnly)
+        fail("Moving propeller disks require the FS26 reaction extension, unavailable on Linux.");
+#endif
     if (request_.propellerDisk) {
         const auto& disk = *request_.propellerDisk;
         if (request_.singlePhase || request_.regularWave ||
@@ -545,7 +550,7 @@ OpenFoamRun::OpenFoamRun(OpenFoamRequest request, std::shared_ptr<const ModelSna
              {"time_step_mode", request_.adaptiveTimeStep ? "adaptive" : "fixed"},
              {"air_density_kg_per_m3", 1.204}}},
         {"runtime", QJsonObject{{"project_directory", runtimeDirectory_.absolutePath()},
-                                {"distribution", "FoamWin, Foundation 14"}, {"mode", "serial"}}},
+                                {"distribution", foam14::distribution}, {"mode", "serial"}}},
         {"completed_stages", QJsonArray{}}
     };
     auto conditions = status_["conditions"].toObject();
@@ -675,30 +680,17 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
                              const QString& runtimePath, const QString& casePath, const QString& logName,
                              const std::function<void()>& poll) {
     checkCancelled();
-#ifdef Q_OS_WIN
-    const auto bin = runtimePath + '/' + platformPath + "/bin";
-    const auto lib = runtimePath + '/' + platformPath + "/lib";
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+    const auto bin = runtimePath + '/' + foam14::platform() + "/bin";
     const bool liveBlockMesh = command == "fs26BlockMesh";
-    const auto executable = liveBlockMesh ? QCoreApplication::applicationDirPath() + "/openfoam/fs26BlockMesh.exe"
-                                          : bin + '/' + command + ".exe";
-    if (!QFileInfo(executable).isFile()) fail("Missing OpenFOAM tool: " + executable);
-
+    const auto executable = liveBlockMesh ? QCoreApplication::applicationDirPath() + "/openfoam/fs26BlockMesh" + foam14::suffix
+                                          : bin + '/' + command + foam14::suffix;
+    if (!QFileInfo(executable).isExecutable()) fail("Missing OpenFOAM tool: " + executable);
     const auto logPath = caseDirectory_.filePath("logs/" + (logName.isEmpty() ? stage : logName) + ".log");
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert("WM_PROJECT", "OpenFOAM");
-    env.insert("WM_PROJECT_VERSION", "14");
-    env.insert("WM_PROJECT_DIR", runtimePath);
-    env.insert("WM_OPTIONS", "linuxmingw-w64GccDPInt32Opt");
-    env.insert("WM_MPLIB", "dummy");
-    env.insert("FOAM_ETC", runtimePath + "/etc");
-    env.insert("FOAM_APPBIN", bin);
-    env.insert("FOAM_LIBBIN", lib);
-    env.insert("FOAM_MPI", "dummy");
-    env.insert("FOAM_RUN", casePath);
-    env.remove("FOAM_MPIEXEC");
+    auto env = foam14::environment(runtimePath,casePath);
     if (liveBlockMesh) env.insert("FS26_BLOCK_MESH_PREVIEW", "1");
-    env.insert("PATH", bin + ';' + lib + "/dummy;" + lib + ';' + env.value("PATH"));
 
+#ifdef Q_OS_WIN
     struct ProcessJob {
         HANDLE handle = CreateJobObjectW(nullptr, nullptr);
         ~ProcessJob() { if (handle) CloseHandle(handle); }
@@ -708,6 +700,7 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
     if (!job.handle || !SetInformationJobObject(job.handle, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
         fail("Cannot create the OpenFOAM process group.");
 
+#endif
     QProcess process;
     const auto previousWorker = status_["worker_pid"].toInteger();
     const auto restoreWorker = qScopeGuard([&] {
@@ -721,7 +714,9 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
     process.setStandardInputFile(QProcess::nullDevice());
     process.setProcessChannelMode(QProcess::MergedChannels);
     process.setStandardOutputFile(logPath);
+#ifdef Q_OS_WIN
     process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) { args->flags |= CREATE_NO_WINDOW; });
+#endif
     process.start();
     try {
         while (process.state() == QProcess::Starting) {
@@ -731,6 +726,7 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
         if (process.error() == QProcess::FailedToStart) fail(command + " could not start: " + process.errorString());
         if (process.state() == QProcess::Running) {
             const auto pid = process.processId();
+#ifdef Q_OS_WIN
             auto handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
                                       FALSE, DWORD(pid));
             if (handle) {
@@ -740,6 +736,7 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
                 CloseHandle(handle);
                 if (!attached) fail("Cannot track the OpenFOAM process group.");
             } else if (!process.waitForFinished(1)) fail("Cannot track the OpenFOAM process.");
+#endif
             status_["worker_pid"] = double(pid);
             updateStatus("running", stage);
         }
@@ -751,7 +748,9 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
         checkCancelled();
     } catch (...) {
         if (process.state() != QProcess::NotRunning) {
+#ifdef Q_OS_WIN
             TerminateJobObject(job.handle, 1);
+#endif
             process.kill();
             process.waitForFinished(3000);
         }
@@ -1488,13 +1487,14 @@ fs26Slice
         writeFile(scratch.filePath(dictionaryPath), foamHeader(function.toLatin1()) + dictionary);
 #ifdef Q_OS_WIN
         const OpenFoamPath casePath(scratch.absolutePath()), runtimePath(runtimeDirectory_.absolutePath());
+        const auto sampleRoot=runtimePath.path(), sampleCase=casePath.path();
+#else
+        const auto sampleRoot=runtimeDirectory_.absolutePath(), sampleCase=scratch.absolutePath();
+#endif
         const auto log = runTool("foamPostProcess", stage,
             {"-dict", dictionaryPath, "-time", sampling_.timeDirectory, "-fields", QString::fromLatin1(fieldNames)},
-            runtimePath.path(), casePath.path());
+            sampleRoot, sampleCase);
         if (!log.trimmed().endsWith("End")) fail("OpenFOAM did not finish sampling.");
-#else
-        fail("This OpenFOAM calculation profile requires the native Windows FoamWin 14 runtime.");
-#endif
         checkCancelled();
         const QDir results(scratch.filePath("postProcessing/" + function + '/' + sampling_.timeDirectory));
         if (line) {
@@ -1735,7 +1735,7 @@ void OpenFoamRun::run() {
             beginStage("background_mesh");
             const auto liveDirectory = caseDirectory_.filePath("meshPreview/live");
             const bool previewAvailable = build.captured(1) == extensionFoamBuild &&
-                QFileInfo(QCoreApplication::applicationDirPath() + "/openfoam/fs26BlockMesh.exe").isFile() &&
+                QFileInfo(QCoreApplication::applicationDirPath() + "/openfoam/fs26BlockMesh" + foam14::suffix).isFile() &&
                 QDir().mkpath(liveDirectory);
             bool liveSucceeded = false;
             if (previewAvailable) {

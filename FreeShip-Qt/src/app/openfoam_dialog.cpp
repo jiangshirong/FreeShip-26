@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "openfoam_dialog.h"
+#include "openfoam_component.h"
+#include <QProgressBar>
 #include "openfoam_choice_table.h"
 #include "calculation_plot.h"
 #include "model_session.h"
@@ -71,7 +73,6 @@ protected:
     }
 };
 
-constexpr auto readyRuntime = "OpenFOAM-14/etc/configDict";
 constexpr auto runSetting = "OpenFOAM/installationDirectory";
 constexpr auto outputSetting = "OpenFOAM/outputDirectory";
 struct Stage { const char* id; const char* caption; const char* artifact; };
@@ -101,27 +102,105 @@ QString stageCaption(const QString& id) {
     return {};
 }
 
-bool runtimeAvailable(const QString& path) {
-    if (path.isEmpty() || !QDir::isAbsolutePath(path)) return false;
-    QDir root(path);
-    if (root.exists(readyRuntime)) root.cd("OpenFOAM-14");
-    const auto bin = QStringLiteral("platforms/linuxmingw-w64GccDPInt32Opt/bin/");
-    if (!root.exists("etc/configDict")) return false;
-    for (const auto* tool : {"surfaceCheck", "blockMesh", "snappyHexMesh", "checkMesh", "setWaves", "foamRun", "foamPostProcess", "foamToVTK"})
-        if (!QFileInfo(root.filePath(bin + tool + ".exe")).isFile()) return false;
-    return true;
-}
+bool runtimeAvailable(const QString& path) { return fs::foam14::available(path); }
 
 QString initialRuntime() {
-    const auto configured = QSettings().value(runSetting).toString();
-    if (runtimeAvailable(configured)) return configured;
-    const auto environment = qEnvironmentVariable("FREESHIP_OPENFOAM");
-    if (runtimeAvailable(environment)) return environment;
-    const auto portable = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
-                          + "/FreeShip26/OpenFOAM/FoamWin-14";
-    if (runtimeAvailable(portable)) return portable;
-    return configured;
+    const QStringList candidates{
+        QSettings().value(runSetting).toString(), qEnvironmentVariable("FREESHIP_OPENFOAM"),
+        fs::foam14::managedPath(), fs::foam14::parentPath() + '/' + fs::foam14::folder,
+#ifdef Q_OS_LINUX
+        QStringLiteral("/opt/openfoam14"),
+#endif
+    };
+    for (const auto& path:candidates) if (runtimeAvailable(path)) return path;
+    return {};
 }
+
+#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && defined(Q_PROCESSOR_X86_64))
+QWidget* componentPanel(QLineEdit* runtime) {
+    using namespace fs::foam14;
+    auto* panel=new QWidget(runtime->parentWidget());
+    panel->setObjectName("OpenFoamComponent");
+    auto* box=new QVBoxLayout(panel);
+    box->setContentsMargins(0,0,0,0);
+    auto* info=new QLabel(panel);
+    info->setWordWrap(true);
+#ifdef Q_OS_LINUX
+    bindUiText(info,"text","OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB");
+#else
+    bindUiText(info,"text","OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB");
+#endif
+    box->addWidget(info);
+    auto* row=new QHBoxLayout;
+    box->addLayout(row);
+    auto button=[&](const char* label,const char* id) {
+        auto* result=new QPushButton(panel);
+        result->setObjectName(id);
+        bindUiText(result,"text",label);
+        row->addWidget(result);
+        return result;
+    };
+    auto* online=button("下载并安装","OpenFoamInstall");
+    auto* offline=button("选择离线包","OpenFoamOffline");
+    offline->setToolTip(QString::fromLatin1(url));
+    auto* progress=new QProgressBar(panel);
+    row->addWidget(progress,1);
+    auto* stop=button("停止安装","OpenFoamStopInstall");
+    auto* status=new StudioMessage(StudioMessageRole::Warning);
+    box->addWidget(status);
+    status->hide();
+    const auto busy=[=](bool active) {
+        online->setVisible(!active);
+        offline->setVisible(!active);
+        progress->setVisible(active);
+        stop->setVisible(active);
+        stop->setEnabled(active);
+    };
+    busy(false);
+    const auto sync=[=] { panel->setVisible(!runtimeAvailable(runtime->text())); };
+    QObject::connect(runtime,&QLineEdit::textChanged,panel,sync);
+    sync();
+    const auto begin=[=](const QString& file) {
+        if (const auto found=initialRuntime(); !found.isEmpty()) { runtime->setText(found); return; }
+        auto* job=new Installer;
+        job->offline=file;
+        status->hide();
+        busy(true);
+        progress->setRange(0,100);
+        progress->setValue(0);
+        progress->setFormat("%p%");
+        auto* timer=new QTimer(job);
+        QObject::connect(timer,&QTimer::timeout,panel,[=] {
+            const int value=job->percent;
+            if (value<=100) progress->setValue(value);
+            else { progress->setRange(0,0); progress->setFormat(uiText("正在安装…")); }
+        });
+        timer->start(100);
+        QObject::connect(stop,&QPushButton::clicked,job,[=]{ stop->setEnabled(false); job->requestInterruption(); });
+        QObject::connect(panel,&QObject::destroyed,job,[job]{job->requestInterruption();});
+        QObject::connect(qApp,&QCoreApplication::aboutToQuit,job,[job]{job->requestInterruption();job->wait();});
+        QObject::connect(job,&QThread::finished,panel,[=]{
+            timer->stop();
+            busy(false);
+            if (!job->installed.isEmpty()) {
+                QSettings().setValue(runSetting,job->installed);
+                runtime->setText(job->installed);
+            } else if (!job->error.isEmpty()) {
+                status->setMessage(uiText(job->error),StudioMessageRole::Warning);
+                status->show();
+            }
+        });
+        QObject::connect(job,&QThread::finished,job,&QObject::deleteLater);
+        job->start();
+    };
+    QObject::connect(online,&QPushButton::clicked,panel,[=]{begin({});});
+    QObject::connect(offline,&QPushButton::clicked,panel,[=]{
+        const auto file=studioOpenFile(panel,uiText("选择离线包"),{},QString::fromLatin1(filter));
+        if (!file.isEmpty()) begin(file);
+    });
+    return panel;
+}
+#endif
 
 QString initialOutput() {
     return QSettings().value(outputSetting,
@@ -144,6 +223,12 @@ OpenFoamDialog::OpenFoamDialog(ModelSession* session, QWidget* parent, bool embe
     pages_ = new QTabWidget(this);
     pages_->setObjectName("OpenFoamPages");
     outer->addWidget(pages_, 1);
+    runtime_=new QLineEdit(initialRuntime(),this);
+    runtime_->setObjectName("OpenFoamRuntime");
+    runtime_->hide();
+#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && defined(Q_PROCESSOR_X86_64))
+    outer->insertWidget(0,componentPanel(runtime_));
+#endif
     if (session_) buildParameters();
 
     flow_ = new OpenFoamView(pages_);
@@ -455,10 +540,14 @@ OpenFoamDialog::OpenFoamDialog(ModelSession* session, QWidget* parent, bool embe
     connect(pages_, &QTabWidget::currentChanged, this, [this] { readLog(); });
     if (session_) {
         connect(layers_, &QListWidget::itemChanged, this, [this] { refreshActions(); });
-        connect(runtime_, &QLineEdit::textChanged, this, [this] { refreshActions(); });
+
         connect(output_, &QLineEdit::textChanged, this, [this] { refreshActions(); });
         populateLayers(*session_->model());
     }
+    connect(runtime_, &QLineEdit::textChanged, this, [this] {
+        if (!run_ && runtimeAvailable(runtimePath()) && status_.isEmpty()) feedback_->clear();
+        refreshActions();
+    });
     poll_ = new QTimer(this);
     poll_->setInterval(100);
     connect(poll_, &QTimer::timeout, this, &OpenFoamDialog::readProgress);
@@ -550,7 +639,6 @@ void OpenFoamDialog::buildParameters() {
         });
         return field;
     };
-    runtime_ = pathRow("FoamWin 14 目录", "OpenFoamRuntime", initialRuntime());
     output_ = pathRow("工况输出目录", "OpenFoamOutput", initialOutput());
     auto* columns = new ParameterColumns(parameters_);
     parameterLayout->addWidget(columns);
@@ -627,7 +715,9 @@ void OpenFoamDialog::buildParameters() {
     method("静水运动","stillWaterMotion","静水自由升沉与纵倾");
     method("规则波运动","regularWaveMotion","规则波自由升沉与纵倾");
     method("桨盘 · 固定船体","propellerDisk","桨盘推进（固定船体）");
+#ifdef Q_OS_WIN
     method("桨盘 · 自由运动","propellerDiskMotion","桨盘推进（自由升沉与纵倾）");
+#endif
     // QFormLayout can allocate only the unwrapped size hint of a spanning field.
     // Reserve the actual button rows on resize and after a language change.
     auto* flow=static_cast<StudioFlowLayout*>(methods->option(0)->parentWidget()->layout());
@@ -946,8 +1036,7 @@ void OpenFoamDialog::startRun(bool meshOnly) {
     input.installationDirectory = QDir::fromNativeSeparators(runtime_->text().trimmed());
     input.outputDirectory = QDir::fromNativeSeparators(output_->text().trimmed());
     if (!runtimeAvailable(input.installationDirectory)) {
-        feedback_->setMessage(uiText("请选择含有求解器和网格工具的 FoamWin 14 目录。"), StudioMessageRole::Warning);
-        runtime_->setFocus();
+        feedback_->setMessage(uiText("请先安装 OpenFOAM 14 仿真组件。"), StudioMessageRole::Warning);
         return;
     }
     if (!QDir::isAbsolutePath(input.outputDirectory) || !QDir().mkpath(input.outputDirectory)) {
@@ -1152,7 +1241,7 @@ void OpenFoamDialog::startSampling() {
     const auto runtime = runtimePath();
     const auto output = outputPath();
     if (!runtimeAvailable(runtime)) {
-        feedback_->setMessage(uiText("请选择 FoamWin 14 目录。"), StudioMessageRole::Warning);
+        feedback_->setMessage(uiText("请先安装 OpenFOAM 14 仿真组件。"), StudioMessageRole::Warning);
         return;
     }
     if (!QDir::isAbsolutePath(output) || !QDir().mkpath(output)) {
@@ -1570,8 +1659,5 @@ void OpenFoamDialog::translate() {
     } else if (state == "cancelled") {
         feedback_->setMessage(uiText("计算已停止。"), StudioMessageRole::Feedback);
     } else if (run_) readProgress();
-    else if (session_ && !runtimeAvailable(runtimePath())) {
-        feedback_->setMessage(uiText("请选择 FoamWin 14 目录。"), StudioMessageRole::Feedback);
-    }
     refreshActions();
 }

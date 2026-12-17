@@ -1412,7 +1412,8 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
         start->click();
         workflowCase("openfoam-invalid-runtime-feedback",
             dialog->property("openfoam_case_path").toString().isEmpty()&&
-            widget<QLabel>(dialog,"OpenFoamStatus")->text().contains("FoamWin 14"));
+            widget<QLabel>(dialog,"OpenFoamStatus")->text().contains("OpenFOAM 14") &&
+            !runtime->isVisible() && widget<QWidget>(dialog,"OpenFoamComponent")->isVisible());
         runtime->setText(runtimePath);
         speed->setValue(5);
         flowModel->option(1)->click();

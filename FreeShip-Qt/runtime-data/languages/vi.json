@@ -6183,6 +6183,21 @@
     "重建平底三角形": "Tam giác đáy phẳng đã dựng lại",
     "已移除退化三角形": "Đã loại bỏ tam giác suy biến",
     "计算副本已临时封闭甲板。": "Đã thêm boong tạm để đóng kín bản sao mô phỏng. ",
-    "原始位置（计算副本已修复）": "Vị trí ban đầu (bản sao mô phỏng đã sửa)"
+    "原始位置（计算副本已修复）": "Vị trí ban đầu (bản sao mô phỏng đã sửa)",
+    "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · Tải xuống 120 MiB, sau khi cài đặt khoảng 635 MiB",
+    "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · Tải xuống 188 MiB, sau khi cài đặt khoảng 705 MiB",
+    "下载并安装": "Tải xuống và cài đặt",
+    "选择离线包": "Chọn gói ngoại tuyến",
+    "停止安装": "Dừng cài đặt",
+    "正在安装…": "Đang cài đặt…",
+    "请先安装 OpenFOAM 14 仿真组件。": "Hãy cài đặt thành phần mô phỏng OpenFOAM 14 trước.",
+    "组件包版本或校验值不匹配，请重新下载。": "Phiên bản hoặc tổng kiểm tra của gói không khớp. Hãy tải lại gói.",
+    "无法写入仿真组件，请检查可用空间和目录权限。": "Không thể ghi thành phần. Hãy kiểm tra dung lượng trống và quyền truy cập thư mục.",
+    "无法解压仿真组件，请检查系统解压工具和可用空间。": "Không thể giải nén thành phần. Hãy kiểm tra công cụ giải nén của hệ thống và dung lượng trống.",
+    "组件下载失败，请重试或选择离线包。": "Tải xuống thất bại. Hãy thử lại hoặc chọn gói ngoại tuyến.",
+    "另一个窗口正在安装仿真组件，请稍后重试。": "Một cửa sổ khác đang cài đặt thành phần. Hãy thử lại sau.",
+    "已有组件目录不完整，请检查后重试。": "Thư mục thành phần hiện tại thiếu tệp. Hãy kiểm tra và thử lại.",
+    "安装仿真组件需要至少 1 GiB 可用空间。": "Cần ít nhất 1 GiB dung lượng trống để cài đặt.",
+    "当前系统无法运行此版本的 OpenFOAM 14。": "Hệ thống này không thể chạy bản dựng OpenFOAM 14 này."
   }
 }

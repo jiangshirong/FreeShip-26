@@ -6183,6 +6183,21 @@
     "重建平底三角形": "Gereconstrueerde bodemdriehoeken",
     "已移除退化三角形": "Verwijderde gedegenereerde driehoeken",
     "计算副本已临时封闭甲板。": "Een tijdelijk dek is toegevoegd aan de simulatiekopie. ",
-    "原始位置（计算副本已修复）": "Oorspronkelijke posities (simulatiekopie hersteld)"
+    "原始位置（计算副本已修复）": "Oorspronkelijke posities (simulatiekopie hersteld)",
+    "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · Download 120 MiB, na installatie ca. 635 MiB",
+    "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · Download 188 MiB, na installatie ca. 705 MiB",
+    "下载并安装": "Downloaden en installeren",
+    "选择离线包": "Offlinepakket kiezen",
+    "停止安装": "Installatie stoppen",
+    "正在安装…": "Installeren…",
+    "请先安装 OpenFOAM 14 仿真组件。": "Installeer eerst de simulatiecomponent OpenFOAM 14.",
+    "组件包版本或校验值不匹配，请重新下载。": "De pakketversie of controlesom komt niet overeen. Download het pakket opnieuw.",
+    "无法写入仿真组件，请检查可用空间和目录权限。": "Kan de component niet schrijven. Controleer de vrije ruimte en de maprechten.",
+    "无法解压仿真组件，请检查系统解压工具和可用空间。": "Kan de component niet uitpakken. Controleer de uitpakprogramma’s van het systeem en de vrije ruimte.",
+    "组件下载失败，请重试或选择离线包。": "Download mislukt. Probeer het opnieuw of kies een offlinepakket.",
+    "另一个窗口正在安装仿真组件，请稍后重试。": "De installatie loopt in een ander venster. Probeer het later opnieuw.",
+    "已有组件目录不完整，请检查后重试。": "De bestaande componentmap is onvolledig. Controleer deze en probeer het opnieuw.",
+    "安装仿真组件需要至少 1 GiB 可用空间。": "Voor de installatie is minstens 1 GiB vrije ruimte nodig.",
+    "当前系统无法运行此版本的 OpenFOAM 14。": "Deze versie van OpenFOAM 14 werkt niet op dit systeem."
   }
 }

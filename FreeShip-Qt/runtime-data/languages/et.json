@@ -6183,6 +6183,21 @@
     "重建平底三角形": "Taastatud lameda põhja kolmnurgad",
     "已移除退化三角形": "Eemaldatud mandunud kolmnurgad",
     "计算副本已临时封闭甲板。": "Simulatsiooni koopiale lisati ajutine tekk. ",
-    "原始位置（计算副本已修复）": "Algsed asukohad (simulatsiooni koopia parandatud)"
+    "原始位置（计算副本已修复）": "Algsed asukohad (simulatsiooni koopia parandatud)",
+    "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · Allalaadimine 120 MiB, paigaldatuna umbes 635 MiB",
+    "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · Allalaadimine 188 MiB, paigaldatuna umbes 705 MiB",
+    "下载并安装": "Laadi alla ja paigalda",
+    "选择离线包": "Vali kohalik pakett",
+    "停止安装": "Peata paigaldus",
+    "正在安装…": "Paigaldamine…",
+    "请先安装 OpenFOAM 14 仿真组件。": "Paigalda esmalt simulatsioonikomponent OpenFOAM 14.",
+    "组件包版本或校验值不匹配，请重新下载。": "Paketi versioon või kontrollsumma ei ühti. Laadi pakett uuesti alla.",
+    "无法写入仿真组件，请检查可用空间和目录权限。": "Komponenti ei saa kirjutada. Kontrolli vaba ruumi ja kausta õigusi.",
+    "无法解压仿真组件，请检查系统解压工具和可用空间。": "Komponenti ei saa lahti pakkida. Kontrolli süsteemi lahtipakkimisvahendeid ja vaba ruumi.",
+    "组件下载失败，请重试或选择离线包。": "Allalaadimine nurjus. Proovi uuesti või vali kohalik pakett.",
+    "另一个窗口正在安装仿真组件，请稍后重试。": "Paigaldamine käib teises aknas. Proovi hiljem uuesti.",
+    "已有组件目录不完整，请检查后重试。": "Komponendi kaustast puuduvad failid. Kontrolli kausta ja proovi uuesti.",
+    "安装仿真组件需要至少 1 GiB 可用空间。": "Paigaldamiseks on vaja vähemalt 1 GiB vaba ruumi.",
+    "当前系统无法运行此版本的 OpenFOAM 14。": "See süsteem ei saa seda OpenFOAM 14 järku käitada."
   }
 }

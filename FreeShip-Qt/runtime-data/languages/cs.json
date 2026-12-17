@@ -6183,6 +6183,21 @@
     "重建平底三角形": "Obnovené trojúhelníky dna",
     "已移除退化三角形": "Degenerované trojúhelníky odstraněny",
     "计算副本已临时封闭甲板。": "Do kopie pro simulaci byla přidána dočasná paluba. ",
-    "原始位置（计算副本已修复）": "Původní polohy (kopie pro simulaci opravena)"
+    "原始位置（计算副本已修复）": "Původní polohy (kopie pro simulaci opravena)",
+    "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · Stažení 120 MiB, po instalaci přibližně 635 MiB",
+    "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · Stažení 188 MiB, po instalaci přibližně 705 MiB",
+    "下载并安装": "Stáhnout a nainstalovat",
+    "选择离线包": "Vybrat offline balíček",
+    "停止安装": "Zastavit instalaci",
+    "正在安装…": "Instalace…",
+    "请先安装 OpenFOAM 14 仿真组件。": "Nejprve nainstalujte simulační komponentu OpenFOAM 14.",
+    "组件包版本或校验值不匹配，请重新下载。": "Verze nebo kontrolní součet balíčku nesouhlasí. Stáhněte ho znovu.",
+    "无法写入仿真组件，请检查可用空间和目录权限。": "Komponentu nelze zapsat. Zkontrolujte volné místo a oprávnění složky.",
+    "无法解压仿真组件，请检查系统解压工具和可用空间。": "Komponentu nelze rozbalit. Zkontrolujte systémové nástroje pro rozbalování a volné místo.",
+    "组件下载失败，请重试或选择离线包。": "Stažení selhalo. Zkuste to znovu nebo vyberte offline balíček.",
+    "另一个窗口正在安装仿真组件，请稍后重试。": "Instalace probíhá v jiném okně. Zkuste to později.",
+    "已有组件目录不完整，请检查后重试。": "Ve složce komponenty chybí soubory. Zkontrolujte ji a zkuste to znovu.",
+    "安装仿真组件需要至少 1 GiB 可用空间。": "Instalace vyžaduje alespoň 1 GiB volného místa.",
+    "当前系统无法运行此版本的 OpenFOAM 14。": "Tento systém nemůže spustit toto sestavení OpenFOAM 14."
   }
 }

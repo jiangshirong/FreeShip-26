@@ -6183,6 +6183,21 @@
     "重建平底三角形": "Triángulos de fondo reconstruidos",
     "已移除退化三角形": "Triángulos degenerados eliminados",
     "计算副本已临时封闭甲板。": "Se añadió una cubierta provisional a la copia de simulación. ",
-    "原始位置（计算副本已修复）": "Posiciones originales (copia de simulación reparada)"
+    "原始位置（计算副本已修复）": "Posiciones originales (copia de simulación reparada)",
+    "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · Descarga de 120 MiB, unos 635 MiB tras la instalación",
+    "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · Descarga de 188 MiB, unos 705 MiB tras la instalación",
+    "下载并安装": "Descargar e instalar",
+    "选择离线包": "Elegir paquete sin conexión",
+    "停止安装": "Detener instalación",
+    "正在安装…": "Instalando…",
+    "请先安装 OpenFOAM 14 仿真组件。": "Instale primero el componente de simulación OpenFOAM 14.",
+    "组件包版本或校验值不匹配，请重新下载。": "La versión o la suma de verificación del paquete no coincide. Vuelva a descargarlo.",
+    "无法写入仿真组件，请检查可用空间和目录权限。": "No se puede escribir el componente. Compruebe el espacio libre y los permisos de la carpeta.",
+    "无法解压仿真组件，请检查系统解压工具和可用空间。": "No se puede extraer el componente. Compruebe las herramientas de descompresión del sistema y el espacio libre.",
+    "组件下载失败，请重试或选择离线包。": "Error de descarga. Vuelva a intentarlo o elija un paquete sin conexión.",
+    "另一个窗口正在安装仿真组件，请稍后重试。": "La instalación está en curso en otra ventana. Inténtelo más tarde.",
+    "已有组件目录不完整，请检查后重试。": "La carpeta del componente está incompleta. Revísela y vuelva a intentarlo.",
+    "安装仿真组件需要至少 1 GiB 可用空间。": "La instalación requiere al menos 1 GiB de espacio libre.",
+    "当前系统无法运行此版本的 OpenFOAM 14。": "Este sistema no puede ejecutar esta compilación de OpenFOAM 14."
   }
 }
