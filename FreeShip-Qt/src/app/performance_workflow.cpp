@@ -595,7 +595,10 @@ void MainWindow::performanceStep(const QString& operation){
             auto* dialog=performanceDialog_;
             QComboBox* series=nullptr;
             for(auto* combo:dialog->findChildren<QComboBox*>())if(combo->property("performance_series").toBool()){series=combo;break;}
-            auto* table=dialog->findChild<QTableView*>();CalculationPlot* plot=nullptr;
+            QPointer<QTableView> table;
+            for(auto* view:dialog->findChildren<QTableView*>())
+                if(view->property("performance_table").toBool()){table=view;break;}
+            CalculationPlot* plot=nullptr;
             for(auto* widget:dialog->findChildren<QWidget*>())if(auto* candidate=dynamic_cast<CalculationPlot*>(widget)){plot=candidate;break;}
             auto* report=dialog->findChild<QScrollArea*>("PerformanceReport");
             auto* status=dialog->findChild<QLabel*>("PerformanceStatus");
@@ -618,9 +621,9 @@ void MainWindow::performanceStep(const QString& operation){
             };
             QApplication::setActiveWindow(dialog);
             const auto chord=[dialog]{
-                auto* target=dialog->focusWidget();if(!target)target=dialog;
+                QPointer<QWidget> target=dialog->focusWidget();if(!target)target=dialog;
                 QKeyEvent press(QEvent::KeyPress,Qt::Key_L,Qt::ControlModifier|Qt::ShiftModifier,"l");QApplication::sendEvent(target,&press);
-                QKeyEvent release(QEvent::KeyRelease,Qt::Key_L,Qt::NoModifier);QApplication::sendEvent(target,&release);
+                QKeyEvent release(QEvent::KeyRelease,Qt::Key_L,Qt::NoModifier);QApplication::sendEvent(target?target.data():dialog,&release);
             };
             const auto before=observe();chord();const auto after=observe();chord();const auto restored=observe();
             workflowArtifacts_["calculation_result_language"]=QJsonArray{before,after,restored};

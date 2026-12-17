@@ -25,18 +25,82 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPromise>
 #include <QScreen>
 #include <QSet>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QStyledItemDelegate>
 #include <QThreadPool>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 namespace {
 constexpr int recentDirectoryRole=Qt::UserRole+2;
+constexpr int recentFormatIconRole=Qt::UserRole+3;
+
+class RecentDirectoriesTree : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        const auto* item=itemAt(event->position().toPoint());
+        if(event->button()==Qt::LeftButton&&(!item||
+           (event->modifiers().testFlag(Qt::ControlModifier)&&item->isSelected()))){
+            setCurrentItem(nullptr);
+            event->accept();
+            return;
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+};
+
+class RecentModelCardDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
+        const auto icon=qvariant_cast<QIcon>(index.data(recentFormatIconRole));
+        if(icon.isNull()){
+            QStyledItemDelegate::paint(painter,option,index);
+            return;
+        }
+        QStyleOptionViewItem card(option);
+        initStyleOption(&card,index);
+        const auto* style=card.widget?card.widget->style():QApplication::style();
+        const auto titleRect=style->subElementRect(QStyle::SE_ItemViewItemText,&card,card.widget);
+        const bool enabled=card.state.testFlag(QStyle::State_Enabled);
+        const bool selected=card.state.testFlag(QStyle::State_Selected);
+        const auto textRole=selected?QPalette::HighlightedText:QPalette::Text;
+        const auto group=!enabled?QPalette::Disabled:card.state.testFlag(QStyle::State_Active)?QPalette::Active:QPalette::Inactive;
+        const auto ink=card.palette.color(group,textRole);
+        // Leave the caption in the native layout, then draw the format icon and text as one centered group.
+        card.palette.setColor(QPalette::Text,Qt::transparent);
+        card.palette.setColor(QPalette::HighlightedText,Qt::transparent);
+        style->drawControl(QStyle::CE_ItemViewItem,&card,painter,card.widget);
+        painter->save();
+        painter->setClipRect(card.rect,Qt::IntersectClip);
+        painter->setFont(card.font);
+        painter->setPen(ink);
+        constexpr int iconSize=21,gap=5,inset=4;
+        const auto metrics=painter->fontMetrics();
+        const auto title=metrics.elidedText(card.text,card.textElideMode,
+            qMax(0,card.rect.width()-2*inset-iconSize-gap));
+        const int textWidth=metrics.horizontalAdvance(title);
+        const QRect row(card.rect.center().x()-(iconSize+gap+textWidth)/2,titleRect.y(),
+                        iconSize+gap+textWidth,titleRect.height());
+        const QRect iconRect(row.left(),row.center().y()-iconSize/2,iconSize,iconSize);
+        const auto textRect=QStyle::visualRect(card.direction,row,row.adjusted(iconSize+gap,0,0,0));
+        icon.paint(painter,QStyle::visualRect(card.direction,row,iconRect),Qt::AlignCenter,
+                   !enabled?QIcon::Disabled:selected?QIcon::Selected:QIcon::Normal);
+        const int baseline=row.center().y()+(metrics.ascent()-metrics.descent()+1)/2;
+        painter->drawText(QPoint(textRect.left(),baseline),title);
+        painter->restore();
+    }
+};
 
 QString recentDirectoryKey(const QString& directory){
 #ifdef Q_OS_WIN
@@ -244,7 +308,7 @@ void MainWindow::openRecentFiles(){
     }
     auto* splitter=new QSplitter(Qt::Horizontal,dialog);
     splitter->setChildrenCollapsible(false);
-    auto* tree=new QTreeWidget(splitter);
+    auto* tree=new RecentDirectoriesTree(splitter);
     tree->setObjectName("RecentModelDirectories");
     bindUiText(tree,"accessibleName","目录");
     tree->setHeaderHidden(true);
@@ -253,9 +317,8 @@ void MainWindow::openRecentFiles(){
     tree->setIndentation(17);
     tree->setTextElideMode(Qt::ElideMiddle);
     applyStudioScrollbars(tree);
-    auto* all=new QTreeWidgetItem(tree,{uiText("全部船模")});
-    bindUiRefresh(tree,[all]{all->setText(0,uiText("全部船模"));});
     const auto folderIcon=studioIcon("OpenFile");
+    const auto fbmIcon=studioFormatWindowIcon("FBM");
     QHash<QString,QTreeWidgetItem*> folders;
     QSet<QTreeWidgetItem*> modelFolders;
     auto* list=new QListWidget(splitter);
@@ -265,6 +328,7 @@ void MainWindow::openRecentFiles(){
     list->setMovement(QListView::Static);
     list->setResizeMode(QListView::Adjust);
     list->setUniformItemSizes(true);
+    list->setItemDelegate(new RecentModelCardDelegate(list));
     list->setIconSize(QSize(200,150));
     const QSize cardSize(228,188);
     list->setGridSize(cardSize);
@@ -290,8 +354,12 @@ void MainWindow::openRecentFiles(){
         const QFileInfo file(path);
         auto directory=QDir::cleanPath(file.absolutePath());
         if(!directory.endsWith('/'))directory+='/';
-        modelFolders.insert(addRecentDirectory(directory,all,folders,folderIcon));
-        auto* item=new QListWidgetItem(placeholder,file.fileName(),list);
+        modelFolders.insert(addRecentDirectory(directory,tree->invisibleRootItem(),folders,folderIcon));
+        const bool fbm=file.suffix().compare("fbm",Qt::CaseInsensitive)==0;
+        auto name=file.fileName();
+        if(fbm)name.chop(4);
+        auto* item=new QListWidgetItem(placeholder,name,list);
+        if(fbm)item->setData(recentFormatIconRole,fbmIcon);
         item->setData(Qt::UserRole,path);
         item->setData(recentDirectoryRole,recentDirectoryKey(directory));
         item->setSizeHint(QSize(214,176));
@@ -318,13 +386,14 @@ void MainWindow::openRecentFiles(){
         });
     }
     folders.clear();
-    for(int row=0;row<all->childCount();++row)
-        compactRecentFolderBranches(all->child(row),modelFolders);
+    for(int row=0;row<tree->topLevelItemCount();++row)
+        compactRecentFolderBranches(tree->topLevelItem(row),modelFolders);
     tree->sortItems(0,Qt::AscendingOrder);
     tree->expandAll();
-    tree->setCurrentItem(all);
     list->setFocus();
-    connect(tree,&QTreeWidget::currentItemChanged,dialog,[list](QTreeWidgetItem* folder){
+    connect(tree,&QTreeWidget::itemSelectionChanged,dialog,[tree,list]{
+        const auto selected=tree->selectedItems();
+        const auto* folder=selected.isEmpty()?nullptr:selected.first();
         const auto directory=folder?recentDirectoryKey(folder->data(0,Qt::UserRole).toString()):QString{};
         list->clearSelection();
         list->setCurrentRow(-1);

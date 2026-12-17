@@ -496,7 +496,18 @@ void PreferencesDialog::buildGraphics(){
     shade->setProperty("preference_field","underwater_display.shade");
     shade->setChecked(underwater["shade"].toBool(underwaterDefaults_.value("shade").toBool(true)));
     surfaceGroup->addRow(shade);
-    spin(surfaceGroup,"underwatercoloralpha",uiText("新船模水下不透明度 (0–255)"),graphic.value("underwatercoloralpha").toInt(),0,255,true);
+    auto* opacity=new QSpinBox;
+    opacity->setRange(0,100);opacity->setSuffix(" %");opacity->setKeyboardTracking(false);
+    opacity->setProperty("preference_field","graphic.underwatercoloralpha");
+    opacity->setValue(qRound(graphic.value("underwatercoloralpha").toInt(255)*100./255));
+    opacity->setToolTip(uiText("0% 使用图层颜色，100% 使用水下颜色。船体透明度由图层设置控制。"));
+    opacity->setEnabled(shade->isChecked());
+    connect(shade,&QCheckBox::toggled,opacity,&QWidget::setEnabled);
+    surfaceGroup->addRow(uiText("水下着色强度"),opacity);
+    connect(opacity,&QSpinBox::valueChanged,this,[this](int percent){
+        auto g=draft_["graphic"].toObject();g["underwatercoloralpha"]=qRound(percent*255./100);
+        draft_["graphic"]=g;scheduleApply();
+    });
     auto* surfaceColors=colorGrid(surfaceGroup);
     const int color=underwater["color"].toInt(underwaterDefaults_.value("color").toInt(graphic["underwatercolor"].toInt()));
     auto* swatch=addColor(surfaceColors,"underwater_display","color",QStringLiteral("水下颜色"),

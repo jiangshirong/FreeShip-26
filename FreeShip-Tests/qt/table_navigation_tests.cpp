@@ -15,6 +15,8 @@
 #include <QDir>
 #include <QFontMetricsF>
 #include <QHeaderView>
+#include <QHelpEvent>
+#include <QToolTip>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QMouseEvent>
@@ -49,7 +51,7 @@ int headerInkHeight(QTableView& table){
     }
     return bottom<top?0:bottom-top+1;
 }
-QJsonObject headerGlyphCoverage(QTableView& table,const QString& out){
+QJsonObject headerGlyphCoverage(QTableView& table,const QString& out,const QStringList& captions){
     const auto* header=table.horizontalHeader();const auto actual=header->viewport()->grab().toImage();
     QImage expected(actual.size(),QImage::Format_ARGB32_Premultiplied);expected.setDevicePixelRatio(actual.devicePixelRatio());
     // Compare glyphs on the same opaque surface. A transparent oracle retains
@@ -63,9 +65,9 @@ QJsonObject headerGlyphCoverage(QTableView& table,const QString& out){
     QPainter painter(&expected);painter.setFont(header->font());painter.setPen(header->palette().color(QPalette::ButtonText));
     const int pad=qMax(1,qRound(6*table.property("studio_table_scale").toDouble()));
     for(int column=0;column<table.model()->columnCount();++column){
-        const auto text=table.model()->headerData(column,Qt::Horizontal).toString();if(notation::contains(text))continue;
+        const auto text=captions[column];if(notation::contains(text))continue;
         const QRect rectangle(header->sectionViewportPosition(column)+pad,0,header->sectionSize(column)-2*pad,header->viewport()->height());
-        // No clipping in the oracle: every glyph of the original label must
+        // No clipping in the oracle: every glyph of the visible label must
         // survive in the actual fitted header, including final punctuation.
         painter.drawText(rectangle,header->defaultAlignment()|Qt::TextDontClip,text);
     }
@@ -73,7 +75,7 @@ QJsonObject headerGlyphCoverage(QTableView& table,const QString& out){
     const auto ink=[](QColor color){return color.alpha()>128&&color.red()<130&&color.green()<150&&color.blue()<150;};
     for(int y=0;y<expected.height();++y)for(int x=0;x<expected.width();++x)if(ink(expected.pixelColor(x,y))){++wanted;if(!ink(actual.pixelColor(x,y)))++missing;}
     for(int column=0;column<table.model()->columnCount();++column){
-        if(notation::contains(table.model()->headerData(column,Qt::Horizontal).toString()))continue;
+        if(notation::contains(captions[column]))continue;
         int a=0,b=0;
         const int left=qRound(header->sectionViewportPosition(column)*actual.devicePixelRatio());
         const int right=qMin(actual.width(),qRound((header->sectionViewportPosition(column)+header->sectionSize(column))*actual.devicePixelRatio()));
@@ -107,6 +109,7 @@ int main(int argc,char** argv){
     formWindow.grab().save(out+"/numeric-form.png");formWindow.hide();
     QStandardItemModel model(48,9);
     const QStringList headers{"X","吃水 = 2.17 m (m²)","横剖面面积","Площадь ватерлинии (m²)","C_b","Layer","Z (m)","Volume (m³)","Weight (t)"};
+    const QStringList captions{"X","吃水 = 2.17 m","横剖面面积","Площадь ватерлинии","C_b","Layer","Z","Volume","Weight"};
     model.setHorizontalHeaderLabels(headers);
     for(int row=0;row<model.rowCount();++row)for(int col=0;col<model.columnCount();++col)
         model.setData(model.index(row,col),QString::number((row+1)*(col+1)*1.234,'f',3));
@@ -116,10 +119,23 @@ int main(int argc,char** argv){
     QTableView table;table.setModel(&model);table.setEditTriggers(QAbstractItemView::NoEditTriggers);table.verticalHeader()->hide();
     table.resize(760,500);configureStudioDataTable(&table);table.show();settle();
     check("shared-controller-installed",table.property("studio_table_navigation").toBool());
+    const auto hover=[](QTableView& view,int column){
+        auto* h=view.horizontalHeader();
+        const QPoint pos(h->sectionViewportPosition(column)+h->sectionSize(column)/2,6);
+        QHelpEvent event(QEvent::ToolTip,pos,h->viewport()->mapToGlobal(pos));
+        QApplication::sendEvent(h->viewport(),&event);
+        const auto hint=QToolTip::text();
+        QToolTip::hideText();return hint;
+    };
+    const auto hint=hover(table,1);
+    check("header-unit-on-demand",hint==headers[1]&&studioSpreadsheetHeading(&table,1)==headers[1]&&
+          studioHeaderCaption(&table,1)==captions[1]&&studioVisibleHeading("Axis (+)")=="Axis (+)"&&
+          studioVisibleHeading("面积（m²）")=="面积"&&studioVisibleHeading("重心\n(mm)")=="重心",
+          {{"hint",hint},{"transfer",studioSpreadsheetHeading(&table,1)}});
     QJsonArray measured;
     bool exact=true;
     for(int col=0;col<model.columnCount();++col){
-        double longest=widthOf(headers[col],table.horizontalHeader()->font());
+        double longest=widthOf(captions[col],table.horizontalHeader()->font());
         for(int row=0;row<model.rowCount();++row)longest=std::max(longest,widthOf(model.index(row,col).data().toString(),table.font()));
         const int actual=table.columnWidth(col);const int target=int(std::ceil(longest))+14;
         exact&=actual>=target&&actual<=target+1;
@@ -146,7 +162,7 @@ int main(int argc,char** argv){
     const int smallInk=headerInkHeight(table);
     check("header-font-and-rendered-ink-scale-down",table.horizontalHeader()->font().pointSizeF()<headerPointSize&&smallInk>0&&smallInk<=initialInk*minimum+3,
           {{"initial_ink_pixels",initialInk},{"fit_ink_pixels",smallInk},{"scale",minimum},{"header_point_size",table.horizontalHeader()->font().pointSizeF()}});
-    const auto glyphs=headerGlyphCoverage(table,out);
+    const auto glyphs=headerGlyphCoverage(table,out,captions);
     check("complete-header-glyphs-survive-fit-zoom",glyphs["expected_ink"].toInt()>0&&glyphs["missing_ink"].toInt()<=2,glyphs);
     check("zoom-out-stops-with-entire-table-visible",table.horizontalScrollBar()->maximum()==0&&table.verticalScrollBar()->maximum()==0,
           {{"scale",minimum},{"horizontal",table.horizontalScrollBar()->maximum()},{"vertical",table.verticalScrollBar()->maximum()}});
@@ -182,7 +198,7 @@ int main(int argc,char** argv){
 
     QStandardItemModel heightModel(4,4);
     heightModel.setHorizontalHeaderLabels({"Weight (t)","X (m)","Y (m)","Z (m)"});
-    const QString groupTitle="Centre of gravity\n(m)";
+    const QString groupTitle="Centre of\ngravity (m)";
     const QString bodyText="First line\nSecond line";
     heightModel.setData(heightModel.index(0,0),bodyText);
     QTableView heightTable;
@@ -205,6 +221,9 @@ int main(int argc,char** argv){
     check("stacked-header-adds-both-measured-tiers",
           headerHeight>=std::ceil(headerFont.height()*3+headerFont.leading())+20,
           {{"height",headerHeight},{"font_height",headerFont.height()}});
+    const auto groupHint=hover(heightTable,1);
+    check("group-header-unit-on-demand",groupHint.contains("(m)")&&groupHint.endsWith(" X")&&
+          studioSpreadsheetHeading(&heightTable,1)==groupTitle+" X",{{"hint",groupHint}});
     const auto* groupedHeader=heightTable.horizontalHeader();
     const int lowerHeight=int(std::ceil(headerFont.height()))+10;
     const QRect lowerTier(groupedHeader->sectionViewportPosition(1)+2,headerHeight-lowerHeight,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "studio_numeric.h"
+#include "studio_numeric_pencil.h"
 #include <QAbstractSpinBox>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
@@ -59,7 +60,14 @@ private:
                 const QRect contents=spin->style()->subControlRect(QStyle::CC_SpinBox,&option,QStyle::SC_SpinBoxEditField,spin);
                 chrome=1000-contents.width();
             }
-            if(edit){const auto margins=edit->textMargins();chrome+=margins.left()+margins.right();}
+            if(edit){
+                const auto margins=edit->textMargins();
+                // The pencil can be hidden during initial layout or while disabled.
+                // Reserve its space before the first resize to avoid a width feedback loop.
+                const int inset=edit->findChild<QWidget*>("studio_numeric_pencil",Qt::FindDirectChildrenOnly)
+                    ?StudioNumericPencil::PreferredInset:0;
+                chrome+=std::max(inset,margins.left())+margins.right();
+            }
             // Two digits of editing room also cover a sign and decimal separator.
             const int room=compact?8:int(std::ceil(metrics.horizontalAdvance("00")))+8;
             required=std::max(required,int(std::ceil(metrics.horizontalAdvance(text)))+chrome+room);

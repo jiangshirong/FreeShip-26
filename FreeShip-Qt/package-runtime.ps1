@@ -7,5 +7,10 @@ param(
 $ErrorActionPreference='Stop'
 $runtimePackageArgs=@((Join-Path $PSScriptRoot 'tools/package_runtime.py'),'--source',[IO.Path]::GetFullPath($FromRuntime),'--output',[IO.Path]::GetFullPath($DeployDir))
 if($KeepLocalSolverReference){$runtimePackageArgs+='--local-solvers'}
-& python @runtimePackageArgs
+$storageGuard = Join-Path (Split-Path $PSScriptRoot -Parent) 'FreeShip-Tests\development_storage.py'
+if (Test-Path -LiteralPath $storageGuard -PathType Leaf) {
+    & python -B $storageGuard --build-dir ([IO.Path]::GetFullPath($DeployDir)) python -B @runtimePackageArgs
+} else {
+    & python @runtimePackageArgs
+}
 if($LASTEXITCODE){throw 'Native runtime packaging failed; the source runtime was not modified.'}

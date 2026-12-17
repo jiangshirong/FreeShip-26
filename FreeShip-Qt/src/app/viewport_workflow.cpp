@@ -206,7 +206,7 @@ void MainWindow::viewportStep(){
                 axis->trigger();popup->hide();
                 HullLight light;light.enabled=true;light.ambient=51;view->setLight(light);
                 for(auto* a:findChildren<QAction*>())
-                    if(QStringList{"visible_0","control_net","section_3","overlay_grid"}.contains(a->property("viewPreference").toString()) && a->isChecked())a->trigger();
+                    if(QStringList{"visible_0","control_net","section_3","overlay_grid","overlay_legend"}.contains(a->property("viewPreference").toString()) && a->isChecked())a->trigger();
             }
             for(size_t i=0;i<views_.size();++i){
                 auto* button=views_[i]->findChild<QToolButton*>("HullDisplayMode");
@@ -218,9 +218,12 @@ void MainWindow::viewportStep(){
                 views_.back()->light().enabled && views_.back()->coordinateAxis()==3 && views_.front()->coordinateAxis()==0);
             for(auto* a:findChildren<QAction*>()){
                 const auto key=a->property("viewPreference").toString();
-                if(QStringList{"visible_0","control_net","section_3","overlay_grid"}.contains(key))
+                if(QStringList{"visible_0","control_net","section_3","overlay_grid","overlay_legend"}.contains(key))
                     workflowCase("persist-"+key,!a->isChecked());
             }
+            workflowCase("persist-legend-on-model-load",std::all_of(views_.begin(),views_.end(),[](auto* canvas){
+                return !canvas->viewSettingsEvidence()["legend_enabled"].toBool();
+            }));
             workflowCase("persist-grid-on-model-load",!views_.back()->gridVisible());
             finishWorkflow();return;
         }
@@ -238,7 +241,7 @@ void MainWindow::viewportStep(){
                 selectionCorners=selectionCorners&&selectRect.x()==displayRect.x()&&
                     (nearBottom?selectRect.bottom()+5==displayRect.top():displayRect.bottom()+5==selectRect.top());
                 const auto entries=picker->menu()->actions();
-                selectionMenus=selectionMenus&&entries.size()==6&&
+                selectionMenus=selectionMenus&&entries.size()==7&&
                     std::all_of(entries.begin(),entries.end(),[](const auto* entry){return entry->isCheckable()&&!entry->icon().isNull();});
                 shortcutLabels&=picker->menu()->property("studio_menu_keycaps").toBool();
                 for(qsizetype j=0;j<entries.size();++j){
@@ -273,8 +276,8 @@ void MainWindow::viewportStep(){
                 keys&&std::equal(views_.begin(),views_.end(),picks.begin(),
                     [](const auto* canvas,HullEntity kind){return canvas->selectionKind()==kind;}));
             grab().save(workflowOutput_+"/viewport-selection-modes.png");
-            const std::array<HullEntity,6> numberedModes{
-                HullEntity::Point,HullEntity::Edge,HullEntity::Face,HullEntity::Layer,HullEntity::Curve,HullEntity::Flowline
+            const std::array<HullEntity,7> numberedModes{
+                HullEntity::Point,HullEntity::Edge,HullEntity::Face,HullEntity::Equipment,HullEntity::Layer,HullEntity::Curve,HullEntity::Flowline
             };
             bool popupKeys=true,popupEscape=true;
             QJsonArray keyObservations;
@@ -292,7 +295,7 @@ void MainWindow::viewportStep(){
                 connect(&useKeys,&QTimer::timeout,this,[&]{
                     sentKeys=true;
                     popupKeys&=popup->isVisible();
-                    for(int number:{2,3,4,5,6,1}){
+                    for(int number:{2,3,4,5,6,7,1}){
                         const int key=Qt::Key_0+number;
                         const auto mode=numberedModes[number-1];
                         QKeyEvent override(QEvent::ShortcutOverride,key,Qt::NoModifier);
@@ -401,6 +404,31 @@ void MainWindow::viewportStep(){
                 workflowCase("legend-along-inner-edge-"+QString::number(i),legend&&oldAbsent);
                 workflowCase("legend-text-matches-display-menu-"+QString::number(i),
                     canvas->viewSettingsEvidence()["legend_text_height"].toInt()==button->menu()->fontMetrics().height());
+            }
+            auto* legendSwitch=findChild<QAction*>("StudioLegend");
+            workflowCase("legend-default-on",legendSwitch&&legendSwitch->isCheckable()&&legendSwitch->isChecked());
+            if(legendSwitch){
+                for(int group=0;group<2;++group){
+                    if(group){
+                        const QStringList modes{"fill","shade_1","shade_2","shade_3"};
+                        for(size_t i=0;i<views_.size();++i)if(!switchMode(views_[i],modes[i]))return;
+                    }
+                    for(bool visible:{false,true}){
+                        legendSwitch->trigger();
+                        QApplication::processEvents();
+                        bool matches=legendSwitch->isChecked()==visible;
+                        for(auto* canvas:views_){
+                            canvas->grab();
+                            const auto evidence=canvas->viewSettingsEvidence();
+                            matches&=evidence["legend_enabled"].toBool()==visible&&evidence["legend_visible"].toBool()==visible;
+                            if(!visible)for(const auto* name:{"HullOrdinaryEdgeLegend","HullCreaseEdgeLegend"}){
+                                auto* edge=canvas->findChild<QToolButton*>(name);
+                                matches&=edge&&!edge->isVisible();
+                            }
+                        }
+                        workflowCase(QString("legend-toggle-%1-%2").arg(group).arg(visible),matches);
+                    }
+                }
             }
             for(auto* canvas:views_)if(!switchMode(canvas,"wireframe"))return;
         }

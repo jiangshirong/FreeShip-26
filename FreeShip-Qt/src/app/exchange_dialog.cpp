@@ -333,7 +333,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
         objInferCreases_=new QCheckBox(uiText("自动识别折痕"));
         objInferCreases_->setProperty("exchange_field","obj_infer_creases");
         objInferCreases_->setChecked(true);
-        auto* tolerance=new StudioAutomaticNumber("按船壳大小", "最大允许采样偏差 (mm)");
+        auto* tolerance=new StudioAutomaticNumber("按船壳大小", "最大允许采样偏差 (mm)", true);
         tolerance->automatic->setObjectName("ObjToleranceAuto");
         tolerance->automatic->setProperty("obj_tolerance_mode", "relative");
         bindUiText(tolerance->automatic, "toolTip", "船壳外接长方体的对角线长度的 0.1%");
@@ -405,7 +405,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
             tabs=new QTabWidget;tabs->setProperty("exchange_tabs",true);form->addRow(tabs);tab(uiText("船体几何"));
             auto parameter=[&](QString label,QString key,double value){auto* edit=new QLineEdit(QString::number(value,'g',12));edit->setProperty("exchange_number",key);references_.insert(key,edit);fields->addRow(label,edit);};
             auto automatic=[&](const QString& label, const QString& key) {
-                auto* input = new StudioAutomaticNumber("按水下船长", label);
+                auto* input = new StudioAutomaticNumber("按水下船长", label, true);
                 input->value->setProperty("exchange_number", key);
                 input->value->setProperty("studio_numeric_fixed_width", true);
                 input->value->setMinimumWidth(120);
@@ -458,7 +458,7 @@ ExchangeDialog::ExchangeDialog(ModelSession& session,bool importing,QString form
     if(format_=="polycad"||format_=="surface"||chineFormat(format_))symmetric_->setChecked(true);
     if(chineFormat(format_))symmetric_->hide();
     if (importing_ && format_ == "surface") {
-        surfaceColumns_ = new StudioAutomaticNumber("按原曲线数量", "拟合网格列数");
+        surfaceColumns_ = new StudioAutomaticNumber("按原曲线数量", "拟合网格列数", true);
         surfaceColumns_->automatic->setObjectName("SurfaceColumnsAuto");
         surfaceColumns_->value->setObjectName("SurfaceColumnsValue");
         surfaceColumns_->manualFallback = QStringLiteral("3");

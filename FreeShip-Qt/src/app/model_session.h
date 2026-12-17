@@ -16,6 +16,7 @@
 #include <QHash>
 class CalculationScheduler;
 struct PreparedSnapshot;
+namespace fs { class OpenFoamRun; struct OpenFoamRequest; }
 #include <functional>
 #include <memory>
 #include <optional>
@@ -64,6 +65,7 @@ public:
     bool savePerformanceSettings(QJsonObject fields);
     bool recordingPerformanceParameters()const{return !pendingPerformance_.isEmpty();}
     void cancelPerformance();
+    fs::OpenFoamRun* startOpenFoam(const fs::OpenFoamRequest& request, QObject& owner) const;
     bool developPlates(const QJsonValue& layerIds=QJsonValue::Undefined);
     bool cadPatches();
     void cancelCad();
@@ -78,6 +80,11 @@ public:
     bool sectionPreviewHistory(bool redo);
     void dropQueuedSectionCommands(){if(editingSections())editorQueue_.clear();}
     bool editingLayerList()const{return busy_&&layerPreviewActive_;}
+    bool canQueueLayerEdits()const{
+        // A queued transform changes geometry and ends the projected edit sequence.
+        return editingLayerList()&&editorQueue_.size()<512
+            &&(editorQueue_.isEmpty()||editorQueue_.last().value("_queued_method")!="topology");
+    }
     bool layerListCommand(const QString& method,QJsonObject fields={});
     void dropQueuedLayerCommands(){if(editingLayerList())editorQueue_.clear();}
     bool sectionHistoryPending()const{for(const auto& request:editorQueue_)if(request.contains("_queued_history"))return true;return false;}
@@ -110,6 +117,7 @@ public:
     bool canRedo() const { return ready() && canRedo_; }
     QString pendingFilePath() const { return !busy_ ? QString{} : method_=="load" ? pendingSource_ : method_=="save" ? pendingSave_ : QString{}; }
     QString sourcePath() const { return sourcePath_; }
+    const QByteArray& sourceFileSha256() const { return sourceVersion_.sha256; }
     QString lastBackupPath()const{return lastBackupPath_;}
     QString modelPath() const { return modelPath_; }
     QString calculationStatePath() const { return calculationState_; }
@@ -143,6 +151,7 @@ public:
     std::function<void(const QJsonObject&)> onCad;
 
 private:
+    void applyStartupAnnotations();
     friend struct SaveConfirmationProbe;
     friend struct BackendExitProbe;
     friend struct BackendRecoveryProbe;

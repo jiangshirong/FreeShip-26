@@ -1,6 +1,7 @@
 // GPL-2.0-or-later. Native document authority; legacy operations are a working
 // adapter, never the owner of the committed history or the user's saved file.
 #include "fbm_codec.h"
+#include "core/equipment_mesh.h"
 #include "group_fixes.h"
 #include "core/platform_process.h"
 #include "preview_image.h"
@@ -25,6 +26,7 @@
 #include "resistance.h"
 #include "plates.h"
 #include "cad_patches.h"
+#include "cfd_geometry.h"
 #include "publication.h"
 #include "preferences.h"
 #include "core/model_snapshot.h"
@@ -51,6 +53,7 @@
 #include <cstdio>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -61,6 +64,13 @@
 #include <windows.h>
 #endif
 namespace {
+void sendResponse(const QJsonObject& response){
+    static std::mutex output;
+    const auto bytes=QJsonDocument(response).toJson(QJsonDocument::Compact);
+    const std::lock_guard<std::mutex> lock(output);
+    std::cout.write(bytes.constData(),bytes.size());
+    std::cout<<'\n'<<std::flush;
+}
 using fs::document::Fbm;
 constexpr auto EncodingKey="fbm_text_encoding";
 Fbm markUtf8(const Fbm& document){
@@ -149,6 +159,7 @@ QJsonObject calculateNativePerformance(const State& state,const QJsonObject& req
     bad("Unknown calculation method");
 }
 class Service {
+    std::shared_future<QJsonObject> pendingAnnotations_;
     std::unique_ptr<fs::RecoveryLease> recovery_;
     QString recoveryRoot_,recoverySource_;
     quint64 recoveryRevision_=0;
@@ -308,8 +319,12 @@ class Service {
                 retired=std::async(std::launch::async,[old=std::move(publication_)]()mutable{old.reset();});
             }else publication_.reset();publicationSource_.reset();publicationBindings_={};}
         else if(!reused) {
+            const bool layerEdit=reuseValidated&&publicationSource_&&
+                (method=="manage_layers"||method=="update_layer"||method=="undo"||method=="redo"||
+                 (method=="update_project"&&request["changes"].toObject().contains("arrangement")));
             auto prepared=std::make_unique<fs::document::Publication>(*state.engine,state.bindings,publication_.get(),
-                method=="load"||interactivePublication,placing);
+                method=="load"||interactivePublication,placing,
+                layerEdit?publicationSource_.get():nullptr,layerEdit?&publicationBindings_:nullptr);
             if(reuseValidated&&(displayOnly||prepared->hasDrawing()))
                 metadata=prepared->metadataChanges(*publication_);
             publication_=std::move(prepared);publicationSource_=state.engine;publicationBindings_=state.bindings;
@@ -332,21 +347,34 @@ class Service {
             const QString preview=directory+"/first-frame";
             if(!QDir().mkpath(preview))bad("Cannot create first-frame directory");
             QJsonObject notice{{"id",request["id"]},{"ok",true},{"first_frame",true},{"document_id",id},{"revision",qint64(rev)}};
-            for(const auto* key:{"model","sections","surface","native_report"}) {
+            const auto keys=display.contains("opening_mesh")
+                ?QStringList{"model","opening_mesh","native_report"}
+                :QStringList{"model","sections","surface","native_report"};
+            for(const auto& key:keys) {
                 const auto from=display[key].toString(),to=preview+'/'+QFileInfo(from).fileName();
-                if(!QFile::copy(from,to))bad("Cannot stage first-frame artifact");notice[key]=to;
+                if(QFileInfo(from).absolutePath()==QFileInfo(to).absolutePath())bad("Invalid first-frame artifact");
+                if(QFileInfo::exists(to)&&!QFile::remove(to))bad("Cannot replace incomplete first-frame artifact");
+                if(!QFile::copy(from,to))bad("Cannot stage first-frame artifact");
+                notice[key]=to;
             }
-            const auto bytes=QJsonDocument(notice).toJson(QJsonDocument::Compact);
-            std::cout.write(bytes.constData(),bytes.size());std::cout<<'\n'<<std::flush;
+            sendResponse(notice);
             delivered=true;
         };
         QJsonObject batchTimings;
-        auto* timing=interactivePublication?&batchTimings:nullptr;
+        const bool layerDisplay=publication_&&publication_->reusedLayerDisplay();
+        auto* timing=(interactivePublication||method=="load"||layerDisplay)?&batchTimings:nullptr;
         std::unique_ptr<fs::SnapshotSurface> parsedSurface;
+        const bool deferAnnotations=method=="load"&&request["defer_annotations"]==true&&
+            state.bindings["faces"].toArray().size()>=12000;
         auto result=frame?frame->output.replay(stage.path(),id,rev):
             metadataOnly?publication_->generateMetadata(stage.path(),*metadata,id,rev):
             publication_->generate(stage.path(),cache,id,rev,displayReady,displayOnly,timing,
-                                   interactivePublication?&parsedSurface:nullptr);
+                                   timing?&parsedSurface:nullptr,deferAnnotations);
+        if(layerDisplay)result["layer_display_reused"]=true;
+        // A pending startup overlay remains valid across an empty-layer edit.
+        // Send it with the new revision so the UI can reject late, stale jobs.
+        if(publication_&&publication_->hasDeferredPresentation())result["annotations_pending"]=true;
+        if(result["annotations_pending"].toBool())pendingAnnotations_=publication_->takePresentation();
         if(displayReady&&!delivered)displayReady(result);
         const double generatedMs=clock.nsecsElapsed()/1e6;
         // This is a hint to parse bytes, not a document acknowledgement. Only
@@ -358,8 +386,7 @@ class Service {
             QJsonObject notice{{"id",request["id"]},{"ok",true},{"point_publication_candidate",true},
                 {"document_id",id},{"revision",qint64(rev)},{"drawing_deferred",result["drawing_deferred"]}};
             for(const auto* key:{"model","scene","dxf","sections","surface","native_report"})notice[key]=result[key];
-            const auto bytes=QJsonDocument(notice).toJson(QJsonDocument::Compact);
-            std::cout.write(bytes.constData(),bytes.size());std::cout<<'\n'<<std::flush;
+            sendResponse(notice);
         }
         fs::ModelSnapshot validated;
         if(frame){
@@ -376,6 +403,7 @@ class Service {
             if(metadata->contains("designer"))validated.designer=(*metadata)["designer"].toString();
             if(metadata->contains("comment"))validated.comment=(*metadata)["comment"].toString();
             if(metadata->contains("created_by"))validated.createdBy=(*metadata)["created_by"].toString();
+            if(metadata->contains("arrangement"))validated.arrangement=metadata->value("arrangement").toObject();
             if(metadata->contains("save_preview"))validated.savePreview=(*metadata)["save_preview"].toBool();
             if(metadata->contains("generate_auxiliary_reports"))validated.generateAuxiliaryReports=(*metadata)["generate_auxiliary_reports"].toBool();
         } else {
@@ -422,7 +450,7 @@ class Service {
         if(hydro_&&hydro_->updateCompatibleSource(*current().engine,current().bindings))return hydro_;
         if(publication_) {
             auto shared=publication_->hydrostatics();
-            if(shared->updateCompatibleSource(*current().engine,current().bindings)){hydro_=shared;return shared;}
+            if(shared&&shared->updateCompatibleSource(*current().engine,current().bindings)){hydro_=shared;return shared;}
         }
         return {};
     }
@@ -565,18 +593,26 @@ class Service {
         response["preview_enabled"]=info["preview"].toObject()["enabled"].toBool()&&previewWritable;
     }
 public:
+    std::shared_future<QJsonObject> takeAnnotations(){return std::move(pendingAnnotations_);}
     Service(){if(!work_.isValid())bad("Cannot create native document workspace");}
     ~Service(){stop();}
-    QJsonObject execute(const QJsonObject& incoming,bool& quit){
+    QJsonObject execute(const QJsonObject& incoming,bool& quit,size_t requestBytes){
         auto request=incoming;const auto previousRevision=revision_;
         QElapsedTimer timer;timer.start();QJsonObject result{{"id",request["id"]},{"ok",false}};
         try{
             integer(request["id"]);auto method=text(request,"method");
+            if(requestBytes>1024*1024){
+                const auto changes=request["changes"].toObject();
+                if(request["method"]!="update_project"||changes.size()!=1||
+                   requestBytes>size_t(1024*1024+fs::arr::meshBytes(changes["arrangement"].toObject())))
+                    bad("Request exceeds 1 MiB");
+            }
             if(method=="quit"){quit=true;result["ok"]=true;state(result);return result;}
             if(method=="document_context"){
                 if(!request["colors"].isArray())bad("Expected context color array");
                 result=fs::document::documentContext(QCoreApplication::applicationDirPath()+"/bridge",request["colors"].toArray());
                 result["id"]=request["id"];result["ok"]=true;result["preferences_engine"]="cpp-preferences";
+                result["cfd_geometry_schema"]=1;
                 result["preferences_ms"]=timer.nsecsElapsed()/1e6;state(result);return result;
             }
             if(method=="load_calculation"){
@@ -758,6 +794,21 @@ public:
             }
             else if(method=="document_status"){
                 result["fbm"]=current().saved->inspect();result["fbm_sha256"]=digest(current().saved->bytes());
+            }else if(method=="export_cfd_geometry"){
+                const auto layerIds=request["layer_ids"];
+                if(!layerIds.isArray()||layerIds.toArray().isEmpty()||layerIds.toArray().size()>10000)
+                    bad("CFD geometry requires 1 to 10000 explicit layer IDs");
+                QSet<fs::EntityId> layers;
+                for(const auto& value:layerIds.toArray()){
+                    const auto id=integer(value,1);
+                    if(layers.contains(id))bad("Duplicate CFD layer ID");
+                    layers.insert(id);
+                }
+                if(!validatedPublication_||validatedPublication_->documentId!=document_||validatedPublication_->revision!=revision_){
+                    request["defer_drawing"]=true;
+                    published(current(),request,document_,revision_);
+                }
+                result=fs::document::writeCfdGeometry(*validatedPublication_,layers,output(request),digest(current().saved->bytes()));
             }else if(method=="hydrostatics"||method=="hydro_defaults"){
                 const bool scoped=method=="hydrostatics"&&request.contains("layer_ids");
                 auto solver=hydro_;
@@ -774,7 +825,7 @@ public:
                 reused=hydro_ && hydro_->updateCompatibleSource(*current().engine,current().bindings);
                 if(!reused && publication_) {
                     auto shared=publication_->hydrostatics();
-                    if(shared->updateCompatibleSource(*current().engine,current().bindings)){hydro_=std::move(shared);reused=true;}
+                    if(shared&&shared->updateCompatibleSource(*current().engine,current().bindings)){hydro_=std::move(shared);reused=true;}
                 }
                 if(!reused)hydro_=std::make_shared<fs::document::Hydrostatics>(*current().engine,current().bindings);
                 hydroSource_=current().engine;hydroBindings_=current().bindings;solver=hydro_;
@@ -792,9 +843,8 @@ public:
                     const auto directory=output(request);
                     std::function<void(int,int)> progress;
                     if(request["report_progress"].toBool())progress=[&](int completed,int total){
-                        const auto notice=QJsonDocument(QJsonObject{{"id",request["id"]},{"ok",true},{"hydro_progress",true},
-                            {"document_id",document_},{"revision",double(revision_)},{"completed",completed},{"total",total}}).toJson(QJsonDocument::Compact);
-                        std::cout.write(notice.constData(),notice.size());std::cout<<'\n'<<std::flush;
+                        sendResponse({{"id",request["id"]},{"ok",true},{"hydro_progress",true},
+                            {"document_id",document_},{"revision",double(revision_)},{"completed",completed},{"total",total}});
                     };
                     auto report=solver->calculate(request,directory+"/cancel.flag",progress);
                     if(scoped)report["layer_ids"]=request["layer_ids"];
@@ -1067,14 +1117,31 @@ int main(int argc,char** argv){
     if(argc==3){bool ok=false;auto pid=app.arguments()[2].toUInt(&ok);if(!ok||!fs::platform::terminateWithParent(pid))return 3;}
 #endif
     try{Service service;bool quit=false;std::string line;
+        std::vector<std::future<void>> annotationJobs;
         while(!quit){
             line.clear();bool over=false;char c;
-            while(std::cin.get(c)&&c!='\n'){if(line.size()<1024*1024)line+=c;else over=true;}
+            while(std::cin.get(c)&&c!='\n'){if(line.size()<1024*1024+fs::arr::meshAllowance)line+=c;else over=true;}
             if(line.empty()&&!std::cin)break;
             QJsonObject response;
-            try{if(over)bad("Request exceeds 1 MiB");response=service.execute(requestJson(QByteArray::fromStdString(line)),quit);}
+            try{
+                if(over)bad("Request exceeds 1 MiB");
+                const auto request=requestJson(QByteArray::fromStdString(line));
+                response=service.execute(request,quit,line.size());
+            }
             catch(const std::exception& e){response={{"id",0},{"ok",false},{"error",QString::fromUtf8(e.what())}};}
-            auto bytes=QJsonDocument(response).toJson(QJsonDocument::Compact);std::cout.write(bytes.constData(),bytes.size());std::cout<<'\n'<<std::flush;
+            sendResponse(response);
+            annotationJobs.erase(std::remove_if(annotationJobs.begin(),annotationJobs.end(),[](auto& job){
+                return job.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+            }),annotationJobs.end());
+            auto annotations=service.takeAnnotations();
+            if(response["ok"].toBool()&&response["annotations_pending"].toBool()&&annotations.valid()){
+                annotationJobs.push_back(std::async(std::launch::async,
+                    [future=std::move(annotations),id=response["document_id"].toString(),rev=response.value("revision")]()mutable{
+                        QJsonValue hydro;
+                        try{hydro=future.get()["hydro"];}catch(const std::exception&){/* Display data is optional. */}
+                        sendResponse({{"startup_annotations",true},{"document_id",id},{"revision",rev},{"hydro",hydro}});
+                    }));
+            }
         }return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -3,6 +3,7 @@
 // migration adapter ModelEdits.pas / SectionEdits.inc. Original authors:
 // Martijn van Engeland, Timoshenko V.F. and Mark Malakanov.
 #include "definition_edit.h"
+#include "core/arrangement.h"
 #include "fbm_text.h"
 #include <QJsonArray>
 #include <QMap>
@@ -148,6 +149,7 @@ LayerPlan planLayers(const Fbm &source,const QJsonObject &bindings,const QJsonOb
     plan.active=r.int32();r.end();
     if (bindings.contains("last_used_layer_id")) plan.last=std::max(plan.last,integer(bindings["last_used_layer_id"],-1,std::numeric_limits<int>::max()));
     plan.high=std::max(plan.high,integer(bindings["high_water"].toObject()["layers"],0,2000000));
+    if(request.isEmpty())return plan;
     const auto findLayer=[&]() {
         const int id=integer(request["layer_id"],1,2000000);
         for (size_t i=0;i<plan.layers.size();++i) if (plan.layers[i].stable==id) return int(i);
@@ -157,7 +159,10 @@ LayerPlan planLayers(const Fbm &source,const QJsonObject &bindings,const QJsonOb
         if (!request["changes"].isObject()) bad("Expected layer changes object");
         return request["changes"].toObject();
     };
+    const auto protectedLayers=fs::arr::references(source.calculationParameters()["arrangement"].toObject());
+    const auto linked=[&](int i){return protectedLayers.contains(getInt(plan.layers[size_t(i)].fields,0));};
     const auto erase=[&](int i) {
+        if(linked(i))bad("Detach sublayers, equipment and fixed weights before deleting the layer");
         if (!plan.layers[size_t(i)].faces.isEmpty()) bad("Only empty layers can be deleted; move their faces first");
         if (plan.layers.size()<=1) bad("Keep at least one layer");
         if (plan.active==i) plan.active=-1;else if (plan.active>i) --plan.active;
@@ -196,7 +201,7 @@ LayerPlan planLayers(const Fbm &source,const QJsonObject &bindings,const QJsonOb
     } else if (request["operation"]=="delete") erase(findLayer());
     else if (request["operation"]=="delete_empty") {
         for (int i=int(plan.layers.size())-1;i>=0;--i)
-            if (plan.layers[size_t(i)].faces.isEmpty() && plan.layers.size()>1) erase(i);
+            if (!linked(i)&&plan.layers[size_t(i)].faces.isEmpty() && plan.layers.size()>1) erase(i);
     } else bad("Unsupported layer operation");
     if (plan.active<0) plan.active=0;
     return plan;
@@ -331,6 +336,27 @@ TopologyEdit writeSections(const Fbm &source,const QJsonObject &bindings,const S
     }
     return {source.withBlocks(blocks),bindings,true};
 }
+}
+TopologyEdit duplicateLayerRecords(const Fbm& source,const QJsonObject& bindings,
+                                   const std::vector<int>& indices,QHash<int,int>& numbers){
+    auto plan=planLayers(source,bindings,{});
+    const int count=int(plan.layers.size());
+    for(int index:indices){
+        if(index<0||index>=count||plan.high>=2000000||plan.last==std::numeric_limits<int>::max())
+            bad("Layer ID budget exhausted");
+        auto l=plan.layers[index];
+        const auto oldNumber=getInt(l.fields,0);
+        l.original=-1;l.stable=++plan.high;l.faces={};
+        patchInt(l.fields,0,++plan.last);
+        if(!l.name.isEmpty()){
+            const auto encoding=bindings["fbm_encoding"].toString();
+            const auto suffix=" ("+QString::number(plan.last)+")";
+            l.name=encodeFbmText(decodeFbmText(l.name,encoding).left(110)+suffix,encoding);
+        }
+        numbers[oldNumber]=plan.last;
+        plan.layers.push_back(std::move(l));plan.changed=true;
+    }
+    return writeLayers(source,std::move(plan));
 }
 bool nativeDefinitionCommand(const QJsonObject &request) {
     const auto method=request["method"].toString();return method=="update_layer" || method=="manage_layers" || method=="sections";

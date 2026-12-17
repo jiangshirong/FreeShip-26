@@ -2,6 +2,10 @@
 #pragma once
 #include <QStringList>
 class QTableView;
+class QHeaderView;
+// Presentation only. Keep model captions intact for transfer and export.
+QString studioVisibleHeading(const QString& text);
+QString studioHeadingHint(const QHeaderView* header,int section);
 struct StudioHeaderGroup {
     QString title;
     int first;

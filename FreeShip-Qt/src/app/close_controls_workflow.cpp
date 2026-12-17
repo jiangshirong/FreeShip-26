@@ -16,6 +16,7 @@
 #include "calculation_layers.h"
 #include "section_dialog.h"
 #include "station_template_dialog.h"
+#include "mold_tooling_dialog.h"
 #include "project_dialog.h"
 #include "preferences_dialog.h"
 #include "recovery_dialog.h"
@@ -645,6 +646,17 @@ void MainWindow::auditCloseControls(){
         for(const auto& method:methods){PerformanceDialog dialog(session_,defaults(method),true,this);observe(&dialog,"calculation-"+method,method=="delft");}
         for(const auto& mode:QStringList{"single","table","cross"}){HydroDialog dialog(session_,mode,{},true,this);observe(&dialog,"hydro-"+mode);}
         {PlatesDialog dialog(session_,true,this);observe(&dialog,"plates");}
+        if(openFoamAction_&&openFoamAction_->isEnabled()){
+            openFoamAction_->trigger();
+            if(auto* dialog=findChild<QDialog*>("OpenFoamDialog")){
+                observe(dialog,"openfoam-resistance",true);dialog->close();
+            }
+        }
+        openMoldTooling();
+        if(moldToolingDialog_){
+            observe(moldToolingDialog_,"mold-tooling");
+            moldToolingDialog_->close();
+        }
         {ProjectDialog dialog(*original,this);observe(&dialog,"project");}
         {SectionDialog dialog(this);dialog.setSnapshot(original);observe(&dialog,"sections");}
         openStationEditor();
@@ -683,7 +695,7 @@ void MainWindow::auditCloseControls(){
             }
             workflowCase("hover-help-" + field, beside && box->text() == label && hint->text() == "?" && shown);
         };
-        checkLayerHint("layer_symmetric", uiText("对称"), uiText("以船体中纵剖面为镜面补出另一舷"));
+
         checkLayerHint("layer_use_for_intersections", uiText("参与剖切"), uiText("参与生成横剖线、纵剖线、水线和斜剖线"));
         const auto layerButtons=layerDialog_->findChildren<QPushButton*>();
         workflowCase("layer-properties-has-no-auto-group-button",layerDialog_->isVisible()&&

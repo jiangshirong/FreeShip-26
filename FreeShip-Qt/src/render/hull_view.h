@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/model_snapshot.h"
+#include "core/mount_pick.h"
 #include "view_lighting.h"
 #include "surface_analysis.h"
 #include "drag_section_compare.h"
@@ -21,9 +22,10 @@ class QMenu;
 class QToolButton;
 
 enum class HullProjection { Profile, Plan, Body, Perspective };
+namespace fs::ga {struct Interior;}
 namespace fs::curveEdit {class Motion;}
 namespace fs::presentation {enum class HullPalettePreview;}
-enum class HullEntity { Point, Edge, Face, Curve, Flowline, Layer };
+enum class HullEntity { Point, Edge, Face, Curve, Flowline, Layer, Equipment };
 enum class BackgroundMode { None, Origin, Scale, Frame, TransparentColor };
 enum class HullTransform { Move, Rotate, Scale, RotateMidship };
 
@@ -31,6 +33,14 @@ enum class HullTransform { Move, Rotate, Scale, RotateMidship };
 // callback; the view never changes the model or regenerates its derived mesh.
 class HullView : public QWidget {
 public:
+    // Immutable camera for drawing auxiliary geometry outside the model pass.
+    struct OverlayCamera {
+        fs::Vec3 center,right,up,depth;
+        QPointF offset;
+        double scale,inverseDistance;
+        quint64 revision;
+    };
+    OverlayCamera overlayCamera() const;
     explicit HullView(QWidget* parent = nullptr);
     ~HullView() override;
     void setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
@@ -57,7 +67,13 @@ public:
     void setPointNudgeStep(double metres);
     void resumePointNudge();
     void cancelPointNudge();
+    void linkPlacementViews(const std::array<HullView*,4>& views);
+    void setDeckPreview(std::shared_ptr<const fs::ga::Interior> deck);
     void setPendingPointMoves(const QVector<fs::PointMove>& moves,bool deferPaint=false);
+    void setHandlePublicationPending(bool pending);
+    void setStartupAnnotations(std::shared_ptr<const fs::ModelSnapshot> snapshot,
+                               std::shared_ptr<const fs::ModelSnapshot> presentation);
+    void discardDeferredHandle();
     void setPlateDiagnosticFaces(const QString& document, quint64 revision, QVector<QVector<fs::Vec3>> faces);
     void setFaceOrientationPreview(QSet<fs::EntityId> conflicts, QSet<fs::EntityId> flipped = {});
     QSet<fs::EntityId> selectedMissingFace(const QSet<fs::EntityId>& selection) const;
@@ -66,6 +82,13 @@ public:
     std::shared_ptr<const fs::ModelSnapshot> snapshot() const;
     void setProjection(HullProjection projection);
     HullProjection projection() const;
+    void setMountProbe(const fs::mount::Probe& probe);
+    std::function<void(std::optional<fs::mount::Hit>)> onMountPick;
+    void setEquipmentSelection(const QStringList& ids);
+    void inheritObjectPerspective(const HullView& source);
+    void setDeviceEnvironment(std::shared_ptr<const fs::ModelSnapshot> hull,const QString& active,int scope);
+    std::function<void(const QString&,bool)> onPickEquipment;
+    std::function<void(const fs::ModelSnapshot&,const QJsonObject&)> onMoveEquipment;
     void setSelectedPoint(fs::EntityId id);
     fs::EntityId selectedPoint() const;
     void setSelectedPoints(QSet<fs::EntityId> ids);
@@ -108,6 +131,7 @@ public:
     void setSectionVisible(int kind,bool enabled);
     void highlightSections(int kind,QSet<int> indices);
     void setGridVisible(bool enabled);
+    void setLegendVisible(bool visible);
     void setHydroVisible(bool enabled);
     bool gridVisible()const;
     bool hydroVisible()const;
@@ -146,6 +170,7 @@ public:
     void panBy(QPointF delta);
     void zoomAt(QPointF anchor, double factor);
     QPointF project(const fs::Vec3& point) const;
+    std::optional<fs::Vec3> pasteOffset(fs::Vec3 anchor,QPointF pixel)const;
     std::optional<fs::Vec3> displayedControlPoint(fs::EntityId id)const;
     QPointF projectControlPoint(fs::EntityId id)const;
     QImage image(qreal devicePixelRatio = 1) const;
@@ -222,6 +247,8 @@ private:
     void fitToViewport(bool resizing);
     bool showsTransformHandles()const;
     bool canTransform()const;
+    bool pressTransformHandle(QPointF position);
+    void resumeDeferredHandle();
     bool beginTransform(int axis,QPointF origin,bool handle,HullTransform tool=HullTransform::Move);
     void refreshTransformEditor();
     void updateTransformEditorWidth();
@@ -229,6 +256,7 @@ private:
     void applyTransformValue(double amount);
     void applyTransformDeltas(const std::array<double,3>& deltas);
     void publishTransformPreview();
+    void sharePlacementPreview(const QJsonObject& placement,std::shared_ptr<const fs::ga::Interior> panels);
     void cancelTransformWithRightClick();
     bool typedTransformValue(double& amount)const;
     void rebuildInfluence();void previewTransform(QPointF cursor);void finishTransform();

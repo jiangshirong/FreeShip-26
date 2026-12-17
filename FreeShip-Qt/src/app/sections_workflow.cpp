@@ -253,7 +253,9 @@ void MainWindow::sectionsStep(const QString& method){
                 QElapsedTimer lag;lag.start();button->click();workflowTimings_["layer_create_feedback_ms"]=lag.nsecsElapsed()/1e6;
                 const auto id=layers_->selectedLayerId();auto* list=layers_->findChild<QListWidget*>("layer_list");
                 workflowCase("create-inserts-editable-row-before-commit",session_.busy()&&!model->layer(id)&&list->count()==model->layers.size()+2&&layers_->findChild<QLineEdit*>("layer_inline_name")&&button->isEnabled());
-                auto* row=list->itemWidget(list->currentItem());auto* eye=row->findChild<QToolButton*>();
+                auto* row=list->itemWidget(list->currentItem());QToolButton* eye=nullptr;
+                for(auto* control:row->findChildren<QToolButton*>())
+                    if(control->property("layer_action")=="visibility"&&control->property("layer_id").toULongLong()==id)eye=control;
                 if(!eye||!eye->isEnabled()||eye->property("layer_action")!="visibility")throw std::runtime_error("Projected layer has no interactive eye");
                 lag.restart();eye->click();workflowTimings_["layer_eye_feedback_ms"]=lag.nsecsElapsed()/1e6;
                 workflowCase("new-layer-eye-and-properties-live-before-create-commit",!eye->isChecked()&&layers_->fieldEditor("thickness")->isEnabled()&&session_.busy());

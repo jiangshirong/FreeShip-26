@@ -4,6 +4,8 @@
 #include "document_create.h"
 #include "point_edit.h"
 #include "geometry_input.h"
+#include "core/laminate.h"
+#include "core/arrangement.h"
 #include <QJsonArray>
 #include <QtEndian>
 #include <algorithm>
@@ -198,6 +200,16 @@ TopologyEdit loadDocument(const Fbm &source,const QJsonObject &context) {
     if(parsed.inspect()["counts"].toObject()["layers"].toInt()>0)
         for(const auto &layer:documentGeometry(parsed).layers)last=std::max(last+1,qint64(layer.layerId));
     if(last>std::numeric_limits<int>::max())bad("Loaded layer ID budget exhausted");
+    // Missing laminate targets remain visible and must never acquire a new layer.
+    const auto laminate=parsed.calculationParameters()["laminate"].toObject();
+    for(const auto& ply:laminate["plies"].toArray())
+        last=std::max(last,ply.toObject()["layer"].toInteger());
+    const auto refs=fs::arr::references(parsed.calculationParameters()["arrangement"].toObject());
+    if(!refs.isEmpty()){
+        QHash<int,int> occurrences;
+        for(const auto& layer:documentGeometry(parsed).layers)++occurrences[layer.layerId];
+        for(int n:refs)if(occurrences.value(n)!=1)bad("Missing or duplicate FBM layer number");
+    }
     bindings["last_used_layer_id"]=last;
     return {working,bindings,false};
 }

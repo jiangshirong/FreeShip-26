@@ -1,7 +1,14 @@
 #include "app/ui_language.h"
 #include "studio_ui.h"
+#include "studio_table.h"
 #include "studio_question.h"
 #include <QDialogButtonBox>
+#include <QHelpEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QStyledItemDelegate>
+#include <QStyleOptionComboBox>
+#include <QTabBar>
 #include <QGridLayout>
 #include "studio_theme.h"
 #include "text_style.h"
@@ -20,6 +27,7 @@
 #include "studio_menu_icons.h"
 #include "studio_read_ui.h"
 #include <QAbstractButton>
+#include <QAbstractSpinBox>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -436,6 +444,188 @@ public:
     }
 };
 
+// Both creation glyphs reserve the lower-right corner for the same plus.
+class SolverIcon final:public QIconEngine {
+    int variant;
+public:
+    explicit SolverIcon(int index):variant(index){}
+    QIconEngine* clone()const override{return new SolverIcon(variant);}
+    QString iconName()override{return "studio-solver-"+QString::number(variant);}
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{return scaledPixmap(size,mode,state,1);}
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal ratio)override{
+        QPixmap image(size*ratio);image.setDevicePixelRatio(ratio);image.fill(Qt::transparent);
+        QPainter painter(&image);paint(&painter,QRect(QPoint(),size),mode,state);return image;
+    }
+    void paint(QPainter* p,const QRect& r,QIcon::Mode mode,QIcon::State)override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);
+        p->translate(QRectF(r).center());
+        const auto scale=qMin(r.width(),r.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
+        const auto ink=studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259);
+        const auto water=studioColor(mode==QIcon::Disabled?0x8c9b96:0x217fac);
+        const bool motion=variant==2||variant==3||variant==5;
+        p->setPen(QPen(ink,1.8,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        if(motion){
+            p->drawPolyline(QPolygonF{{8,6},{12,2},{16,6}});
+            p->drawLine(12,2,12,9);
+        }
+        if(variant>=4){
+            p->save();p->translate(12,motion?16:12);
+            p->setBrush(ink);
+            for(int i=0;i<3;++i){
+                p->drawEllipse(QRectF(-1.4,-6,3,5));p->rotate(120);
+            }
+            p->restore();
+            p->setPen(QPen(water,1.7));p->drawLine(1,12,6,12);p->drawLine(2,16,5,16);
+        }else{
+            p->setBrush(ink);
+            if(variant==1)p->drawEllipse(QRectF(4,11,16,6));
+            else p->drawPolygon(QPolygonF{{3,12},{21,10},{17,16},{6,16}});
+            p->setPen(QPen(water,1.8,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            if(variant==3)p->drawPolyline(QPolygonF{{1,20},{6,18},{12,22},{18,18},{23,20}});
+            else p->drawLine(2,20,22,20);
+            if(variant==1)p->drawLine(2,6,22,6);
+            if(variant==0)p->drawLine(9,7,14,7);
+        }
+        p->restore();
+    }
+};
+
+class ScopeIcon final:public QIconEngine {
+    bool ship;
+public:
+    explicit ScopeIcon(bool ship):ship(ship){}
+    QIconEngine* clone()const override{return new ScopeIcon(ship);}
+    QString iconName()override{return ship?"studio-object-ship":"studio-object-nearby";}
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{return scaledPixmap(size,mode,state,1);}
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal ratio)override{
+        QPixmap image(size*ratio);image.setDevicePixelRatio(ratio);image.fill(Qt::transparent);
+        QPainter painter(&image);paint(&painter,QRect(QPoint(),size),mode,state);return image;
+    }
+    void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
+        const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
+        const auto ink=studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259);
+        p->setPen(QPen(ink,1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
+        if(ship){
+            p->drawPolygon(QPolygonF{{2,12},{22,12},{18,18},{6,18}});
+            p->drawPolyline(QPolygonF{{6,12},{6,8},{10,8},{10,5},{16,5},{16,12}});
+            p->drawLine(2,21,22,21);
+        }else{
+            p->setBrush(ink);p->drawEllipse(QPointF(12,12),3.,3.);
+            p->setBrush(Qt::NoBrush);p->drawEllipse(QPointF(12,12),8.,8.);
+            for(int i=0;i<4;++i){
+                p->drawLine(12,1,12,6);
+                p->translate(12,12);p->rotate(90);p->translate(-12,-12);
+            }
+        }
+        p->restore();
+    }
+};
+
+class ObjectIcon final:public QIconEngine {
+    bool folder,add;
+public:
+    explicit ObjectIcon(bool folder=false,bool add=false):folder(folder),add(add){}
+    QIconEngine* clone()const override{return new ObjectIcon(folder,add);}
+    QString iconName()override{return !add?"studio-object":folder?"studio-add-folder":"studio-add-object";}
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{return scaledPixmap(size,mode,state,1);}
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal ratio)override{
+        QPixmap image(size*ratio);image.setDevicePixelRatio(ratio);image.fill(Qt::transparent);
+        QPainter painter(&image);paint(&painter,QRect(QPoint(),size),mode,state);return image;
+    }
+    void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
+        const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
+        const auto ink=studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259);
+        p->setPen(QPen(ink,1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
+        if(!folder){
+            // A triangle, disc and square read as a collection even at 16 px.
+            if(add)p->scale(.78,.78);
+            p->setBrush(ink);
+            p->drawPolygon(QPolygonF{{12,2},{17,10},{7,10}});
+            p->drawEllipse(QRectF(2.5,13,8,8));
+            p->setBrush(Qt::NoBrush);
+            p->drawRoundedRect(QRectF(14,13,7.5,8),1,1);
+            if(!add){p->restore();return;}
+            p->scale(1/.78,1/.78);
+        }else{
+            p->drawPolyline(QPolygonF{{11,19},{2,19},{2,5},{8,5},{10,7},{20,7},{20,11}});
+            p->drawLine(2,10,20,10);
+        }
+        p->setPen(QPen(ink,2.1,Qt::SolidLine,Qt::RoundCap));
+        p->drawLine(14,18,22,18);p->drawLine(18,14,18,22);p->restore();
+    }
+};
+
+class StructureIcon final:public QIconEngine {
+    QString kind;
+public:
+    explicit StructureIcon(const QString& key):kind(key){}
+    QIconEngine* clone()const override{return new StructureIcon(kind);}
+    QString iconName()override{return "studio-"+kind.toLower();}
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{return scaledPixmap(size,mode,state,1);}
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal ratio)override{
+        QPixmap image(size*ratio);image.setDevicePixelRatio(ratio);image.fill(Qt::transparent);
+        QPainter painter(&image);paint(&painter,QRect(QPoint(),size),mode,state);return image;
+    }
+    void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
+        const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        if(kind!="Compartment"){
+            const auto ink=p->pen().color();
+            QPainterPath hull;
+            p->setBrush(Qt::NoBrush);
+            if(kind=="Platform"){
+                // End view, with the horizontal platform spanning the hull.
+                hull.moveTo(2,5);hull.cubicTo(3,15,5,19,12,21);
+                hull.cubicTo(19,19,21,15,22,5);
+                p->drawPath(hull);
+                p->fillRect(QRectF(3,9,18,3.5),ink);
+            }else{
+                // Bow up in both plan views so the partition reads directly.
+                hull.moveTo(5,21);hull.lineTo(5,12);
+                hull.quadTo(5,5,12,1.5);hull.quadTo(19,5,19,12);
+                hull.lineTo(19,21);hull.closeSubpath();
+                p->drawPath(hull);
+                p->fillRect(kind=="TransverseBulkhead"?QRectF(5,11,14,3.5):QRectF(10.25,2.5,3.5,18.5),ink);
+            }
+            p->restore();return;
+        }
+        // A framed hull section with the enclosed middle bay shaded.
+        auto fill=p->pen().color();fill.setAlpha(65);
+        p->setBrush(fill);
+        p->drawRect(QRectF(8,4,8,16));
+        p->setBrush(Qt::NoBrush);
+        QPainterPath shell;shell.moveTo(2,4);shell.lineTo(22,4);
+        shell.lineTo(22,12);shell.quadTo(22,20,16,20);
+        shell.lineTo(8,20);shell.quadTo(2,20,2,12);shell.closeSubpath();
+        p->drawPath(shell);p->restore();
+    }
+};
+
+class EquipmentIcon final:public QIconEngine {
+public:
+    QIconEngine* clone()const override{return new EquipmentIcon;}
+    QString iconName()override{return "studio-equipment";}
+    QPixmap pixmap(const QSize& size,QIcon::Mode mode,QIcon::State state)override{return scaledPixmap(size,mode,state,1);}
+    QPixmap scaledPixmap(const QSize& size,QIcon::Mode mode,QIcon::State state,qreal ratio)override{
+        QPixmap image(size*ratio);image.setDevicePixelRatio(ratio);image.fill(Qt::transparent);
+        QPainter painter(&image);paint(&painter,QRect(QPoint(),size),mode,state);return image;
+    }
+    void paint(QPainter* p,const QRect& rect,QIcon::Mode mode,QIcon::State)override{
+        p->save();p->setRenderHint(QPainter::Antialiasing);p->translate(QRectF(rect).center());
+        const auto scale=qMin(rect.width(),rect.height())/24.;p->scale(scale,scale);p->translate(-12,-12);
+        p->setPen(QPen(studioColor(mode==QIcon::Disabled?0x8c9b96:0x2c6259),1.7,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        p->setBrush(Qt::NoBrush);
+        p->drawRoundedRect(QRectF(3,6,18,13),2,2);
+        p->drawPolyline(QPolygonF{{8,6},{8,3},{16,3},{16,6}});
+        p->drawEllipse(QPointF(9,12.5),3.2,3.2);
+        p->drawLine(15,11,18,11);p->drawLine(15,14,18,14);
+        p->drawLine(6,19,6,21);p->drawLine(18,19,18,21);p->restore();
+    }
+};
+
 class ImportIcon final:public QIconEngine {
 public:
     QIconEngine* clone()const override{return new ImportIcon;}
@@ -543,6 +733,7 @@ const QHash<QChar, QList<QPolygonF>>& formatLetterStrokes() {
         {'H', {{{0,0},{0,8}},{{5,0},{5,8}},{{0,4},{5,4}}}},
         {'I', {{{.7,0},{4.3,0}},{{2.5,0},{2.5,8}},{{.7,8},{4.3,8}}}},
         {'J', {{{5,0},{5,6.4},{3.5,8},{1.5,8},{0,6.6}}}},
+        {'K', {{{0,0},{0,8}},{{5,0},{0,4.5},{5,8}}}},
         {'L', {{{0,0},{0,8},{5,8}}}},
         {'M', {{{0,8},{0,0},{2.5,4},{5,0},{5,8}}}},
         {'N', {{{0,8},{0,0},{5,8},{5,0}}}},
@@ -612,8 +803,12 @@ public:
         painter->drawPolyline(title_?QPolygonF{{16,1.5},{16,8},{22.5,8}}:QPolygonF{{35,2.5},{35,8.5},{41,8.5}});
         painter->setPen(QPen(lettering, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         constexpr qreal advance = 7.5;
-        const qreal width=5+advance*(format_.size()-1),scale=title_?qMin(1.,20./width):1.;
-        painter->translate((logical.width()-width*scale)/2,title_?10.:8.5);painter->scale(scale,1);
+        const qreal width=5+advance*(format_.size()-1);
+        // Keep the letter strokes inset from the paper edge and below the fold.
+        const QRectF label=title_?QRectF(4.5,10.5,15.,8.):QRectF(4.,8.5,36.,8.);
+        const qreal scale=qMin(1.,label.width()/width);
+        painter->translate(label.center().x()-width*scale/2,label.top());
+        painter->scale(scale,1);
         const auto& letters = formatLetterStrokes();
         for (const auto letter : format_) {
             const auto strokes = letters.constFind(letter);
@@ -812,6 +1007,14 @@ protected:
         paintToggleMark(painter,visual(gutter).center(),isEnabled(),isChecked()?1:0);
     }
 };
+
+// Two-column property forms use ordinary, non-selectable cells as row
+// headings. Keep the full model text for copying, accessibility and export.
+static bool studioPropertyHeading(const QTableView* table,const QModelIndex& index){
+    return table&&index.isValid()&&index.column()==0&&table->horizontalHeader()->isHidden()&&
+        index.model()->columnCount(index.parent())==2&&
+        !(index.flags()&(Qt::ItemIsEditable|Qt::ItemIsSelectable));
+}
 
 class StudioMenuStyle final : public QProxyStyle {
     QPointer<QMenu> helpMenu_, helpPressedMenu_;
@@ -1039,6 +1242,22 @@ public:
     }
     void drawControl(ControlElement element, const QStyleOption* option, QPainter* painter,
                      const QWidget* widget) const override {
+        QStyleOptionViewItem rowHeading;
+        if(element==CE_ItemViewItem){
+            const auto* cell=qstyleoption_cast<const QStyleOptionViewItem*>(option);
+            if(cell&&studioPropertyHeading(qobject_cast<const QTableView*>(widget),cell->index)){
+                rowHeading=*cell;
+                rowHeading.text=studioVisibleHeading(cell->text);
+                option=&rowHeading;
+            }
+        }
+        QStyleOptionHeader caption;
+        if((element==CE_Header||element==CE_HeaderLabel)&&qobject_cast<const QHeaderView*>(widget))
+            if(const auto* header=qstyleoption_cast<const QStyleOptionHeader*>(option)){
+                caption=*header;
+                caption.text=studioVisibleHeading(header->text);
+                option=&caption;
+            }
         if(element==CE_PushButton||element==CE_PushButtonBevel||element==CE_CheckBox||element==CE_RadioButton)
             if(const auto* button=qstyleoption_cast<const QStyleOptionButton*>(option)){
                 // Native Windows styles can embed focus and default frames in their control painting.
@@ -1213,7 +1432,189 @@ bool studioMenuOpensDialog(const QAction* action) {
     return explicitKind.isValid()?explicitKind.toBool():dialogCaption(action->text());
 }
 
+namespace {
+// Keep the complete tooltip value in the model. A resize, scroll, or edit
+// can change whether the very same text needs a tooltip.
+bool sameVisibleText(const QString& tip,const QString& text,const QFontMetrics& fm,
+                     const QRect& area,int horizontalMargin=0){
+    if(tip.isEmpty()||(tip!=text&&tip!=QStringLiteral("<qt>")+text.toHtmlEscaped()+QStringLiteral("</qt>")))return false;
+    const auto lines=text.split(QLatin1Char('\n'));
+    if(area.height()<fm.height()+(lines.size()-1)*fm.lineSpacing())return false;
+    return std::all_of(lines.cbegin(),lines.cend(),[&](const QString& line){
+        return area.width()>=fm.horizontalAdvance(line)+2*horizontalMargin;
+    });
+}
+
+class StudioTooltipItemOption : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::initStyleOption;
+};
+
+QString visibleButtonText(QString text){
+    // Qt uses ampersands for keyboard mnemonics; a doubled ampersand is literal.
+    QString visible;
+    for(int i=0;i<text.size();++i){
+        if(text[i]==QLatin1Char('&')&&i+1<text.size()){
+            if(text[i+1]!=QLatin1Char('&'))continue;
+            ++i;
+        }
+        visible+=text[i];
+    }
+    return visible;
+}
+
+class StudioTextTooltipPolicy final : public QObject {
+public:
+    using QObject::QObject;
+private:
+    bool redundant(QWidget* widget,const QPoint& position) const {
+        const auto tip=widget->toolTip();
+        if(auto* header=qobject_cast<QHeaderView*>(widget->parentWidget());
+           header&&header->viewport()==widget&&header->model()){
+            const int section=header->logicalIndexAt(position);
+            if(section<0)return false;
+            const auto orientation=header->orientation();
+            const auto text=header->model()->headerData(section,orientation,Qt::DisplayRole).toString();
+            const auto hint=header->model()->headerData(section,orientation,Qt::ToolTipRole).toString();
+            // sectionSizeHint includes the icon, sort indicator and header padding.
+            const int start=header->sectionViewportPosition(section),length=header->sectionSize(section);
+            const int available=orientation==Qt::Horizontal?widget->width():widget->height();
+            return !text.isEmpty()&&hint==text&&length>=header->sectionSizeHint(section)&&
+                start>=0&&start+length<=available;
+        }
+        if(auto* view=qobject_cast<QAbstractItemView*>(widget->parentWidget());
+           view&&view->viewport()==widget){
+            const auto index=view->indexAt(position);
+            if(!index.isValid())return false;
+            QStyleOptionViewItem option;
+            option.initFrom(view);
+            option.widget=view;
+            option.rect=view->visualRect(index);
+            option.font=view->font();
+            option.fontMetrics=view->fontMetrics();
+            option.decorationSize=view->iconSize();
+            if(!option.decorationSize.isValid()){
+                const auto side=view->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,view);
+                option.decorationSize=QSize(side,side);
+            }
+            StudioTooltipItemOption{}.initStyleOption(&option,index);
+            if(!option.features.testFlag(QStyleOptionViewItem::HasDisplay))return false;
+            const auto area=view->style()->subElementRect(QStyle::SE_ItemViewItemText,&option,view);
+            const int margin=view->style()->pixelMetric(QStyle::PM_FocusFrameHMargin,&option,view)+1;
+            // Use the visible area, allowing for scrolled and partially clipped cells.
+            return widget->rect().contains(area)&&sameVisibleText(index.data(Qt::ToolTipRole).toString(),
+                option.text,option.fontMetrics,area,margin);
+        }
+        auto* edit=qobject_cast<QLineEdit*>(widget);
+        if(!edit&&qobject_cast<QAbstractSpinBox*>(widget))
+            edit=widget->findChild<QLineEdit*>(QString(),Qt::FindDirectChildrenOnly);
+        if(edit){
+            if(edit->echoMode()!=QLineEdit::Normal)return false;
+            QStyleOptionFrame option;
+            option.initFrom(edit);
+            option.lineWidth=edit->hasFrame()?edit->style()->pixelMetric(QStyle::PM_DefaultFrameWidth,&option,edit):0;
+            auto area=edit->style()->subElementRect(QStyle::SE_LineEditContents,&option,edit);
+            area=area.marginsRemoved(edit->textMargins());
+            // Embedded clear buttons and actions also consume text space.
+            for(auto* child:edit->findChildren<QToolButton*>(QString(),Qt::FindDirectChildrenOnly))
+                if(child->isVisible()&&area.intersects(child->geometry())){
+                    if(child->geometry().center().x()<area.center().x())area.setLeft(child->geometry().right()+1);
+                    else area.setRight(child->geometry().left()-1);
+                }
+            const auto text=edit->text().isEmpty()&&!edit->hasFocus()?edit->placeholderText():edit->displayText();
+            return sameVisibleText(tip,text,edit->fontMetrics(),area,2);
+        }
+        if(auto* button=qobject_cast<QAbstractButton*>(widget)){
+            if(auto* tool=qobject_cast<QToolButton*>(button)){
+                const auto style=tool->toolButtonStyle();
+                if(style==Qt::ToolButtonIconOnly||
+                   (style==Qt::ToolButtonFollowStyle&&
+                    tool->style()->styleHint(QStyle::SH_ToolButtonStyle,nullptr,tool)==Qt::ToolButtonIconOnly))return false;
+            }
+            const auto text=visibleButtonText(button->text());
+            const auto needed=button->sizeHint();
+            return !text.isEmpty()&&tip==text&&needed.isValid()&&
+                button->width()>=needed.width()&&button->height()>=needed.height();
+        }
+        if(auto* label=qobject_cast<QLabel*>(widget)){
+            if(label->textFormat()==Qt::RichText||
+               (label->textFormat()==Qt::AutoText&&Qt::mightBeRichText(label->text())))return false;
+            auto area=label->contentsRect().adjusted(label->margin(),label->margin(),-label->margin(),-label->margin());
+            // StationStatus paints its icon before the text.
+            if(label->objectName()=="StationTemplateStatus")area=area.adjusted(26,0,-4,0);
+            const int indent=label->indent()>=0?label->indent():(label->frameWidth()>0?label->fontMetrics().horizontalAdvance('x')/2:0);
+            return sameVisibleText(tip,label->text(),label->fontMetrics(),area,indent);
+        }
+        if(auto* combo=qobject_cast<QComboBox*>(widget)){
+            if(combo->isEditable())return false;
+            QStyleOptionComboBox option;
+            option.initFrom(combo);
+            option.currentText=combo->currentText();
+            option.currentIcon=combo->itemIcon(combo->currentIndex());
+            option.iconSize=combo->iconSize();
+            option.frame=combo->hasFrame();
+            auto area=combo->style()->subControlRect(QStyle::CC_ComboBox,&option,QStyle::SC_ComboBoxEditField,combo);
+            if(!option.currentIcon.isNull())area.adjust(option.iconSize.width()+4,0,0,0);
+            return sameVisibleText(tip,option.currentText,combo->fontMetrics(),area,2);
+        }
+        if(auto* tabs=qobject_cast<QTabBar*>(widget)){
+            const int index=tabs->tabAt(position);
+            if(index<0)return false;
+            const auto text=visibleButtonText(tabs->tabText(index));
+            const auto rect=tabs->tabRect(index);
+            // Reserve style padding and any icon/close button.
+            int width=tabs->style()->pixelMetric(QStyle::PM_TabBarTabHSpace,nullptr,tabs);
+            if(!tabs->tabIcon(index).isNull())width+=tabs->iconSize().width()+4;
+            for(auto side:{QTabBar::LeftSide,QTabBar::RightSide})
+                if(auto* button=tabs->tabButton(index,side))width+=button->width()+4;
+            return tabs->rect().contains(rect)&&sameVisibleText(tabs->tabToolTip(index),text,
+                tabs->fontMetrics(),rect.adjusted(width/2,0,-(width-width/2),0));
+        }
+        return false;
+    }
+    bool eventFilter(QObject* watched,QEvent* event) override {
+        if(event->type()!=QEvent::ToolTip)return false;
+        auto* widget=qobject_cast<QWidget*>(watched);
+        if(!widget)return false;
+        auto* help=static_cast<QHelpEvent*>(event);
+        if(auto* header=qobject_cast<QHeaderView*>(widget->parentWidget());header&&header->viewport()==widget){
+            const int section=header->logicalIndexAt(help->pos());
+            auto hint=studioHeadingHint(header,section);
+            if(!hint.isEmpty()){
+                const auto detail=header->model()->headerData(section,header->orientation(),Qt::ToolTipRole).toString();
+                if(!detail.isEmpty()&&!hint.contains(detail))hint+='\n'+detail;
+                const int start=header->sectionViewportPosition(section),length=header->sectionSize(section);
+                const auto cell=header->orientation()==Qt::Horizontal?QRect(start,0,length,widget->height()):QRect(0,start,widget->width(),length);
+                QToolTip::showText(help->globalPos(),hint,widget,cell);
+                return true;
+            }
+        }
+        if(auto* table=qobject_cast<QTableView*>(widget->parentWidget());table&&table->viewport()==widget){
+            const auto index=table->indexAt(help->pos());
+            if(studioPropertyHeading(table,index)){
+                auto full=index.data().toString();
+                if(studioVisibleHeading(full)!=full){
+                    const auto detail=index.data(Qt::ToolTipRole).toString();
+                    if(!detail.isEmpty()&&!full.contains(detail))full+='\n'+detail;
+                    QToolTip::showText(help->globalPos(),full,widget,table->visualRect(index));
+                    return true;
+                }
+            }
+        }
+        if(!redundant(widget,help->pos()))return false;
+        QToolTip::hideText();
+        event->accept();
+        return true;
+    }
+};
+}
+
 void applyStudioToolTipPolicy() {
+    static QPointer<StudioTextTooltipPolicy> policy;
+    if(!policy){
+        policy=new StudioTextTooltipPolicy(qApp);
+        qApp->installEventFilter(policy);
+    }
     if (!dynamic_cast<StudioMenuStyle*>(QApplication::style()))
         QApplication::setStyle(new StudioMenuStyle(QApplication::style()->objectName()));
     QApplication::setEffectEnabled(Qt::UI_AnimateTooltip,false);
@@ -1248,6 +1649,7 @@ void refreshStudioTheme(){
     const auto sheet=studioThemeStyleSheet(QStringLiteral(
         // Stylesheet-painted controls also share the focus-frame policy.
         "QWidget {outline:none;}"
+        "QTableView {selection-background-color:#dcebe3;selection-color:#1e3532;}"
         "QComboBox QAbstractItemView {selection-background-color:#dcebe3;selection-color:#1e3532;}"
         "QPushButton[studio_format_button=true] {background:#edf3ef;border:1px solid #d5e2db;"
         "border-radius:5px;padding:3px 7px;}"
@@ -1465,6 +1867,14 @@ QPushButton* studioFolderButton(const QString& label){
 QIcon studioIcon(const QString& key) {
     if(auto icon=studioSupplementIcon(key);!icon.isNull())return icon;
     if(key=="Tutorial")return QIcon(new TutorialIcon);
+    if(key.startsWith("FoamSolver")&&key.size()==11&&key.back()>='0'&&key.back()<='5')
+        return QIcon(new SolverIcon(key.back().digitValue()));
+    if(key=="ObjectNearby"||key=="ObjectShip")return QIcon(new ScopeIcon(key=="ObjectShip"));
+    if(key=="Object")return QIcon(new ObjectIcon);
+    if(key=="AddObject"||key=="AddObjectGroup")return QIcon(new ObjectIcon(key=="AddObjectGroup",true));
+    if(key=="Compartment"||key=="Platform"||key=="TransverseBulkhead"||key=="LongitudinalBulkhead")
+        return QIcon(new StructureIcon(key));
+    if(key=="Equipment")return QIcon(new EquipmentIcon);
     if(key=="ImportFile")return QIcon(new ImportIcon);
     if(key=="Shortcuts")return QIcon(new KeyboardIcon);
     if(key=="AddOne"||key=="AddRange"||key=="DeleteOne"||key=="DeleteMany")

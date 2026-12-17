@@ -107,6 +107,9 @@ QJsonObject preferenceAppearance(const QJsonObject &values){
     auto fields=values.contains("theme")?effectivePreferences(values)["graphic"].toObject():explicitFields;
     if(!values.contains("theme"))applyControlCurveDefault(fields,explicitFields);
     auto colors=fs::document::resolvedPreferenceColors(fields);
+    // One tint for all document tabs and the saved preview. Leave the FBM byte intact.
+    colors["underwatercoloralpha"]=fields.contains("underwatercoloralpha")
+        ?fields.value("underwatercoloralpha"):effectivePreferences(values)["graphic"].toObject().value("underwatercoloralpha");
     if(const auto* preset=fs::presentation::hullDrawingPreset(theme.toStdString()))
         colors["drawing_palette"]=int(preset->id);
     return colors;

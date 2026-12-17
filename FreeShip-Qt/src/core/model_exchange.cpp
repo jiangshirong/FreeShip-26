@@ -577,6 +577,11 @@ Document read(const QString& path,const QString& format,const Options& options,c
 }
 
 void write(const QString& path,const QString& format,const ModelSnapshot& m,const Options& o){
+    write(path,format,m,o,{});
+}
+
+void write(const QString& path,const QString& format,const ModelSnapshot& m,const Options& o,
+           const std::function<void(const QByteArray&)>& binaryStlFacet){
     if(format!="obj"&&format!="stl"&&format!="fef"&&format!="part")bad("不支持的导出格式。");
     QSaveFile file(path);file.setDirectWriteFallback(false);if(!file.open(QIODevice::WriteOnly))bad("无法创建目标文件："+file.errorString());
     QTextStream s(&file);s.setEncoding(QStringConverter::Utf8);s.setLocale(QLocale::c());
@@ -645,7 +650,21 @@ void write(const QString& path,const QString& format,const ModelSnapshot& m,cons
         }else{
             quint64 count=0;emitTriangles([&](EntityId,Vec3,Vec3,Vec3){++count;});if(!count||count>0xffffffffULL)bad("没有三角形，或数量超出 STL 范围。");
             if(o.binaryStl){s.flush();QByteArray header(84,0);auto label=("FreeShip 26 units="+o.units+" axes="+(o.legacyAxes?"yzx":"xyz")).toLatin1();std::memcpy(header.data(),label.constData(),std::min(qsizetype(80),label.size()));qToLittleEndian<quint32>(quint32(count),header.data()+80);if(file.write(header)!=header.size())bad("STL 写入失败。");
-                emitTriangles([&](EntityId,Vec3 a,Vec3 b,Vec3 c){auto n=unit(cross(sub(b,a),sub(c,a)));QByteArray record(50,0);int offset=0;for(auto v:{n,a,b,c})for(double value:{v.x,v.y,v.z}){float single=float(value);if(!std::isfinite(single))bad("坐标超出二进制 STL 范围。");quint32 bits;std::memcpy(&bits,&single,4);qToLittleEndian<quint32>(bits,record.data()+offset);offset+=4;}if(file.write(record)!=50)bad("STL 写入失败。");});
+                emitTriangles([&](EntityId,Vec3 a,Vec3 b,Vec3 c){
+                    auto n=unit(cross(sub(b,a),sub(c,a)));
+                    QByteArray record(50,0);
+                    int offset=0;
+                    for(auto v:{n,a,b,c}) for(double value:{v.x,v.y,v.z}){
+                        float single=float(value);
+                        if(!std::isfinite(single))bad("坐标超出二进制 STL 范围。");
+                        quint32 bits;
+                        std::memcpy(&bits,&single,4);
+                        qToLittleEndian<quint32>(bits,record.data()+offset);
+                        offset+=4;
+                    }
+                    if(file.write(record)!=50)bad("STL 写入失败。");
+                    if(binaryStlFacet) binaryStlFacet(record);
+                });
             }else{s<<"solid FreeShip 26\n";emitTriangles([&](EntityId,Vec3 a,Vec3 b,Vec3 c){auto n=unit(cross(sub(b,a),sub(c,a)));s<<"  facet normal "<<num(n.x)<<' '<<num(n.y)<<' '<<num(n.z)<<"\n    outer loop\n";for(auto p:{a,b,c})s<<"      vertex "<<num(p.x)<<' '<<num(p.y)<<' '<<num(p.z)<<'\n';s<<"    endloop\n  endfacet\n";});s<<"endsolid FreeShip 26\n";}
         }
     }

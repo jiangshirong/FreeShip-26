@@ -2,6 +2,7 @@
 // current Plus Model_New, NewHull.inc and ExchangeImport.inc. Original authors
 // Martijn van Engeland, Timoshenko V.F. and Mark Malakanov; FreeShip_26 adaptation.
 #include "document_create.h"
+#include "auxiliary_edit.h"
 #include "geometry_input.h"
 #include "project_edit.h"
 #include "definition_edit.h"
@@ -48,8 +49,13 @@ TopologyEdit newDocument(const QJsonObject &request,const QJsonObject &context) 
     if(length<=0||beam<=0||draft<=0)bad("Hull dimensions must be positive");
     const int columns=integer(request["columns"],2,100),rows=integer(request["rows"],2,100),units=integer(request["units"],0,1);
     auto seed=emptyDocument(context);auto bindings=documentBindings(seed,context);
-    auto settings=editProject(seed,bindings,{{"method","update_project"},{"changes",QJsonObject{
-        {"length",double(length)},{"beam",double(beam)},{"draft",double(draft)},{"units",units?"imperial":"metric"},{"precision",1},{"save_preview",true}}}});
+    // Keep the legacy emptyDocument defaults for FBM version upgrades.
+    auto display=editAuxiliary(seed,bindings,{{"method","display"},{"changes",QJsonObject{
+        {"show_normals",false},{"show_curvature",false}}}});
+    auto settings=editProject(display.document,bindings,{{"method","update_project"},{"changes",QJsonObject{
+        {"length",double(length)},{"beam",double(beam)},{"draft",double(draft)},{"units",units?"imperial":"metric"},{"precision",1},{"save_preview",true},
+        {"hydro_displacement",false},{"hydro_lateral_area",false},{"hydro_sectional_areas",false},
+        {"hydro_metacentric_height",false},{"hydro_lcf",false}}}});
     std::vector<native_geometry::Spline> transverse;
     for(auto &station:HullTemplate){std::vector<native_geometry::Vec3> points;for(auto p:station)points.push_back({p.x*length,p.y*beam,p.z*draft});transverse.emplace_back(points);}
     std::vector<FbmPosition> points;

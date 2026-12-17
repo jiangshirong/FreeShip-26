@@ -2,6 +2,7 @@
 #pragma once
 
 #include "studio_motion.h"
+#include "studio_numeric_pencil.h"
 #include "app/studio_theme.h"
 #include "ui_language.h"
 #include <QEvent>
@@ -19,7 +20,7 @@
 
 class StudioAutomaticNumber final : public QWidget {
 public:
-    StudioAutomaticNumber(const QString& automaticLabel, const QString& fieldLabel) {
+    StudioAutomaticNumber(const QString& automaticLabel, const QString& fieldLabel, bool markManual = false) {
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(6);
@@ -37,6 +38,7 @@ public:
         bindUiText(value, "accessibleName", fieldLabel);
         value->setPlaceholderText(QStringLiteral("—"));
         value->setReadOnly(true);
+        if (markManual) StudioNumericPencil::install(value);
         value->setMinimumWidth(64);
         value->installEventFilter(this);
         layout->addWidget(automatic);
@@ -63,18 +65,18 @@ public:
     std::function<void()> modeChanged;
 
     bool isAutomatic() const { return value->isReadOnly(); }
-    void setEstimate(const QString& estimate) {
+    void setEstimate(const QString& estimate, const QString& automaticText = {}) {
         estimate_ = estimate;
+        automaticText_ = automaticText.isNull() ? estimate : automaticText;
         if (isAutomatic()) {
             const QSignalBlocker blocker(value);
-            value->setText(estimate_);
+            value->setText(automaticText_);
         }
     }
     void setAutomatic(bool on) {
         automatic->setChecked(on);
         if (on == isAutomatic()) return;
         if (on) manualValue_ = value->text();
-        value->setReadOnly(on);
         QString initial = estimate_;
         int position = initial.size();
         if (initial.isEmpty() || (value->validator() &&
@@ -82,8 +84,10 @@ public:
             initial = manualFallback;
         {
             const QSignalBlocker blocker(value);
-            value->setText(on ? estimate_ : manualValue_.value_or(initial));
+            value->setText(on ? automaticText_ : manualValue_.value_or(initial));
         }
+        // ReadOnlyChange must see the final text even when textChanged is blocked.
+        value->setReadOnly(on);
         const qreal end = on ? 0. : 1.;
         slide_.stop();
         if (phase_ != end && isVisible() && studio_motion::enabled()) {
@@ -124,5 +128,6 @@ private:
     QVariantAnimation slide_;
     qreal phase_ = 0.;
     QString estimate_;
+    QString automaticText_;
     std::optional<QString> manualValue_;
 };

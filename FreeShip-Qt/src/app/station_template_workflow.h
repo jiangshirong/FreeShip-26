@@ -831,18 +831,18 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             layout->setCurrentIndex(tiledIndex);
             evidence["initial_a4_enabled"]=confirm->isEnabled();
             if(cmd["preview_motion"].toBool()){
-                auto* fit=settings->findChild<QCheckBox*>("PdfFitSinglePage");
+                auto* fit=pdfScaleControls(settings);
                 if(fit){
                     const double original=denominator->value();
                     denominator->setValue(50);
-                    evidence["fit_motion"]=observePdfPreviewMotion(settings,[&]{fit->setChecked(true);})&&
+                    evidence["fit_motion"]=observePdfPreviewMotion(settings,[&]{fit->setFitSinglePage(true);})&&
                         !numerator->isVisible()&&!denominator->isVisible()&&pages->locale().toInt(pages->text())==cmd["indices"].toArray().size();
                     settings->grab().save(prefix+"-pdf-fit-settings.png");
                     layout->setCurrentIndex(2);
-                    auto* computed=settings->findChild<QLabel*>("StationPdfComputedRatio");
-                    evidence["whole_fit_available"]=fit->isEnabled()&&fit->isChecked()&&!numerator->isVisible()&&
+                    auto* computed=settings->findChild<QLineEdit*>("StationPdfComputedRatio");
+                    evidence["whole_fit_available"]=fit->isEnabled()&&fit->fitsSinglePage()&&!numerator->isVisible()&&
                         !denominator->isVisible()&&computed&&computed->isVisible()&&computed->text().contains(':');
-                    fit->setChecked(false);
+                    fit->setFitSinglePage(false);
                     evidence["manual_ratio_restored"]=numerator->isVisible()&&denominator->isVisible()&&denominator->value()==50&&
                         numerator->buttonSymbols()==QAbstractSpinBox::UpDownArrows&&denominator->buttonSymbols()==QAbstractSpinBox::UpDownArrows;
                     denominator->setValue(original);layout->setCurrentIndex(tiledIndex);
@@ -870,22 +870,23 @@ inline QJsonObject observeStationExport(SectionDialog& editor,const QString& fol
             layout->setCurrentIndex(tiledIndex);
             evidence["a4_enabled"]=confirm->isEnabled();
             layout->setCurrentIndex(targetIndex);
-            auto* fit=settings->findChild<QCheckBox*>("PdfFitSinglePage");
-            if(fit)fit->setChecked(cmd["fit_page"].toBool());
+            auto* fit=pdfScaleControls(settings);
+            if(fit)fit->setFitSinglePage(cmd["fit_page"].toBool());
             evidence["pdf_layout"]=layout->currentText();
             evidence["page_count"]=pages->locale().toInt(pages->text());
              if(cmd["paper_navigation"].toBool()){
-                 auto* station=settings->findChild<QComboBox*>("PdfPreviewStation");
-                 auto* page=settings->findChild<QSpinBox*>("PdfPreviewPage");
+                 auto* page=settings->findChild<QTableWidget*>("PdfPreviewPages");
                  auto* preview=settings->findChild<QWidget*>("PdfFirstPagePreview");
-                 if(station&&station->count()>1&&page&&preview){
-                     station->setCurrentIndex(station->count()-1);
-                     const int first=page->value();
+                 if(page&&page->columnCount()==2&&page->rowCount()>1&&preview){
+                     int first=page->rowCount()-1;
+                     const auto label=page->item(first,1)->text();
+                     while(first>0&&page->item(first-1,1)->text()==label)--first;
+                     page->setCurrentCell(first,0);
                      waitForPdfPreview(340);
                      const auto before=preview->grab().toImage();
-                     page->setValue(page->maximum());waitForPdfPreview(340);
-                     evidence["paper_navigation"]=QJsonObject{{"station_label",station->currentText()},
-                         {"first",first},{"last",page->value()},{"different",before!=preview->grab().toImage()}};
+                     page->setCurrentCell(page->rowCount()-1,0);waitForPdfPreview(340);
+                     evidence["paper_navigation"]=QJsonObject{{"station_label",label},
+                         {"first",first+1},{"last",page->currentRow()+1},{"different",before!=preview->grab().toImage()}};
                      settings->grab().save(prefix+"-last-page-settings.png");
                  }
              }

@@ -26,6 +26,19 @@
 #include <algorithm>
 #include <cmath>
 
+QString studioVisibleHeading(const QString& text){
+    if(text.isEmpty())return text;
+    const auto split=notation::splitLabelUnit(text);
+    if(!split.second.isEmpty()&&!split.first.isEmpty()&&!split.first.contains('\n'))return split.first;
+    if(!text.contains('\n'))return text;
+    auto lines=text.split('\n');
+    for(QString& line:lines){
+        const auto field=notation::splitLabelUnit(line);
+        if(!field.second.isEmpty()&&!field.first.isEmpty())line=field.first;
+    }
+    return lines.join('\n');
+}
+
 namespace {
 constexpr double LowestScale=.2,HighestScale=2.5;
 double textHeight(const QString& text,const QFont& font){
@@ -78,11 +91,11 @@ protected:
         }
         for(const auto& group:groups){
             const auto rect=groupRect(group);
-            if(rect.intersects(event->rect()))draw(&painter,rect,group.title,group.first);
+            if(rect.intersects(event->rect()))draw(&painter,rect,studioVisibleHeading(group.title),group.first);
             for(int col=group.first;col<count()&&col<group.first+group.labels.size();++col){
                 if(isSectionHidden(col))continue;
                 const QRect cell(sectionViewportPosition(col),upperHeight,sectionSize(col),viewport()->height()-upperHeight);
-                if(cell.intersects(event->rect()))draw(&painter,cell,group.labels[col-group.first],col);
+                if(cell.intersects(event->rect()))draw(&painter,cell,studioVisibleHeading(group.labels[col-group.first]),col);
             }
         }
     }
@@ -90,7 +103,7 @@ private:
     static int diagonalPadding(double scale){return qMax(2,qRound(7*scale));}
     QPair<QString,QString> diagonalLabels()const{
         const auto text=model()->headerData(0,Qt::Horizontal).toString();
-        return {text.section('\n',0,0),text.section('\n',1,1)};
+        return {studioVisibleHeading(text.section('\n',0,0)),studioVisibleHeading(text.section('\n',1,1))};
     }
     void drawDiagonal(QPainter* painter,const QRect& rect)const{
         draw(painter,rect,{},0);
@@ -323,8 +336,9 @@ private:
             double available=0;int visible=0;
             for(int col=group.first;col<last;++col)if(!table_->isColumnHidden(col)){available+=widths_[col];++visible;}
             if(!visible)continue;
-            upperHeadingHeight_=std::max(upperHeadingHeight_,textHeight(group.title,headerFont())+12.);
-            const double extra=(textWidth(group.title,headerFont())+14-available)/visible;
+            const auto title=studioVisibleHeading(group.title);
+            upperHeadingHeight_=std::max(upperHeadingHeight_,textHeight(title,headerFont())+12.);
+            const double extra=(textWidth(title,headerFont())+14-available)/visible;
             if(extra>0)for(int col=group.first;col<last;++col)if(!table_->isColumnHidden(col))widths_[col]+=extra;
         }
     }
@@ -513,6 +527,20 @@ GroupedHeader* styledHeader(QTableView* table){
     return header;
 }
 }
+QString studioHeadingHint(const QHeaderView* header,int section){
+    if(!header->model()||section<0)return {};
+    const auto raw=header->model()->headerData(section,header->orientation()).toString();
+    if(const auto* grouped=dynamic_cast<const GroupedHeader*>(header)){
+        for(const auto& group:grouped->groups){
+            const int i=section-group.first;
+            if(i<0||i>=group.labels.size())continue;
+            const auto& label=group.labels[i];
+            if(studioVisibleHeading(group.title)!=group.title||studioVisibleHeading(label)!=label)
+                return (group.title+' '+label).trimmed();
+        }
+    }
+    return studioVisibleHeading(raw)==raw?QString{}:raw;
+}
 void useStudioDiagonalCorner(QTableView* table){
     styledHeader(table)->diagonalCorner=true;
 }
@@ -524,8 +552,8 @@ void setStudioHeaderGroups(QTableView* table,QList<StudioHeaderGroup> groups){
 }
 QString studioHeaderCaption(const QTableView* table,int column){
     const auto label=table->model()->headerData(column,Qt::Horizontal).toString();
-    if(const auto* header=dynamic_cast<const GroupedHeader*>(table->horizontalHeader()))return header->caption(column,label);
-    return label;
+    if(const auto* header=dynamic_cast<const GroupedHeader*>(table->horizontalHeader()))return studioVisibleHeading(header->caption(column,label));
+    return studioVisibleHeading(label);
 }
 QString studioSpreadsheetHeading(const QTableView* table,int column){
     if(const auto* header=dynamic_cast<const GroupedHeader*>(table->horizontalHeader())){
@@ -533,7 +561,7 @@ QString studioSpreadsheetHeading(const QTableView* table,int column){
             if(column>=group.first&&column<group.first+group.labels.size())
                 return group.title+' '+group.labels[column-group.first];
     }
-    return studioHeaderCaption(table,column).simplified();
+    return table->model()->headerData(column,Qt::Horizontal).toString().simplified();
 }
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn){configureStudioDataTable(table,matchHeaderFont,wrapColumn,false);}
 void configureStudioDataTable(QTableView* table,bool matchHeaderFont,int wrapColumn,bool fitRowHeaders){if(table&&!controller(table))new TableNavigation(table,matchHeaderFont,wrapColumn,fitRowHeaders);}

@@ -11,6 +11,7 @@
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QMenu>
+#include <QToolButton>
 #include "plate_assembly.h"
 #include "plate_depth_buffer.h"
 #include <QPainter>
@@ -27,6 +28,8 @@
 #include <QGraphicsView>
 #include <QGraphicsSimpleTextItem>
 #include <QFile>
+#include <QFileDialog>
+#include <QLineEdit>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -91,7 +94,7 @@ void MainWindow::platesStep(const QString& operation){
                 const auto action=button->property("plates_action").toString();
                 if(!action.isEmpty())actions.append(action);
             }
-            workflowCase("plates.toolbar-only-export",actions==QStringList{"dxf","txt","json","png","pdf"},actions.join(", "));
+            workflowCase("plates.toolbar-only-export",actions==QStringList{"dxf","txt","json","png","pdf","paper_model"},actions.join(", "));
             *stage=1;
         }
         if(task&&task->busy())return;
@@ -102,6 +105,82 @@ void MainWindow::platesStep(const QString& operation){
             end();return;
         }
         if(!platesDialog_->hasResult())return;
+        if(platesRequest_.contains("paper_model")){
+            auto* plates=platesDialog_;
+            const auto controls=plates->findChildren<QPushButton*>();
+            const auto entry=std::find_if(controls.cbegin(),controls.cend(),[](const auto* button){
+                return button->property("plates_action")=="paper_model"&&button->isEnabled();
+            });
+            if(entry==controls.cend()){
+                workflowCases_.append(QJsonObject{{"name","paper-model-entry"},{"status","not_run"}});
+                end();return;
+            }
+            timer->stop();
+            const bool native=QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,true);
+            const auto requested=platesRequest_["paper_model"].toObject();
+            if(requested["english"].toBool())setUiLanguage("en");
+            const QString output=workflowOutput_+"/paper-model.pdf";
+            QTimer drive;
+            QElapsedTimer elapsed;elapsed.start();
+            bool changed=false;
+            connect(&drive,&QTimer::timeout,this,[&]{
+                auto* current=frontStudioDialog();
+                if(elapsed.elapsed()>45000){
+                    if(current&&current!=plates)current->reject();
+                    return;
+                }
+                if(auto* chooser=qobject_cast<QFileDialog*>(current)){
+                    chooser->setDirectory(workflowOutput_);
+                    if(auto* name=chooser->findChild<QLineEdit*>("fileNameEdit"))name->setText("paper-model.pdf");
+                    else chooser->selectFile(output);
+                    QMetaObject::invokeMethod(chooser,"accept",Qt::DirectConnection);
+                    return;
+                }
+                if(!current||current->objectName()!="PaperModelPdfSettings")return;
+                if(!changed){
+                    changed=true;
+                    current->findChild<QComboBox*>("PaperModelJoint")->setCurrentIndex(requested["strips"].toBool()?1:0);
+                    current->findChild<QDoubleSpinBox*>("PaperModelDenominator")->setValue(requested["denominator"].toDouble(20));
+                    current->findChild<QCheckBox*>("PaperModelSupports")->setChecked(requested["supports"].toBool(true));
+                    auto* fit=pdfScaleControls(current);
+                    fit->setFitSinglePage(requested["fit"].toBool());
+                    if(const int narrow=requested["width"].toInt();narrow>0)current->resize(narrow,current->height());
+                    return;
+                }
+                auto* accept=current->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok);
+                if(!accept->isEnabled())return;
+                workflowCase("paper-model-export-icon",accept->isVisible()&&accept->text().isEmpty()&&
+                    accept->property("studio_format_button").toBool()&&!accept->icon().isNull()&&
+                    accept->toolTip()==uiText("导出 PDF")&&accept->accessibleName()==accept->toolTip());
+                const auto* fit=pdfScaleControls(current);
+                const auto* manual=current->findChild<QDoubleSpinBox*>("PaperModelDenominator");
+                const auto* computed=current->findChild<QLineEdit*>("PaperModelComputedRatio");
+                workflowCase("paper-model-scale-mode",fit&&fit->isVisible()&&
+                    (fit->fitsSinglePage()?(computed&&computed->isVisible()&&computed->text().contains(u':')):
+                     (manual&&manual->isVisible()&&manual->value()==requested["denominator"].toDouble(20))));
+                auto* list=current->findChild<QTableWidget*>("PdfPreviewPages");
+                auto* preview=current->findChild<QWidget*>("PdfFirstPagePreview");
+                workflowCase("paper-model-page-list",list&&list->isVisible()&&
+                    (fit->fitsSinglePage()?list->rowCount()==1:list->rowCount()>1));
+                if(list&&preview&&list->rowCount()>1) {
+                    const auto first=preview->grab().toImage();
+                    list->setCurrentCell(1,0);
+                    workflowCase("paper-model-page-list-changes-preview",
+                        list->currentRow()==1&&first!=preview->grab().toImage());
+                    list->setCurrentCell(0,0);
+                }
+                current->grab().save(workflowOutput_+"/views/paper-model-settings.png");
+                accept->click();
+            });
+            drive.start(30);
+            (*entry)->click();
+            drive.stop();
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,native);
+            workflowCase("paper-model-export-created",changed&&QFileInfo(output).size()>0);
+            workflowArtifacts_["paper_model"]=output;
+            end();return;
+        }
         workflowCase("plates.generated-on-open",task&&platesDialog_->hasResult());
         if(platesRequest_["rotation_guide"].toBool()){
             timer->stop();
@@ -615,20 +694,29 @@ void MainWindow::platesStep(const QString& operation){
             end();return;
         }
         if(platesRequest_["check_edge_error_legend"].toBool()&&!workflowArtifacts_.contains("edge_error_legend")){
-            QCheckBox* errors=nullptr;
-            for(auto* box:platesDialog_->findChildren<QCheckBox*>())
-                if(box->property("plate_display")=="errors")errors=box;
+            auto* button=platesDialog_->findChild<QToolButton*>("PlateViewButton");
+            auto* menu=button?button->menu():nullptr;
+            QAction* errors=nullptr;
+            QSet<QString> fields;
+            if(menu)for(auto* action:menu->actions()){
+                const auto field=action->property("plate_display").toString();
+                if(!field.isEmpty()&&action->isCheckable())fields.insert(field);
+                if(field=="errors")errors=action;
+            }
+            workflowCase("plates.view-menu-toggles",button&&button->isEnabled()&&fields.size()==11&&errors);
             auto* legend=platesDialog_->findChild<QWidget*>("PlateEdgeErrorLegend");
             auto* sheet=platesDialog_->findChild<QGraphicsView*>();
             if(errors&&legend&&sheet){
                 const bool initiallyHidden=legend->isHidden();
                 const auto camera=sheet->viewportTransform();
                 const auto viewportRect=sheet->viewport()->geometry();
-                errors->click();
+                errors->trigger();
+                sheet->viewport()->layout()->activate();
                 legend->layout()->activate();
                 const auto legendRect=legend->geometry();
                 const bool visible=!legend->isHidden()&&legend->parentWidget()==sheet->viewport()&&
-                    legendRect.top()>0&&legendRect.left()>0&&sheet->viewport()->rect().contains(legendRect);
+                    legendRect.left()>button->geometry().right()&&
+                    qAbs(legendRect.center().y()-button->geometry().center().y())<=1&&sheet->viewport()->rect().contains(legendRect);
                 const bool fixed=sheet->viewportTransform()==camera&&sheet->viewport()->geometry()==viewportRect;
                 const auto image=workflowOutput_+"/views/plate-edge-error-legend.png";
                 const auto preview=sheet->viewport()->grab().toImage();
@@ -643,7 +731,7 @@ void MainWindow::platesStep(const QString& operation){
                         red|=color==qRgb(216,57,44);
                         blue|=color==qRgb(20,100,202);
                     }
-                errors->click();
+                errors->trigger();
                 workflowCase("plates.edge-error-legend-follows-toggle",initiallyHidden&&visible&&fixed&&red&&blue&&legend->isHidden());
                 workflowArtifacts_["edge_error_legend"]=image;
             }
@@ -753,17 +841,24 @@ void MainWindow::platesStep(const QString& operation){
             if(!dialog||dialog->objectName()!="PlatePdfSettings"){
                 workflowCase("plates.pdf-scale-fields",false);return;
             }
-            auto* fit=dialog->findChild<QCheckBox*>("PdfFitSinglePage");
+            auto* fit=pdfScaleControls(dialog);
+            auto* automatic=dialog->findChild<QToolButton*>("PdfFitSinglePage");
+            auto* ratio=dialog->findChild<QLineEdit*>("PlatePdfComputedRatio");
             auto* a=dialog->findChild<QDoubleSpinBox*>("PlatePdfNumerator");
             auto* b=dialog->findChild<QDoubleSpinBox*>("PlatePdfDenominator");
-            const bool fitted=fit&&fit->isChecked()&&a&&b&&!a->isVisible()&&!b->isVisible();
+            const bool fitted=fit&&fit->fitsSinglePage()&&a&&b&&!a->isVisible()&&!b->isVisible();
             auto* preview=dialog->findChild<QWidget*>("PdfFirstPagePreview");
-            if(fitted&&preview){
+            if(fitted&&preview&&automatic&&ratio){
                 auto* buttons=dialog->findChild<QDialogButtonBox*>();
                 auto* warning=dialog->findChild<QLabel*>("PlatePdfWarning");
-                auto* ratio=dialog->findChild<QLabel*>("PlatePdfComputedRatio");
                 const bool preparing=buttons&&!buttons->button(QDialogButtonBox::Ok)->isEnabled();
-                fit->setChecked(false);
+                const auto clickRatio=[&]{
+                    const auto pos=ratio->rect().center();
+                    QMouseEvent press(QEvent::MouseButtonPress,pos,ratio->mapToGlobal(pos),
+                        Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                    QApplication::sendEvent(ratio,&press);
+                };
+                clickRatio();
                 const auto step=[&](QStyle::SubControl arrow){
                     QStyleOptionSpinBox option;option.initFrom(b);option.frame=b->hasFrame();
                     option.buttonSymbols=b->buttonSymbols();
@@ -781,10 +876,14 @@ void MainWindow::platesStep(const QString& operation){
                 const bool editWhilePreparing=preparing&&a->isVisible()&&a->isEnabled()&&b->isVisible()&&b->isEnabled()&&
                     step(QStyle::SC_SpinBoxUp)&&b->value()==3.5&&step(QStyle::SC_SpinBoxDown)&&b->value()==2.5;
                 b->setValue(saved);
-                fit->setChecked(true);
+                automatic->click();
                 workflowCase("plates.pdf-settings-responsive-before-preview",editWhilePreparing);
                 workflowCase("plates.pdf-warning-outside-preview",warning&&warning->isVisible()&&!preview->isAncestorOf(warning));
                 workflowCase("plates.pdf-fit-exposes-computed-ratio",ratio&&ratio->isVisible()&&!ratio->text().isEmpty());
+                const auto displayed=ratio->text().section(':',1).trimmed();
+                workflowCase("plates.pdf-ratio-uses-three-decimals",
+                    a->decimals()==3&&b->decimals()==3&&a->minimum()==.001&&b->minimum()==.001&&
+                    displayed.section(ratio->locale().decimalPoint(),1).size()==3);
                 if(ratio)workflowArtifacts_["plate_pdf_computed_ratio"]=ratio->locale().toDouble(ratio->text().section(':',1).trimmed());
                 QElapsedTimer wait;wait.start();
                 while(buttons&&!buttons->button(QDialogButtonBox::Ok)->isEnabled()&&wait.elapsed()<3000)waitForPdfPreview(10);
@@ -797,10 +896,10 @@ void MainWindow::platesStep(const QString& operation){
                 waitForPdfPreview(20);
                 const auto switchedPreview=preview->grab().toImage();
                 const bool englishTitle=dialog->windowTitle()==QString(uiText("板材展开"))+" · PDF";
-                const bool keptFit=fit->isChecked()&&!a->isVisible()&&!b->isVisible()&&ratio&&ratio->isVisible();
+                const bool keptFit=fit->fitsSinglePage()&&!a->isVisible()&&!b->isVisible()&&ratio&&ratio->isVisible();
                 dialog->grab().save(workflowOutput_+"/plate-pdf-after-language-switch.png");
-                fit->setChecked(false);
-                fit->setChecked(true);
+                fit->setFitSinglePage(false);
+                fit->setFitSinglePage(true);
                 waitForPdfPreview(350);
                 const auto freshEnglish=preview->grab().toImage();
                 workflowCase("plates.pdf-fit-preview-retranslated",
@@ -811,8 +910,61 @@ void MainWindow::platesStep(const QString& operation){
                 setUiLanguage(originalLanguage);
                 waitForPdfPreview(20);
                 b->setValue(150.5);a->setValue(1.5);
-                workflowCase("plates.pdf-scale-preview-animates",observePdfPreviewMotion(dialog,[&]{fit->setChecked(false);}));
+                const auto previewBounds=preview->geometry();
+                const auto modeBounds=fit->geometry();
+                workflowCase("plates.pdf-scale-preview-animates",observePdfPreviewMotion(dialog,clickRatio));
+                workflowCase("plates.pdf-ratio-click-restores-manual-values",
+                    automatic->isVisible()&&!automatic->isChecked()&&ratio->isHidden()&&
+                    a->isVisible()&&b->isVisible()&&a->value()==1.5&&b->value()==150.5);
+                workflowCase("plates.pdf-scale-switch-keeps-layout",
+                    preview->geometry()==previewBounds&&fit->geometry()==modeBounds,
+                    QStringLiteral("Preview x,width %1,%2 → %3,%4; mode width %5 → %6")
+                        .arg(previewBounds.x()).arg(previewBounds.width()).arg(preview->x())
+                        .arg(preview->width()).arg(modeBounds.width()).arg(fit->width()));
                 dialog->grab().save(workflowOutput_+"/plate-pdf-fixed-settings.png");
+                auto* pages=dialog->findChild<QTableWidget*>("PdfPreviewPages");
+                const int selectedPage=pages->currentRow(),pageCount=pages->rowCount();
+                const auto mouse=[](QWidget* view,QEvent::Type type,QPoint point,Qt::MouseButton button,Qt::MouseButtons held){
+                    QMouseEvent event(type,point,view->mapToGlobal(point),button,held,Qt::NoModifier);
+                    QApplication::sendEvent(view,&event);
+                };
+                QApplication::setActiveWindow(dialog);
+                b->setFocus();
+                const bool hadFocus=b->hasFocus();
+                mouse(dialog,QEvent::MouseButtonPress,QPoint(8,dialog->height()-44),Qt::LeftButton,Qt::LeftButton);
+                mouse(dialog,QEvent::MouseButtonRelease,QPoint(8,dialog->height()-44),Qt::LeftButton,Qt::NoButton);
+                workflowCase("plates.pdf-click-away-releases-ratio-focus",hadFocus&&!b->hasFocus());
+                const auto navigate=[&](QWidget* view){
+                    const auto point=view->rect().center();
+                    const auto original=view->grab().toImage();
+                    QWheelEvent wheel(point,view->mapToGlobal(point),QPoint(),QPoint(0,240),Qt::NoButton,
+                        Qt::NoModifier,Qt::NoScrollPhase,false);
+                    QApplication::sendEvent(view,&wheel);
+                    const auto zoomed=view->grab().toImage();
+                    mouse(view,QEvent::MouseButtonPress,point,Qt::RightButton,Qt::RightButton);
+                    mouse(view,QEvent::MouseMove,point+QPoint(42,24),Qt::NoButton,Qt::RightButton);
+                    mouse(view,QEvent::MouseButtonRelease,point+QPoint(42,24),Qt::RightButton,Qt::NoButton);
+                    return wheel.isAccepted()&&original!=zoomed&&zoomed!=view->grab().toImage();
+                };
+                workflowCase("plates.pdf-embedded-preview-wheel-and-pan",navigate(preview));
+                const auto overview=preview->grab().toImage();
+                const auto doubleClick=[&](QWidget* view){
+                    mouse(view,QEvent::MouseButtonDblClick,view->rect().center(),Qt::LeftButton,Qt::LeftButton);
+                };
+                doubleClick(preview);
+                auto* expanded=dialog->findChild<QDialog*>("PdfExpandedPreview");
+                auto* canvas=expanded?expanded->findChild<QWidget*>("PdfExpandedPreviewCanvas"):nullptr;
+                const auto expected=dialog->screen()->availableGeometry().size()*.75;
+                const bool expandedOk=expanded&&canvas&&expanded->isVisible()&&expanded->isWindow()&&
+                    expanded->size().width()>=expected.width()-2&&expanded->size().height()>=expected.height()-2;
+                workflowCase("plates.pdf-expanded-preview-wheel-and-pan",expandedOk&&navigate(canvas));
+                if(expandedOk){
+                    expanded->grab().save(workflowOutput_+"/plate-pdf-detail-settings.png");
+                    doubleClick(canvas);
+                }
+                workflowCase("plates.pdf-preview-double-click-round-trip",
+                    expandedOk&&!expanded->isVisible()&&preview->grab().toImage()==overview&&pages->currentRow()==selectedPage&&
+                    pages->rowCount()==pageCount&&a->value()==1.5&&b->value()==150.5);
             }
             const bool fixed=a&&b&&a->isVisible()&&b->isVisible()&&a->buttonSymbols()==QAbstractSpinBox::UpDownArrows&&b->buttonSymbols()==QAbstractSpinBox::UpDownArrows;
             workflowCase("plates.pdf-scale-fields",fitted&&fixed&&preview&&preview->isVisible());

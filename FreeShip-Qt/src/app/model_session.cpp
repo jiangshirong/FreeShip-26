@@ -1,5 +1,6 @@
 #include "model_session.h"
 #include "core/platform_process.h"
+#include "core/openfoam_run.h"
 #include "core/snapshot_sha256.h"
 #include "core/snapshot_surface.h"
 #include "calculation_scheduler.h"
@@ -184,7 +185,7 @@ PreparedSnapshot prepareSnapshot(const QJsonObject& response,const QJsonObject& 
         error("剖面线结果校验失败。");
     const auto [surfaceData,surfaceHash]=surfaceJob.valid()?surfaceJob.get():readSurface();
     std::optional<fs::SnapshotSurface> decodedSurface;
-    if(!nextModel&&interactiveEdit&&surfaceData.size()>=1024*1024&&surfaceData.size()<=64LL*1024*1024&&
+    if(!nextModel&&(interactiveEdit||method_=="load")&&surfaceData.size()>=1024*1024&&surfaceData.size()<=64LL*1024*1024&&
        surfaceHash!=surfaceDigest_){
         // The worker's surface and the snapshot carry the same large arrays.
         // Reuse the decode only after matching the actual serialized arrays.
@@ -513,6 +514,7 @@ bool ModelSession::discardRecovery(){
 bool ModelSession::loadInput(const QString& file,bool recovered,const QString& legacyEncoding,
                              const fs::ModelFileVersion* requiredVersion) {
     if (busy_ || file.isEmpty()) return false;
+    setProperty("startup_annotations_received",false);
     QElapsedTimer startupClock;startupClock.start();
     setProperty("startup_profile",QJsonObject{});
     const auto stamp=[&](const char* key){auto p=property("startup_profile").toJsonObject();p[key]=startupClock.nsecsElapsed()/1e6;setProperty("startup_profile",p);};
@@ -548,6 +550,7 @@ bool ModelSession::loadInput(const QString& file,bool recovered,const QString& l
         fields["preferences"]=loadPreferences;
         if(recovered)fields["recovered"]=true;
         setProperty("startup_cache_candidate",false);setProperty("startup_cache_hit",false);
+        setProperty("startup_opening_mesh",false);
         setProperty("startup_cache_key",QByteArray{});setProperty("startup_cache_root",QString{});
         QByteArray cachedModel;QJsonObject cacheMeta;
         if(!model_&&!recovered&&!property("disable_first_frame").toBool()&&!property("disable_startup_cache").toBool()){
@@ -680,12 +683,16 @@ bool ModelSession::sectionPreviewHistory(bool redo) {
     return (redo?canRedo():canUndo())&&currentRequest(op,{{"_section_preview",true}});
 }
 bool ModelSession::layerListCommand(const QString& method,QJsonObject fields){
-    fields["_layer_preview"]=true;
-    if(method!="manage_layers"&&method!="update_layer"&&method!="undo"&&method!="redo")return false;
+    const bool layout=method=="update_project"&&fields["changes"].toObject().keys()==QStringList{"arrangement"};
+    const bool transform=method=="topology"&&fields["operation"]=="layer_transform";
+    if(!layout&&!transform&&method!="manage_layers"&&method!="update_layer"&&method!="undo"&&method!="redo")return false;
+    fields["_layer_preview"]=!transform;
     if(busy_){
-        if(!editingLayerList()||editorQueue_.size()>=512)return false;
+        if(!canQueueLayerEdits())return false;
         fields[method=="undo"||method=="redo"?"_queued_history":"_queued_method"]=method;
-        editorQueue_.append(fields);return true;
+        editorQueue_.append(fields);
+        if(!canQueueLayerEdits())notifyState();
+        return true;
     }
     if((method=="undo"&&!canUndo())||(method=="redo"&&!canRedo()))return false;
     return currentRequest(method,fields);
@@ -738,6 +745,15 @@ bool ModelSession::calculatePerformance(QJsonObject fields){
     catch(const std::exception& e){if(onError)onError(QString::fromUtf8(e.what()));return false;}
 }
 bool ModelSession::savePerformanceSettings(QJsonObject fields){return currentRequest("performance_settings",fields);}
+fs::OpenFoamRun* ModelSession::startOpenFoam(const fs::OpenFoamRequest& request, QObject& owner) const {
+    if (!ready() || busy_ || model_->isCachedPreview())
+        error("OpenFOAM requires a fully loaded model.");
+    const auto snapshot = boundedBytes(calculationState_);
+    if (snapshot.isEmpty()) error("The current model has no readable calculation snapshot.");
+    auto run = std::make_unique<fs::OpenFoamRun>(request, model_, snapshot, sourcePath_, owner);
+    run->start();
+    return run.release();
+}
 void ModelSession::cancelPerformance(){
     if(method_=="load_calculation"&&afterCalculationLoadMethod_=="performance"){afterCalculationLoadCancelled_=true;return;}
     if(!busy_||(method_!="performance"&&method_!="performance_defaults"))return;
@@ -752,6 +768,9 @@ bool ModelSession::calculateHydrostatics(QJsonObject fields){
     try{if(refreshCalculationSnapshot("hydrostatics",fields))return true;}
     catch(const std::exception& e){if(onError)onError(QString::fromUtf8(e.what()));return false;}
     if(busy_||!ready())return false;
+    // A refreshed calculation snapshot re-enters here with the original fields.
+    // Keep the editable book local. The solver and reports need the derived loads.
+    setProperty("editableLoadingBook",fields.take("_editable_loading_book").toVariant());
     if(hydroRunningMode_=="cross"||(calculationSession_&&hydroRunningMode_!="auxiliary"))fields["report_progress"]=true;
     return currentRequest("hydrostatics",fields);
 }
@@ -836,6 +855,7 @@ bool ModelSession::request(const QString& method, QJsonObject fields) {
         fields.insert("native_linesplan", true);
         fields.insert("first_frame",method=="load"&&!model_&&!property("disable_first_frame").toBool()&&!property("startup_cache_candidate").toBool());
         const bool deferLoad=method=="load"&&!model_&&property("defer_startup_drawing").toBool();
+        fields.insert("defer_annotations",deferLoad);
         const bool drawingMayWait=method!="load"&&method!="snapshot"&&drawingOnDemand&&drawingOnDemand();
         fields.insert("defer_drawing",deferLoad||drawingMayWait);
         if(method=="move_points"&&QThread::idealThreadCount()>=4&&QFileInfo(modelPath_).size()>=2*1024*1024)
@@ -973,11 +993,20 @@ void ModelSession::publishSnapshot(const QJsonObject& response,std::shared_ptr<P
     lastLoadTimings_["ui_first_frame_reused"]=reusedFirstFrame&&!replay;
     lastLoadTimings_["ui_batch_history_reused"]=reusedFirstFrame&&replay;
     lastLoadTimings_["startup_cache_hit"]=property("startup_cache_hit").toBool();
+    lastLoadTimings_["startup_opening_mesh"]=property("startup_opening_mesh").toBool();
+    lastLoadTimings_["startup_annotations_pending"]=response["annotations_pending"].toBool();
     lastLoadTimings_["drawing_deferred"]=response["drawing_deferred"].toBool();
     if(method_=="load"&&!property("startup_cache_key").toByteArray().isEmpty()){
         const auto root=property("startup_cache_root").toString();const auto key=property("startup_cache_key").toByteArray();
         const auto bytes=prepared->modelData;const auto document=nextModel->documentId;
         QThreadPool::globalInstance()->start([root,key,nextModel,bytes,sectionData,surfaceData]{try{saveFirstFrameCache(root,key,nextModel,bytes,sectionData,surfaceData);}catch(const std::exception&){/* Optional cache. */}});
+    }
+    if(model_&&model_->documentId==nextModel->documentId&&model_->revision==nextModel->revision&&
+       model_->overlay.hydroAvailable&&!nextModel->overlay.hydroAvailable){
+        nextModel->overlay.markers=model_->overlay.markers;
+        nextModel->overlay.areas=model_->overlay.areas;
+        nextModel->overlay.areaPath=model_->overlay.areaPath;
+        nextModel->overlay.hydroAvailable=true;
     }
     model_ = std::move(nextModel);
     firstFrame_.reset();
@@ -1049,7 +1078,29 @@ void ModelSession::recoverRejectedMoveUndo(const QJsonObject& response){
     if(pending->prepared){publishSnapshot(pending->receipt,pending->prepared);completePublication();}
     else receive(pending->receipt);
 }
+void ModelSession::applyStartupAnnotations(){
+    if(busy_)return;
+    const auto notice=property("startup_annotations").toJsonObject();
+    if(notice.isEmpty())return;
+    setProperty("startup_annotations",QVariant{});
+    if(!ready()||notice["document_id"]!=model_->documentId||notice["revision"]!=double(model_->revision)||
+       !notice["hydro"].isObject())return;
+    try{
+        auto next=std::make_shared<fs::ModelSnapshot>(*model_);
+        next->loadHydroAnnotations(notice["hydro"].toObject());
+        model_=std::move(next);
+        setProperty("startup_annotations_received",true);
+        setProperty("publishing_startup_annotations",true);
+        if(onUpdated)onUpdated();
+    }catch(const std::exception&){/* Optional display annotation. */}
+    setProperty("publishing_startup_annotations",false);
+}
 void ModelSession::receive(const QJsonObject& response) {
+    if(response["startup_annotations"].toBool()){
+        setProperty("startup_annotations",response);
+        applyStartupAnnotations();
+        return;
+    }
     // A timed-out acknowledgement may arrive after its successful retry. It
     // belongs to a completed request and must never overwrite newer UI state.
     if(response.value("id").toDouble(-1)==double(lastSaveConfirmationId_)&&lastSaveConfirmationId_>=0)return;
@@ -1105,33 +1156,54 @@ void ModelSession::receive(const QJsonObject& response) {
     }
     if(response["first_frame"].toBool()) {
         if(method_!="load"||model_||firstFrame_)error("Unexpected first-frame response");
-        QJsonObject paths;for(const char* key:{"model","sections","surface","native_report"})paths[key]=artifact(response,key);
+        const bool openingMesh=response.contains("opening_mesh");
+        const auto keys=openingMesh?QStringList{"model","opening_mesh","native_report"}:
+                                    QStringList{"model","sections","surface","native_report"};
+        QJsonObject paths;for(const auto& key:keys)paths[key]=artifact(response,key);
         const auto request=pendingId_,generation=++parseGeneration_;const auto document=pendingDocument_;
         parsing_=true;
-        parsingPool_.start([this,response,paths,request,generation,document]{
+        parsingPool_.start([this,response,paths,request,generation,document,openingMesh]{
             std::shared_ptr<fs::ModelSnapshot> ready;QByteArray sectionsHash,surfaceHash;QString issue;
             try{
                 const auto path=[&](const char* key){return paths[key].toString();};
-        auto model=std::make_shared<fs::ModelSnapshot>(fs::ModelSnapshot::load(path("model")));
-        if(model->documentId!=document||model->revision!=revision(response))error("First-frame model identity mismatch");
         QFile reportFile(path("native_report"));
         if(reportFile.size()>1024*1024||!reportFile.open(QIODevice::ReadOnly))error("Invalid first-frame report");
         const auto report=QJsonDocument::fromJson(reportFile.readAll()).object();
-        if(report["status"]!="pass"||report["engine"]!="cpp-native"||report["document_id"]!=document||revision(report)!=model->revision)error("Invalid first-frame provenance");
+        if(report["status"]!="pass"||report["engine"]!="cpp-native"||report["document_id"]!=document||revision(report)!=revision(response))error("Invalid first-frame provenance");
         auto readChecked=[&](const char* key){QFile f(path(key));
             if(f.size()>256LL*1024*1024||!f.open(QIODevice::ReadOnly))error("Invalid first-frame artifact");
             auto bytes=f.readAll();const auto hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();
             if(report[QString(key)+"_sha256"].toString().toLatin1()!=hash)error("First-frame checksum mismatch");return bytes;};
-        const auto sections=readChecked("sections"),surface=readChecked("surface");
-        model->loadSectionDisplay(sections);model->loadSurfaceDisplay(surface);
-
-                ready=std::move(model);sectionsHash=report["sections_sha256"].toString().toLatin1();surfaceHash=report["surface_sha256"].toString().toLatin1();
+        std::shared_ptr<fs::ModelSnapshot> model;
+        if(openingMesh){
+            model=std::make_shared<fs::ModelSnapshot>(fs::ModelSnapshot::load(path("model")));
+            model->loadOpeningMesh(readChecked("opening_mesh"));
+        }else{
+            const auto sections=readChecked("sections"),surface=readChecked("surface");
+            if(surface.size()>=1024*1024&&surface.size()<=64LL*1024*1024){
+                const auto decoded=fs::SnapshotSurface::parse(surface);
+                model=std::make_shared<fs::ModelSnapshot>(fs::ModelSnapshot::fromBytes(boundedBytes(path("model")),&decoded));
+                model->loadDecodedSurfaceDisplay(decoded);
+            }else{
+                model=std::make_shared<fs::ModelSnapshot>(fs::ModelSnapshot::load(path("model")));
+                model->loadSurfaceDisplay(surface);
+            }
+            model->loadSectionDisplay(sections);
+            sectionsHash=report["sections_sha256"].toString().toLatin1();
+            surfaceHash=report["surface_sha256"].toString().toLatin1();
+        }
+        if(model->documentId!=document||model->revision!=revision(response))error("First-frame model identity mismatch");
+                ready=std::move(model);
             }catch(const std::exception& ex){issue=QString::fromUtf8(ex.what());}
-            QMetaObject::invokeMethod(this,[this,request,generation,ready,sectionsHash,surfaceHash,issue]{
+            QMetaObject::invokeMethod(this,[this,request,generation,ready,sectionsHash,surfaceHash,issue,openingMesh]{
                 if(stopping_||!busy_||request!=pendingId_||generation!=parseGeneration_)return;
-                parsing_=false;if(!issue.isEmpty()){fail(issue,true);return;}
-                firstFrame_=ready;firstFrameSections_=sectionsHash;firstFrameSurface_=surfaceHash;
-                if(onFirstFrame)onFirstFrame(firstFrame_);
+                parsing_=false;
+                if(!issue.isEmpty()&&!openingMesh){fail(issue,true);return;}
+                if(ready){
+                    setProperty("startup_opening_mesh",openingMesh);
+                    firstFrame_=ready;firstFrameSections_=sectionsHash;firstFrameSurface_=surfaceHash;
+                    if(onFirstFrame)onFirstFrame(firstFrame_);
+                }
                 QTimer::singleShot(0,this,[this]{readOutput();});
             },Qt::QueuedConnection);
         });
@@ -1158,6 +1230,8 @@ void ModelSession::receive(const QJsonObject& response) {
                 });
                 if(succeeded){
                     auto range=data["inputs"].toObject();
+                    if(mode=="cross"&&property("editableLoadingBook").isValid())
+                        range["loading_book"]=QJsonObject::fromVariantMap(property("editableLoadingBook").toMap());
                     if(mode=="table")range["exact_table_range"]=true;
                     else{
                         range.remove("mode");range.remove("model_name");
@@ -1177,7 +1251,7 @@ void ModelSession::receive(const QJsonObject& response) {
     if(method_=="hydro_settings"&&!pendingHydro_.isEmpty()){
         publishSnapshot(response);
         auto data=std::move(pendingHydro_);pendingHydro_={};
-        data["calculated_revision"]=data["revision"];data["revision"]=double(model_->revision);
+        data["calculated_revision"]=data.value("revision");data["revision"]=double(model_->revision);
         data["parameters_recorded"]=true;
         finish("hydrostatics");if(onHydrostatics)onHydrostatics(data);return;
     }
@@ -1210,7 +1284,7 @@ void ModelSession::receive(const QJsonObject& response) {
     if(method_=="performance_settings"&&!pendingPerformance_.isEmpty()){
         publishSnapshot(response);
         auto data=std::move(pendingPerformance_);pendingPerformance_={};
-        data["calculated_revision"]=data["revision"];data["revision"]=double(model_->revision);data["parameters_recorded"]=true;
+        data["calculated_revision"]=data.value("revision");data["revision"]=double(model_->revision);data["parameters_recorded"]=true;
         finish("performance");if(onPerformance)onPerformance(data,false);return;
     }
     if(method_=="cad_iges"){
@@ -1391,6 +1465,7 @@ void ModelSession::finish(const QString& operation) {
         return;
     }
     notifyState();
+    applyStartupAnnotations();
     if(!moveUndoRejection_.isEmpty()){
         const auto issue=std::exchange(moveUndoRejection_,QString{});
         if(onError)onError(uiText(issue));
@@ -1430,7 +1505,8 @@ void ModelSession::drainCalculationRecords(){
 void ModelSession::completeCalculationRecord(bool recorded,const QString& issue){
     if(!recordingCalculation_)return;
     auto record=std::move(recordingCalculation_);auto* worker=record->worker.data();if(!worker)return;
-    auto result=record->result;result["parameters_recorded"]=recorded;result["calculated_revision"]=result["revision"];
+    // Inserting a key can change the index held by a QJsonValueRef into the same object.
+    auto result=record->result;result["parameters_recorded"]=recorded;result["calculated_revision"]=result.value("revision");
     result["parameter_record_status"]=recorded?QStringLiteral("recorded"):issue;
     if(!recorded)result["parameter_record_error"]=issue=="model_changed"?uiText("模型已改变，计算参数未写回。"):
         issue=="parameters_changed"?uiText("参数已改变，未覆盖较新的参数。"):uiText("计算参数未能记入当前船模：")+issue;

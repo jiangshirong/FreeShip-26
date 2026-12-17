@@ -88,6 +88,10 @@ void MainWindow::verifyEditing(const QString& model, const QString& output) {
     editingWorkflow_ = true;
     if(qApp->arguments().contains("--verify-point-transform"))workflowStage_=90;
     else if(QFileInfo(model).completeBaseName().startsWith("point-popup-"))workflowStage_=200;
+    else if(QFileInfo(model).completeBaseName().startsWith("handle-repeat-")){
+        workflowStage_=250;
+        setProperty("defer_edit_drawing",true);
+    }
     verifyWorkflow(model, output);
 }
 
@@ -202,6 +206,136 @@ void MainWindow::editingStep(const QString& method) {
             if(!session_.busy())throw std::runtime_error("Transform handle did not submit");
         };
         switch (workflowStage_++) {
+        case 250: case 251: case 252: case 253: case 254: case 255: case 256: case 257: case 258:{
+            const int step=workflowStage_-251,pass=step%3;
+            const auto kind=step<3?HullEntity::Point:step<6?HullEntity::Edge:HullEntity::Face;
+            const auto name=step<3?"move":step<6?"scale":"rotate";
+            const auto label=QString("repeated-%1-%2").arg(name).arg(pass+1);
+            auto* view=views_.front();
+            if(step==0){
+                setAttribute(Qt::WA_DontShowOnScreen);
+                show();
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                view->setControlNetVisible(true);
+                QApplication::setActiveWindow(this);
+                view->setFocus();
+                for(auto* canvas:views_)canvas->finishPresentation();
+            }else{
+                const bool applied=(method=="move_point"||method=="move_points")&&
+                    model->revision==editingOriginal_->revision+1&&std::all_of(editingMoves_.cbegin(),editingMoves_.cend(),
+                        [&](const auto& move){return !same(move.position,model->point(move.id)->position);});
+                workflowCase(QString("handle-commit-%1").arg(step),applied);
+                if(step==1){
+                    workflowStage_=260;
+                    workflowPointKey(view,Qt::Key_Z,Qt::ControlModifier);
+                    if(!session_.busy())throw std::runtime_error("Undo shortcut did not submit");
+                    const auto start=view->projectControlPoint(editingMoves_.front().id)+QPointF(57,0);
+                    const auto end=start+QPointF(18,0);
+                    workflowPointMouse(view,QEvent::MouseButtonPress,start);
+                    workflowPointMouse(view,QEvent::MouseMove,end);
+                    workflowPointMouse(view,QEvent::MouseButtonRelease,end);
+                    break;
+                }
+                if(pass==1){
+                    editingOriginal_=model;
+                    for(auto& move:editingMoves_)move.position=model->point(move.id)->position;
+                    QTimer::singleShot(1600,this,[this,revision=model->revision]{
+                        if(!workflowFinished_&&session_.model()->revision==revision&&!session_.busy())
+                            finishWorkflow("The gesture entered during publication did not commit");
+                    });
+                    break;
+                }
+            }
+            if(pass==0){
+                const auto movable=[&](fs::EntityId id){
+                    const auto* p=model->point(id);
+                    return p&&!p->locked&&p->batchMovable;
+                };
+                editingMoves_.clear();
+                setSelectionKind(kind);
+                if(kind==HullEntity::Point){
+                    const auto point=std::find_if(model->points.cbegin(),model->points.cend(),
+                        [&](const auto& p){return movable(p.id);});
+                    if(point==model->points.cend())throw std::runtime_error("No movable point");
+                    selectPoints({point->id},view);
+                    editingMoves_.append({point->id,point->position});
+                }else if(kind==HullEntity::Edge){
+                    const auto edge=std::find_if(model->edges.cbegin(),model->edges.cend(),
+                        [&](const auto& e){return movable(e.a)&&movable(e.b)&&model->point(e.a)->position.x!=model->point(e.b)->position.x;});
+                    if(edge==model->edges.cend())throw std::runtime_error("No movable test edge");
+                    selectEntities(kind,{edge->id});
+                    for(auto id:{edge->a,edge->b})editingMoves_.append({id,model->point(id)->position});
+                }else{
+                    const auto face=std::find_if(model->faces.cbegin(),model->faces.cend(),
+                        [&](const auto& f){return f.points.size()>=3&&std::all_of(f.points.cbegin(),f.points.cend(),movable);});
+                    if(face==model->faces.cend())throw std::runtime_error("No movable test face");
+                    selectEntities(kind,{face->id});
+                    for(auto id:face->points)editingMoves_.append({id,model->point(id)->position});
+                }
+                workflowPointKey(view,step==0?Qt::Key_G:step==3?Qt::Key_S:Qt::Key_R);
+            }
+            fs::Vec3 pivot{};
+            for(auto& move:editingMoves_){
+                move.position=model->point(move.id)->position;
+                pivot.x+=move.position.x;pivot.y+=move.position.y;pivot.z+=move.position.z;
+            }
+            const auto count=editingMoves_.size();
+            pivot={pivot.x/count,pivot.y/count,pivot.z/count};
+            if(pass==0)view->panBy(view->rect().center()-view->project(pivot));
+            const auto origin=view->project(pivot);
+            const auto handle=origin+(step<6?QPointF(57,0):QPointF(0,-57));
+            const auto target=handle+QPointF(18,0);
+            const auto hit=view->window()->childAt(view->mapTo(view->window(),handle.toPoint()));
+            workflowCase(label+"-input-reaches-canvas",hit==view,hit?hit->objectName():QString());
+            if(hit!=view)throw std::runtime_error("An overlay intercepted the next transform handle");
+            editingOriginal_=model;
+            workflowPointMouse(view,pass==2?QEvent::MouseButtonDblClick:QEvent::MouseButtonPress,handle);
+            workflowPointMouse(view,QEvent::MouseMove,target);
+            workflowPointMouse(view,QEvent::MouseButtonRelease,target);
+            workflowCase(label+"-submitted",session_.busy());
+            if(!session_.busy())throw std::runtime_error("Repeated transform handle did not submit");
+            if(pass==0&&step!=0){
+                fs::Vec3 pendingCenter{};
+                for(const auto& move:editingMoves_){
+                    const auto p=view->displayedControlPoint(move.id).value();
+                    pendingCenter.x+=p.x;pendingCenter.y+=p.y;pendingCenter.z+=p.z;
+                }
+                pendingCenter={pendingCenter.x/count,pendingCenter.y/count,pendingCenter.z/count};
+                const auto queued=view->project(pendingCenter)+(step<6?QPointF(57,0):QPointF(0,-57));
+                workflowPointMouse(view,QEvent::MouseButtonPress,queued);
+                workflowPointMouse(view,QEvent::MouseMove,queued+QPointF(18,0));
+                workflowPointMouse(view,QEvent::MouseButtonRelease,queued+QPointF(18,0));
+            }
+            break;}
+        case 260:
+            workflowCase("ctrl-z-restores-the-selected-point",method=="undo"&&
+                         same(model->point(editingMoves_.front().id)->position,editingMoves_.front().position));
+            workflowStage_=261;
+            editingOriginal_=model;
+            QTimer::singleShot(1600,this,[this,revision=model->revision]{
+                if(!workflowFinished_&&session_.model()->revision==revision&&!session_.busy())
+                    finishWorkflow("The handle drag entered during Undo did not commit");
+            });
+            break;
+        case 261:{
+            const auto id=editingMoves_.front().id;
+            const auto point=model->point(id)->position;
+            workflowCase("handle-drag-during-undo-commits",method=="move_point"&&
+                         model->revision==editingOriginal_->revision+1&&!same(point,editingMoves_.front().position));
+            editingOriginal_=model;
+            editingMoves_.front().position=point;
+            workflowStage_=252;
+            auto* view=views_.front();
+            const auto handle=view->project(point)+QPointF(57,0),end=handle+QPointF(18,0);
+            workflowPointMouse(view,QEvent::MouseButtonDblClick,handle);
+            workflowPointMouse(view,QEvent::MouseMove,end);
+            workflowPointMouse(view,QEvent::MouseButtonRelease,end);
+            if(!session_.busy())throw std::runtime_error("Move handle did not submit after undo");
+            break;}
+        case 259:
+            workflowCase("handle-commit-9",method=="move_points"&&model->revision==editingOriginal_->revision+1);
+            finishWorkflow();
+            break;
         case 200: {
             if(method!="load")throw std::runtime_error("Expected a private hull for the coordinate edit");
             setAttribute(Qt::WA_DontShowOnScreen);

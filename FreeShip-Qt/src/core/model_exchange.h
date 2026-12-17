@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QStringList>
 #include <atomic>
+#include <functional>
 #include <optional>
 
 namespace fs::exchange {
@@ -56,4 +57,6 @@ QStringList objLayerSources(const QString& path,const std::atomic_bool* cancel=n
 // animation, display symmetry and GPU caches. FEF always stores the control net.
 void write(const QString& path,const QString& format,const ModelSnapshot& model,
            const Options& options={});
+void write(const QString& path,const QString& format,const ModelSnapshot& model,
+           const Options& options,const std::function<void(const QByteArray&)>& binaryStlFacet);
 }

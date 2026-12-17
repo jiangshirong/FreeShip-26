@@ -23,7 +23,8 @@ protected:
         }
     }
 };
-double transformDisplayFactor(HullTransform tool,bool imperial){
+double transformDisplayFactor(HullTransform tool,bool imperial,bool object){
+    if(tool==HullTransform::Move&&object&&!imperial)return modelingLengthUnit("metric").scale;
     if(tool==HullTransform::Scale)return 100.;
     if(isRotationTransform(tool))return 180./Pi;
     return imperial?1.:1000.;
@@ -66,15 +67,20 @@ private:
 };
 }
 
+static ModelingLengthUnit nudgeLengthUnit(const QString& units,bool object){
+    if(!object&&units!="imperial")return {"m",1.};
+    return arrangementLengthUnit(units);
+}
 void HullView::setPointNudgeStep(double metres) {
     if(!std::isfinite(metres)||metres<=0)return;
     auto& nudge=state_->nudge;
     nudge.metres=metres;
     if(nudge.field&&state_->snapshot){
-        const bool imperial=state_->snapshot->units=="imperial";
+        const auto unit=nudgeLengthUnit(state_->snapshot->units,state_->deviceDetail);
         const QSignalBlocker block(nudge.field);
-        nudge.field->setSuffix(imperial?" ft":" m");
-        nudge.field->setValue(metres/(imperial?.3048:1.));
+        nudge.field->setSuffix(unit.suffix());
+        nudge.field->setRange(unit.display(.000001),unit.display(1e6));
+        nudge.field->setValue(unit.display(metres));
     }
 }
 
@@ -224,16 +230,16 @@ void HullView::positionNudgeEditor(bool show) {
         setPointNudgeStep(nudge.metres);
         connect(field,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this](double value){
             if(!state_->snapshot)return;
-            const double metres=value*(state_->snapshot->units=="imperial"?.3048:1.);
+            const double metres=nudgeLengthUnit(state_->snapshot->units,state_->deviceDetail).model(value);
             setPointNudgeStep(metres);
             if(onPointNudgeStepChanged)onPointNudgeStepChanged(metres);
         });
-    }else if(nudge.field->suffix()!=(s.snapshot->units=="imperial"?" ft":" m")){
+    }else if(nudge.field->suffix()!=nudgeLengthUnit(s.snapshot->units,s.deviceDetail).suffix()){
         setPointNudgeStep(nudge.metres);
     }
     auto* panel=nudge.editor;
     if(panel->layout()->activate()||panel->isHidden())panel->adjustSize();
-    const QPoint anchor=project(s.controlPosition(center)).toPoint();
+    const QPoint anchor=project(s.handlePosition(center)).toPoint();
     const auto available=rect().adjusted(6,6,-6,-6);
     const auto blocked=pointNudgeObstruction?pointNudgeObstruction():QRect{};
     const QRect axes(anchor-QPoint(78,78),QSize(157,157));
@@ -258,15 +264,16 @@ void HullView::positionNudgeEditor(bool show) {
 bool HullView::showsTransformHandles() const {
     const auto &s=*state_;
     return s.snapshot && s.display && s.controlNetVisible &&
-        !s.transformPoints().isEmpty() &&
+        (!s.transformPoints().isEmpty()||!s.equipmentIds.isEmpty()) &&
         !s.flowPlacement && s.backgroundMode==BackgroundMode::None;
 }
 bool HullView::canTransform() const {
-    return showsTransformHandles()&&state_->editingEnabled&&state_->pendingPointPositions.isEmpty();
+    return showsTransformHandles()&&state_->editingEnabled&&!state_->handlePublicationPending&&state_->pendingPointPositions.isEmpty();
 }
 
 void HullView::setTransformTool(HullTransform tool){
     if(state_->transformTool==tool)return;
+    state_->deferredHandle.reset();
     if(state_->nudge.preview)commitNudge();
     if(state_->precise)cancelGesture();
     state_->transformEditor.lastDrag.reset();
@@ -284,7 +291,7 @@ bool HullView::beginTransform(int axis,QPointF origin,bool handle,HullTransform 
     hideNudgeEditor();
     s.dragTool=tool;
     s.precise=true;s.axis=axis;s.fromHandle=handle;s.press=s.last=origin;s.radius=std::max(s.display->mesh.extent*.15,1e-6);
-    s.gesture=State::Gesture::Move;s.dragBodySign=s.splitBody()&&s.pivot.x<=fs::presentation::splitLocation(*s.snapshot)?-1:1;
+    s.gesture=State::Gesture::Move;s.dragBodySign=s.equipmentIds.isEmpty()&&s.splitBody()&&s.pivot.x<=fs::presentation::splitLocation(*s.snapshot)?-1:1;
     finishPresentation();rebuildInfluence();setCursor(Qt::CrossCursor);refreshTransformEditor();update();return true;
 }
 
@@ -351,7 +358,7 @@ void HullView::refreshTransformEditor(){
     const bool directMove=!s.precise&&s.gesture==State::Gesture::Move&&s.moved&&!s.nudge.preview;
     const bool active=s.precise||directMove;
     const auto tool=active?s.dragTool:editor.lastDrag?editor.lastDrag->tool:s.transformTool;
-    const bool singlePointMove=tool==HullTransform::Move&&s.entities.isEmpty()&&s.selection.size()==1;
+    const bool singlePointMove=s.equipmentIds.isEmpty()&&tool==HullTransform::Move&&s.entities.isEmpty()&&s.selection.size()==1;
     fs::Vec3 center;
     if(!s.studio||singlePointMove||(!active&&!focused)||!showsTransformHandles()||
        (!active&&(s.nudge.preview||!s.transformPivot(tool,center)))){
@@ -405,13 +412,13 @@ void HullView::refreshTransformEditor(){
                 const QSignalBlocker block(field);
                 if(value==0.||!beginTransform(i+1,{},false,mode)){
                     field->setValue(editor.lastDrag?editor.lastDrag->deltas[i]*
-                        transformDisplayFactor(mode,state_->snapshot->units=="imperial"):0.);
+                        transformDisplayFactor(mode,state_->snapshot->units=="imperial",state_->deviceDetail):0.);
                     updateTransformEditorWidth();
                     return;
                 }
                 editor.lastDrag.reset();
                 std::array<double,3> deltas{};
-                deltas[i]=value/transformDisplayFactor(mode,state_->snapshot->units=="imperial");
+                deltas[i]=value/transformDisplayFactor(mode,state_->snapshot->units=="imperial",state_->deviceDetail);
                 applyTransformDeltas(deltas);
                 finishTransform();
                 field->setValue(0.);
@@ -435,11 +442,11 @@ void HullView::refreshTransformEditor(){
     }
     const bool imperial=s.snapshot->units=="imperial";
     const auto unit=isRotationTransform(tool)?QStringLiteral("°"):tool==HullTransform::Scale?QStringLiteral("%"):
-        imperial?QStringLiteral("ft"):QStringLiteral("mm");
+        s.deviceDetail?modelingLengthUnit(s.snapshot->units).symbol:imperial?QStringLiteral("ft"):QStringLiteral("mm");
     const bool unitChanged=editor.units[0]->text()!=unit;
     const double minimum=tool==HullTransform::Scale?-99.9999:isRotationTransform(tool)?-360000.:-1e12;
     const double maximum=tool==HullTransform::Scale?99999900.:isRotationTransform(tool)?360000.:1e12;
-    const double factor=transformDisplayFactor(tool,imperial);
+    const double factor=transformDisplayFactor(tool,imperial,s.deviceDetail);
     const auto deltas=active?s.transformDeltas():editor.lastDrag?editor.lastDrag->deltas:std::array<double,3>{};
     for(int i=0;i<3;++i){
         auto* field=editor.fields[i];
@@ -465,7 +472,7 @@ void HullView::refreshTransformEditor(){
     if(!active||editor.panel->isHidden()||unitChanged||covered){
         if(active)center=s.movedPosition(s.pivot);
         editor.panel->adjustSize();
-        const auto anchor=project(s.controlPosition(center)).toPoint();
+        const auto anchor=project(s.handlePosition(center)).toPoint();
         const auto size=editor.panel->size();
         auto available=rect().adjusted(6,6,-6,-6);
         const auto corner=s.legendBounds.united(s.cornerControls());
@@ -496,6 +503,7 @@ void HullView::refreshTransformEditor(){
 
 void HullView::rebuildInfluence(){
     auto &s=*state_;s.weights.clear();s.dragStarts.clear();
+    if(!s.equipmentIds.isEmpty())return;
     auto ids=s.transformPoints().values();
     ids.removeIf([&](auto id){
         const auto i=s.display->pointIndices.constFind(id);
@@ -528,8 +536,8 @@ void HullView::rebuildInfluence(){
 
 namespace {
 // Unsuffixed metric input is in mm, unsuffixed imperial input is in feet.
-bool transformDistance(QString text,bool imperial,double &amount){
-    double metres=imperial?.3048:.001;
+bool transformDistance(QString text,bool imperial,bool object,double &amount){
+    double metres=imperial?.3048:object?modelingLengthUnit("metric").model(1.):.001;
     for(const auto &[suffix,factor]:std::initializer_list<std::pair<QString,double>>{{"mm",.001},{"cm",.01},{"ft",.3048},{"in",.0254},{"m",1.}}){
         if(text.endsWith(suffix)){text.chop(suffix.size());metres=factor;break;}}
     bool ok=false;amount=text.toDouble(&ok)*metres/(imperial?.3048:1.);
@@ -538,7 +546,7 @@ bool transformDistance(QString text,bool imperial,double &amount){
 }
 bool HullView::typedTransformValue(double& amount)const{
     const auto& s=*state_;
-    if(s.dragTool==HullTransform::Move)return transformDistance(s.digits,s.snapshot->units=="imperial",amount);
+    if(s.dragTool==HullTransform::Move)return transformDistance(s.digits,s.snapshot->units=="imperial",s.deviceDetail,amount);
     bool ok=false;
     amount=s.digits.toDouble(&ok);
     if(isRotationTransform(s.dragTool)){
@@ -550,7 +558,7 @@ bool HullView::typedTransformValue(double& amount)const{
 void HullView::previewTransform(QPointF cursor){
     auto &s=*state_;const auto previous=s.last;s.last=cursor;const auto total=cursor-s.press;
     double amount=0.;
-    const auto pivot=s.controlPosition(s.pivot);
+    const auto pivot=s.handlePosition(s.pivot);
     if(isRotationTransform(s.dragTool)){
         State::RotationRing ring;
         if(!s.rotationRing(s.axis,s.pivot,ring))return;
@@ -621,7 +629,35 @@ void HullView::applyTransformDeltas(const std::array<double,3>& requested){
     }
     publishTransformPreview();
 }
+void HullView::linkPlacementViews(const std::array<HullView*,4>& views){
+    state_->placementPeers.clear();
+    for(auto* view:views)if(view&&view!=this)state_->placementPeers.append(view);
+}
+void HullView::sharePlacementPreview(const QJsonObject& placement,fs::ga::InteriorPtr panels){
+    auto present=[&](HullView* view){
+        auto& s=*view->state_;
+        s.equipmentPreview=placement;s.placementPanels=panels;
+        if(view->property("watchPlacement").toBool()){
+            view->setProperty("placementPreview",placement);
+            view->setProperty("previewPlateCount",panels?int(panels->panels.size()):0);
+        }
+        s.viewFrame={};view->update();
+    };
+    present(this);
+    for(const auto& peer:state_->placementPeers)
+        if(peer&&peer->state_->committedSnapshot==state_->committedSnapshot)present(peer);
+}
 void HullView::publishTransformPreview(){
+    if(!state_->equipmentIds.isEmpty()){
+        const auto next=state_->moved?state_->transformedEquipment():QJsonObject{};
+        try{
+            sharePlacementPreview(next,state_->clippedPlacement(next));
+        }catch(const std::invalid_argument&){
+            // A plane beyond the hull has no section. Retain the last valid cut.
+            return;
+        }
+        refreshTransformEditor();return;
+    }
     if(onTransformPreview)onTransformPreview(transformMoves());
     if(onPointMovePreviewChanged)onPointMovePreviewChanged();
     refreshTransformEditor();
@@ -633,6 +669,14 @@ QVector<fs::PointMove> HullView::transformMoves()const{
 }
 void HullView::finishTransform(){
     if(!state_->digits.isEmpty()){double amount;if(!typedTransformValue(amount))return;}
+    if(!state_->equipmentIds.isEmpty()){
+        const auto base=state_->snapshot;
+        const auto next=state_->equipmentPreview;
+        if(state_->moved&&state_->fromHandle)state_->rememberTransformDrag();
+        cancelGesture();
+        if(base&&!next.isEmpty()&&next!=base->arrangement&&onMoveEquipment)onMoveEquipment(*base,next);
+        refreshTransformEditor();return;
+    }
     auto moves=transformMoves();
     // A confirmed preview stays on screen while the normal revision is rebuilt.
     if(!moves.isEmpty()&&onPointsMoved){
@@ -650,18 +694,18 @@ void HullView::drawTransform(QPainter &p)const{
     const auto tool=s.precise?s.dragTool:s.transformTool;
     p.save();p.setRenderHint(QPainter::Antialiasing);
     for(const auto &pt:s.dragStarts)if(!s.transformPoints().contains(pt.id)){
-        auto at=project(s.controlPosition(s.movedPosition(pt.position,pt.id)));p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor(23,141,149),1.5));p.drawEllipse(at,4.,4.);}
+        auto at=project(s.handlePosition(s.movedPosition(pt.position,pt.id)));p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor(23,141,149),1.5));p.drawEllipse(at,4.,4.);}
     const QColor colors[]={QColor("#ac3244"),QColor("#16734b"),QColor("#285fa9")};
     const QColor highlights[]={QColor("#ed384e"),QColor("#12a75d"),QColor("#297df5")};
     const int active=s.axis?s.axis:s.hoverAxis;
     p.save();auto font=p.font();font.setBold(true);font.setPixelSize(12);p.setFont(font);
     const bool midship=tool==HullTransform::RotateMidship;
-    const auto pivotPixel=project(s.controlPosition(base));
+    const auto pivotPixel=project(s.handlePosition(base));
     const QColor pivotInk("#835b25");
     if(midship){
         fs::Vec3 selectedCenter;
         if(s.transformCenter(selectedCenter)){
-            const QLineF radius(pivotPixel,project(s.controlPosition(selectedCenter)));
+            const QLineF radius(pivotPixel,project(s.handlePosition(selectedCenter)));
             if(radius.length()>12.){
                 p.setPen(QPen(Qt::white,3.,Qt::DashLine));p.drawLine(radius);
                 p.setPen(QPen(pivotInk,1.5,Qt::DashLine));p.drawLine(radius);
@@ -706,7 +750,7 @@ void HullView::drawTransform(QPainter &p)const{
         p.setPen(QPen(pivotInk,1.7,Qt::SolidLine,Qt::RoundCap));p.drawLines(cross,2);
         p.drawEllipse(pivotPixel,4.,4.);
     }else if(!isRotationTransform(tool)){
-        const auto center=project(s.controlPosition(base));
+        const auto center=project(s.handlePosition(base));
         p.setBrush(Qt::NoBrush);
         p.setPen(QPen(Qt::white,active==4?7.:5.));p.drawEllipse(center,14.,14.);
         p.setPen(QPen(active==4?QColor("#173f54"):QColor("#4c626a"),active==4?3.5:2.));
@@ -722,7 +766,7 @@ void HullView::drawTransform(QPainter &p)const{
     for(int a=1;a<=3;++a)if(a!=active)badgePaint(a);
     if(active>0&&active<=3)badgePaint(active);
     p.restore();
-    if(!s.precise||(s.transformEditor.panel&&!s.transformEditor.panel->isHidden()&&s.dragTool!=HullTransform::Move)){
+    if(s.deviceDetail||!s.precise||(s.transformEditor.panel&&!s.transformEditor.panel->isHidden()&&s.dragTool!=HullTransform::Move)){
         p.restore();return;
     }
     const bool imperial=s.snapshot->units=="imperial";const QString unit=imperial?"ft":"mm";

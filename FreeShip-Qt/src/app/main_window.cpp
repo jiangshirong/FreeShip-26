@@ -1,14 +1,21 @@
+#include "core/interior.h"
+#include "core/arrangement_model.h"
 #include "studio_question.h"
 #include "move_section_preview.h"
 #include "app/studio_theme.h"
 #include "app/ui_language.h"
 #include "feedback_text.h"
 #include "main_window.h"
+#include "laminate_dialog.h"
+#include "mold_tooling_dialog.h"
+#include "general_dialog.h"
+#include "openfoam_dialog.h"
 #include "modeling_length_unit.h"
 #include "document_workspace.h"
 #include "section_dialog.h"
 #include "history_shortcuts.h"
 #include "project_dialog.h"
+#include "equipment_clearance_panel.h"
 #include "layer_panel.h"
 #include "calculation_layers.h"
 #include "lines_pdf.h"
@@ -219,6 +226,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         const auto paths = studioOpenFiles(this, uiText("打开船模"), preferenceFileLocation("open",session_.sourcePath()), uiText("FreeShip 船模 (*.fbm *.ftm)"));
         for (const auto& path : paths) openDocument(path);
     });
+    if (workspace_) file->addAction(workspace_->createOpenFoamCaseAction(file));
     save_ = file->addAction(uiText("保存"), QKeySequence::Save, this, [this] { saveModel(); });
     saveAs_ = file->addAction(uiText("另存副本"), QKeySequence::SaveAs, this, [this] { saveModel(true); });
     for(auto* action:{open_,saveAs_})action->setProperty("studio_opens_dialog",true);
@@ -255,19 +263,20 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     const auto previewLayerHistory=[this](bool redo){
         auto* active=QApplication::activeWindow();
         const bool linesEditing=active==linesDialog_&&session_.editingLayerList();
-        if(!active||(active!=layerDialog_&&!linesEditing)||!layers_->previewHistory(redo))return false;
+        const bool detail=active&&active==layers_->findChild<QDialog*>("device_preview_large");
+        if(!active||(active!=layerDialog_&&!detail&&!linesEditing)||!layers_->previewHistory(redo))return false;
         if(linesDialog_->isVisible())linesLayers_->restoreLinesPlanChecks();
         return true;
     };
     connect(undo_, &QAction::triggered, this, [this,previewLayerHistory] {
         if(previewLayerHistory(false))return;
-        if(sections_&&QApplication::activeWindow()==sections_){sections_->previewHistory(false);return;}
+        if(sections_&&sections_->kind()&&QApplication::activeWindow()==sections_){sections_->previewHistory(false);return;}
         if(session_.busy()&&pointPopup_&&pointPopup_->editBase){
             pointPopup_->undoQueued=true;
             updateState();
         }else if(!undoPlacement())session_.undo();
     });
-    connect(redo_, &QAction::triggered, this, [this,previewLayerHistory] { if(previewLayerHistory(true))return; if(sections_&&QApplication::activeWindow()==sections_)sections_->previewHistory(true);else session_.redo(); });
+    connect(redo_, &QAction::triggered, this, [this,previewLayerHistory] { if(previewLayerHistory(true))return; if(sections_&&sections_->kind()&&QApplication::activeWindow()==sections_)sections_->previewHistory(true);else session_.redo(); });
     bindHistoryShortcut(this, undo_, QKeySequence(Qt::CTRL | Qt::Key_Z));
     bindHistoryShortcut(this, redo_, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z));
     project_ = new QAction(studioIcon("ProjectSettings"), uiText("工程设置"), this);
@@ -410,9 +419,69 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     layerDialog_=createLayerPropertiesDialog(this,layers_);
     bindHistoryShortcut(layerDialog_, undo_, QKeySequence(Qt::CTRL | Qt::Key_Z));
     bindHistoryShortcut(layerDialog_, redo_, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z));
+    if(auto* detail=layers_->findChild<QDialog*>("device_preview_large")){
+        bindHistoryShortcut(detail,undo_,QKeySequence(Qt::CTRL|Qt::Key_Z));
+        bindHistoryShortcut(detail,redo_,QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_Z));
+    }
     connect(layerDialog_,&QDialog::finished,layers_,&LayerPanel::finishEditing);
     layers_->onCreateLayer=[this]{createLayer();};
     layers_->onListCommand=[this](const QString& method,QJsonObject fields){return session_.layerListCommand(method,fields);};
+    layers_->onArrangement=[this](const fs::ModelSnapshot& base,const QJsonObject& a){
+        const auto m=session_.model();
+        return m&&session_.ready()&&!session_.busy()&&base.documentId==m->documentId&&base.revision==m->revision&&
+               session_.updateProject({{"arrangement",a}});
+    };
+    layers_->selectedEquipmentFaces=[this]()->QSet<fs::EntityId>{
+        if(selectionKind_==HullEntity::Face||selectionKind_==HullEntity::Layer)return entitySelection_;
+        return {};
+    };
+    layers_->defineEquipment=[this](const fs::ModelSnapshot& base,QJsonObject fields){
+        const auto m=session_.model();
+        return m&&session_.ready()&&!session_.busy()&&base.documentId==m->documentId&&base.revision==m->revision&&
+            session_.editTopology("define_equipment",fields);
+    };
+    layers_->onTransformLayers=[this](const fs::ModelSnapshot& base,QJsonObject fields){
+        const auto m=session_.model();
+        if(m&&session_.ready()&&base.documentId==m->documentId&&base.revision==m->revision){
+            fields["operation"]="layer_transform";
+            session_.layerListCommand("topology",fields);
+        }
+    };
+    layers_->onMountProbe=[this](const fs::mount::Probe& probe){
+        for(auto* view:views_)view->setMountProbe(probe);
+    };
+    layers_->onEquipmentSelected=[this](const QStringList& id){
+        selectedDevices_=id;
+        if(!id.isEmpty()&&(!selection_.isEmpty()||!entitySelection_.isEmpty()))selectEntities(selectionKind_,{});
+        const auto value=layers_->property("interiorOptions");
+        auto opts=value.value<fs::ga::ViewOptions>();
+        auto all=id;
+        if(opts.scene)for(auto& key:opts.ids)if(opts.scene->panels.contains(key))all.append(key);
+        for(auto* view:views_){view->setProperty("interiorOptions",value);view->setEquipmentSelection(all);}
+    };
+    layers_->onSelectLayerGeometry=[this](const QSet<fs::EntityId>& layers){
+        selectedLayerRoots_.clear();
+        const auto m=session_.model();if(!m||(session_.busy()&&!session_.editingLayerList()))return;
+        QSet<fs::EntityId> faces;
+        for(const auto& f:m->faces)if(layers.contains(f.layer))faces.insert(f.id);
+        if(faces.isEmpty()){selectEntities(selectionKind_,{});if(!layers.isEmpty())selectedLayerRoots_.insert(layers_->selectedLayerId());return;}
+        if(selectionKind_!=HullEntity::Face)setSelectionKind(HullEntity::Face);
+        selectEntities(HullEntity::Face,faces);
+        selectedLayerRoots_.insert(layers_->selectedLayerId());
+    };
+    for(auto* view:views_){
+        view->linkPlacementViews(views_);
+        view->onMountPick=[this](std::optional<fs::mount::Hit> hit){
+            if(layers_->acceptMountPick)layers_->acceptMountPick(hit);
+        };
+        view->onPickEquipment=[this](const QString& id,bool append){
+            if(id.isEmpty()&&layerDialog_&&layerDialog_->isVisible()&&layerDialog_->property("objectPage").toBool())return;
+            layers_->selectEquipment(id,append);
+        };
+        view->onMoveEquipment=[this](const fs::ModelSnapshot& base,const QJsonObject& a){
+            layers_->onArrangement(base,fs::arr::syncReflections(a));
+        };
+    }
     layers_->onVisibilityPreview=[this]{
         const auto changes=layers_->projectedVisibilityChanges();
         for(auto* view:views_)view->setLayerVisibilityPreview(changes);
@@ -448,6 +517,13 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         !linesDialog_->isVisible();};
     session_.onUpdated = [this,sectionPreview] {
         if(suspendedExitUi_){deferredExitRefresh_=true;return;}
+        if(session_.property("publishing_startup_annotations").toBool()){
+            const auto model=session_.model();
+            const auto presentation=displayModel();
+            for(auto* view:views_)view->setStartupAnnotations(model,presentation);
+            if(stationCanvas_&&stationEditor_->isVisible())refreshStationEditor();
+            return;
+        }
         if(session_.waitingForMoveUndo()&&historyPreview_)return;
         updateModel();
         if(session_.ready())sectionPreview->setSource(QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),
@@ -456,6 +532,20 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
     };
     session_.onStateChanged = [this] {
         if(!suspendedExitUi_)updateState();
+        if(!session_.busy()&&save_->property("save_after_edit").isValid()){
+            // Allow publication and any queued edits to finish. Multiple keypresses
+            // while editing represent one save of this particular document.
+            QTimer::singleShot(0,this,[this]{
+                if(session_.busy())return;
+                const auto document=save_->property("save_after_edit").toString();
+                save_->setProperty("save_after_edit",{});
+                if(!document.isEmpty()&&session_.ready()&&session_.model()->documentId==document)
+                    save_->trigger();
+            });
+        }
+        const bool publishing=session_.busy()&&session_.publishingPointEdit();
+        for(auto* view:views_)view->setHandlePublicationPending(publishing);
+        if(stationCanvas_)stationCanvas_->setHandlePublicationPending(publishing);
         if(!session_.busy()){
             for(auto* view:views_)view->resumePointNudge();
             if(stationCanvas_)stationCanvas_->resumePointNudge();
@@ -464,6 +554,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
             QTimer::singleShot(0,this,&MainWindow::continueDocumentExit);
     };
     session_.onError = [this,sectionPreview](const QString& message) {
+        save_->setProperty("save_after_edit",{});
         if(pointPopup_&&std::exchange(pointPopup_->editBase,{})){
             pointPopup_->undoQueued=false;
             if(const auto model=session_.model())
@@ -475,8 +566,8 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
         if(historyPreview_){updateModel();}
         sectionPreview->hold();
         releasedCurvePositions_.clear();
-        for(auto* view:views_){view->cancelPointNudge();view->setPendingPointMoves({});view->setMoveSectionPreview({});}
-        if(stationCanvas_){stationCanvas_->cancelPointNudge();stationCanvas_->setPendingPointMoves({});stationCanvas_->setMoveSectionPreview({});}
+        for(auto* view:views_){view->discardDeferredHandle();view->cancelPointNudge();view->setPendingPointMoves({});view->setMoveSectionPreview({});}
+        if(stationCanvas_){stationCanvas_->discardDeferredHandle();stationCanvas_->cancelPointNudge();stationCanvas_->setPendingPointMoves({});stationCanvas_->setMoveSectionPreview({});}
         followPointPopup();
         const bool restoreUndoPopup=placementUndos_&&pointPopup_&&pointPopup_->property("placement_undo_hidden").toBool()&&pointPopup_->pointId()==selected_;
         placedTail_.clear();placementUndos_=0;placementUndoRunning_=false;
@@ -526,6 +617,7 @@ MainWindow::MainWindow(QWidget* parent,bool rememberFiles) : QMainWindow(parent)
 
 MainWindow::~MainWindow() {
     qApp->removeEventFilter(this);
+    delete openFoamDialog_.data();
     for(const auto& task:calculationWindows_){
         if(task->session){task->session->onCompleted={};task->session->onStateChanged={};task->session->onError={};
             task->session->onHydroDefaults={};task->session->onHydrostatics={};task->session->onHydroProgress={};task->session->onPerformance={};task->session->onPlates={};}
@@ -544,6 +636,7 @@ void MainWindow::configureEditableView(HullView* view,MoveSectionPreview* sectio
     view->onSelectionChanged = [this,view](QSet<fs::EntityId> ids) {
         repeatOpensProperties_=selectedPointView_==view && pointPopup_ && pointPopup_->isVisible();
         if(!repeatOpensProperties_)pointPropertiesPage_=false;
+        selectedLayerRoots_.clear();
         if(selectionKind_!=HullEntity::Point){selectionKind_=HullEntity::Point;entitySelection_.clear();for(auto* canvas:views_)canvas->setSelectedEntities({});}
         selectPoints(std::move(ids),view);
     };
@@ -616,6 +709,10 @@ void MainWindow::configureEditableView(HullView* view,MoveSectionPreview* sectio
     view->onRepeatEntityClick=[this,view](HullEntity kind,fs::EntityId id,QPoint at){showEntityPopup(view,kind,id,at);};
     view->onEntitySelectionChanged=[this,view](HullEntity kind,QSet<fs::EntityId> ids){
         selectEntities(kind,std::move(ids));
+        selectedLayerRoots_.clear();
+        if(kind==HullEntity::Face&&view->selectionKind()==HullEntity::Layer)
+            if(auto model=session_.model())for(const auto& face:model->faces)
+                if(entitySelection_.contains(face.id))selectedLayerRoots_.insert(face.layer);
         delete_->setData(kind==HullEntity::Face&&view->selectionKind()==HullEntity::Layer&&!entitySelection_.isEmpty());
     };
     view->onBackgroundAction=[this,view](const QString& operation,QPointF position){backgroundAction(view,operation,position);};
@@ -643,6 +740,8 @@ void MainWindow::updateModel() {
     const auto changed=coordinatesChanged_;
     const std::array<double,3> draft{coordinates_[0]->value(),coordinates_[1]->value(),coordinates_[2]->value()};
     const auto model = session_.model(); const bool fresh = shownDocument_ != model->documentId;
+    if(laminateDialog_)laminateDialog_->setModel(model);
+    if(moldToolingDialog_)moldToolingDialog_->setModel(model,session_.sourcePath());
     for(auto* dialog:findChildren<QDialog*>(QStringLiteral("StationComparison")))
         if(auto* comparison=dynamic_cast<StationComparisonDialog*>(dialog))
             comparison->updateCurrentHull(model,QFileInfo(session_.modelPath()).dir().filePath("native-input.json"),
@@ -745,7 +844,23 @@ void MainWindow::updateState() {
     if(performanceDialog_)performanceDialog_->refreshState();
     if(platesDialog_)platesDialog_->refreshState();
     if(platesAction_)platesAction_->setEnabled(session_.ready());
+    const bool laminateReady=session_.ready()&&!session_.model()->isCachedPreview();
+    if(laminateAction_)laminateAction_->setEnabled(laminateReady);
+    if(auto* a=findChild<QAction*>("GeneralDesignAction",Qt::FindChildrenRecursively)){
+        a->setEnabled(laminateReady&&!session_.busy());
+        syncGeneralDesign(this,session_);
+        if(sections_)syncConstructionFrames(sections_,session_);
+    }
+    if(laminateDialog_)laminateDialog_->setAvailable(laminateReady&&!session_.busy());
+    if(moldToolingAction_)moldToolingAction_->setEnabled(laminateReady&&!session_.busy());
+    if(moldToolingDialog_){
+        if(!session_.ready())moldToolingDialog_->setModel({});
+        moldToolingDialog_->setAvailable(laminateReady&&!session_.busy());
+        moldToolingDialog_->setPackageSource(session_.sourcePath(),session_.sourceFileSha256(),
+                                            laminateReady&&!session_.busy()&&!session_.modified());
+    }
     for(auto* action:performanceActions_)action->setEnabled(session_.ready());
+    if(openFoamAction_)openFoamAction_->setEnabled(session_.ready()&&!session_.busy()&&!session_.model()->isCachedPreview());
     if(hydroDialog_)hydroDialog_->refreshState();
     updateStabilityBall();
     for(auto* action:hydroActions_)action->setEnabled(session_.ready());
@@ -754,7 +869,7 @@ void MainWindow::updateState() {
     // The dialog can show the last committed snapshot while an edit is pending.
     // Mutation controls are enabled independently after publication.
     if(layerProperties_)layerProperties_->setEnabled(ready);
-    project_->setEnabled(ready); layers_->setEditingEnabled(ready && idle,ready&&session_.editingLayerList());
+    project_->setEnabled(ready); layers_->setEditingEnabled(ready && idle,ready&&session_.canQueueLayerEdits());
     if(activeProject_){
         const auto model=session_.model();
         if(model&&!activeProject_->matchesDocument(*model)){
@@ -870,6 +985,8 @@ void MainWindow::editProject() {
     if (!session_.ready()) return;
     if(activeProject_){activeProject_->raise();activeProject_->activateWindow();return;}
     ProjectDialog dialog(*session_.model(), this);
+    if(auto* checks=dynamic_cast<EquipmentClearancePanel*>(layers_->findChild<QWidget*>("object_clearance_panel")))
+        checks->bindProject(dialog.findChild<QDoubleSpinBox*>("project_minimum_gap_mm"));
     dialog.setAttribute(Qt::WA_DontShowOnScreen,workflow_||startupProbe_);
     activeProject_=&dialog;dialog.setEditingEnabled(!session_.busy());
     dialog.onApply=[this,&dialog](const QJsonObject& patch){
@@ -903,6 +1020,7 @@ QString MainWindow::saveMetricModelingLengthUnit(const QString& symbol){
 void MainWindow::refreshModelingLengthUnit(){
     updateCoordinates();
     if(activeProject_)activeProject_->refreshLengthUnit();
+    if(layers_&&session_.model())layers_->setSnapshot(session_.model(),session_.historyStates(),session_.layerIdHighWater());
     if(sections_)sections_->refreshLengthUnit();
     for(auto* dialog:findChildren<QDialog*>(QString{},Qt::FindDirectChildrenOnly)){
         if(auto* hydro=dynamic_cast<HydroDialog*>(dialog))hydro->refreshLengthUnit();
@@ -990,6 +1108,7 @@ void MainWindow::openModel(const QString& path) {
     if (!path.isEmpty()) withSavedChanges([this,path]{session_.load(path);});
 }
 void MainWindow::saveModel(bool saveAs) {
+    save_->setProperty("save_after_edit",{});
     if (!session_.ready() || session_.busy()) {
         afterSave_ = {};
         showError(session_.busy() ? uiText("当前模型操作尚未完成。") : uiText("计算组件不可用，无法保存当前修改。请保留已保存的文件。"));
@@ -1213,6 +1332,7 @@ QDialog* MainWindow::calculationDialog(const QString& key)const{
     const auto task=calculationWindows_.value(key);return task?task->dialog.data():nullptr;
 }
 bool MainWindow::calculationsBusy()const{
+    if(openFoamDialog_&&openFoamDialog_->running())return true;
     for(const auto& task:calculationWindows_)if(task->session&&(task->initializing||task->session->busy()))return true;
     return false;
 }
@@ -1382,6 +1502,12 @@ void MainWindow::refreshCalculationIdentity(){
             (task->resultDocument!=model->documentId||task->resultRevision!=model->revision);
         const bool current=task->session->calculationSnapshotCurrent()&&!oldResult;
         task->dialog->setProperty("calculation_snapshot_current",current);
+        // The calculation worker reloads the owner snapshot only AFTER the request
+        // has been assembled. Use the live weights when preparing that request.
+        if(auto live=session_.model();live&&model&&!task->session->busy()&&
+           live->documentId==model->documentId&&live->units==model->units)
+            if(auto* hydro=dynamic_cast<HydroDialog*>(task->dialog.data()))
+                hydro->syncArrangement(live->arrangement);
         const auto name=oldResult?task->resultName:model?model->name:QString{};
         const auto revision=oldResult?task->resultRevision:model?model->revision:0;
         task->dialog->setWindowTitle(uiText(task->title)+(!current?QString(" — %1 · %2 %3").arg(name.isEmpty()?uiText("未命名船模"):name,uiText("版本")).arg(revision):QString{}));
@@ -1415,11 +1541,48 @@ void MainWindow::updateCalculationBalls(const QString& animateKey){
         task->ball->dock(target,start,task->key==animateKey&&studio_motion::enabled());
     }
 }
+void MainWindow::openLaminate(){
+    if(!session_.ready()||session_.model()->isCachedPreview())return;
+    if(!laminateDialog_){
+        laminateDialog_=new LaminateDialog(this);
+        laminateDialog_->onApply=[this](const fs::ModelSnapshot& source,const QJsonObject& plan){
+            const auto current=session_.model();
+            return session_.ready()&&!session_.busy()&&current->documentId==source.documentId&&
+                current->revision==source.revision&&session_.updateProject({{"laminate",plan}});
+        };
+    }
+    laminateDialog_->setModel(session_.model());
+    laminateDialog_->setAvailable(!session_.busy());
+    if(workspace_){
+        workspace_->showManufacturingTool(this,laminateDialog_,"FiberglassLaminate","铺层与备料");
+        return;
+    }
+    showStudioDialog(*laminateDialog_);
+    laminateDialog_->raise();
+    laminateDialog_->activateWindow();
+}
+
+void MainWindow::openMoldTooling(){
+    if(!session_.ready()||session_.busy()||session_.model()->isCachedPreview())return;
+    if(!moldToolingDialog_)moldToolingDialog_=new MoldToolingDialog(this);
+    moldToolingDialog_->setModel(session_.model(),session_.sourcePath());
+    moldToolingDialog_->setPackageSource(session_.sourcePath(),session_.sourceFileSha256(),!session_.modified());
+    moldToolingDialog_->setAvailable(true);
+    if(workspace_){
+        workspace_->showManufacturingTool(this,moldToolingDialog_,"MoldRelease","模具与脱模");
+        return;
+    }
+    showStudioDialog(*moldToolingDialog_);
+    moldToolingDialog_->raise();
+    moldToolingDialog_->activateWindow();
+}
+
 void MainWindow::openPlates(){
     openCalculation("plates","develop");
 }
 void MainWindow::stopCalculationsAndClose(){
     calculationExitPending_=true;session_.pauseCalculationQueue(true);
+    if(openFoamDialog_)openFoamDialog_->stop();
     // Freeze dispatch before cancelling: releasing a running slot must not start
     // a queued solver while the user is exiting.
     for(const auto& task:calculationWindows_)if(task->session){
@@ -1434,7 +1597,8 @@ void MainWindow::stopCalculationsAndClose(){
             if(elapsed->elapsed()>=2000&&task->session->busy())task->session->abortCalculationForExit();
             busy|=task->session->busy();
         }
-        if(busy||session_.busy()||session_.recordingCalculationParameters())return;
+        if(busy||session_.busy()||session_.recordingCalculationParameters()||
+           (openFoamDialog_&&openFoamDialog_->running()))return;
         poll->stop();poll->deleteLater();
         for(const auto& task:calculationWindows_)task->initializing=false;
         calculationExitPending_=false;session_.pauseCalculationQueue(false);
@@ -1491,6 +1655,26 @@ void MainWindow::continueDocumentExit(){
     if(!session_.discardRecovery()){closingAfterRecoveryDiscard_=false;cancelDocumentExit();}
 }
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // An embedded OpenFOAM page can own a directory or export picker even
+    // while the model tab is selected. Unwind the picker before deleting it.
+    if(openFoamDialog_&&hasPendingStudioDialog(openFoamDialog_)){
+        event->ignore();
+        openFoamDialog_->close();
+        QTimer::singleShot(0,this,[this]{close();});
+        return;
+    }
+    for(auto* tool:{static_cast<QDialog*>(laminateDialog_.data()),static_cast<QDialog*>(moldToolingDialog_.data())}){
+        if(!hasPendingStudioDialog(tool))continue;
+        event->ignore();
+        if(auto* picker=frontStudioDialog();picker&&tool->isAncestorOf(picker))picker->raise();
+        if(workspace_)workspace_->cancelled();
+        return;
+    }
+    if(moldToolingDialog_&&!moldToolingDialog_->flushWorkshop()){
+        if(workspace_){workspace_->cancelled();workspace_->showManufacturingTool(this,moldToolingDialog_,"MoldRelease","模具与脱模");}
+        event->ignore();
+        return;
+    }
     if(closeApproved_){acceptDocumentClose(event);return;}
     if(calculationExitPending_||calculationClosePrompt_||documentExit_!=DocumentExit::None||closingAfterRecoveryDiscard_){event->ignore();return;}
     if(calculationsBusy()||session_.recordingCalculationParameters()){

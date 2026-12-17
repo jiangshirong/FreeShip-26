@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "model_snapshot.h"
+#include "arrangement.h"
+#include "opening_mesh.h"
 #include "principal_dimensions.h"
+#include "laminate.h"
 #include "snapshot_sha256.h"
 #include "snapshot_surface.h"
 #include <QFile>
@@ -232,6 +235,8 @@ ModelSnapshot ModelSnapshot::fromBytes(const QByteArray& data,const SnapshotSurf
     if (settings.contains("precision")) result.precision = static_cast<int>(integer(settings["precision"], "settings.precision", 0, 3));
     result.length = number(settings["length"], "settings.length");
     if(settings.contains("principal_dimensions"))result.principalDimensions=validatePrincipalDimensions(settings["principal_dimensions"]);
+    result.arrangement=settings["arrangement"].toObject();
+    if(settings.contains("laminate"))result.laminate=validateLaminate(settings["laminate"]);
     result.beam = number(settings["beam"], "settings.beam");
     result.draft = number(settings["draft"], "settings.draft");
     result.waterlineZ = number(settings["waterline_z"], "settings.waterline_z");
@@ -292,6 +297,8 @@ ModelSnapshot ModelSnapshot::fromBytes(const QByteArray& data,const SnapshotSurf
         if (l.contains("thickness")) layer.thickness = number(l["thickness"], "layer.thickness");
         if (l.contains("material_density")) layer.materialDensity = number(l["material_density"], "layer.material_density");
         if (l.contains("alpha_blend")) layer.alphaBlend=int(integer(l["alpha_blend"],"layer.alpha_blend",0,255));
+        if (l.contains("file_layer_number"))
+            layer.fileLayerNumber=laminateInteger(l["file_layer_number"],-2147483647-1,2147483647);
         if (l.contains("default_name_number")) {
             const auto n=l["default_name_number"].toDouble(std::numeric_limits<double>::quiet_NaN());
             if(!std::isfinite(n)||n<INT_MIN||n>INT_MAX||std::trunc(n)!=n)invalid("Invalid generated layer name number");
@@ -410,18 +417,7 @@ ModelSnapshot ModelSnapshot::fromBytes(const QByteArray& data,const SnapshotSurf
         overlay.hydroColor=quint32(integer(o["hydro_color"],"overlay.hydro_color",0,0xffffff));
         overlay.pointSize=int(integer(o["point_size"],"overlay.point_size",1,100));
         overlay.fontSize=int(integer(o["font_size"],"overlay.font_size",1,200));
-        auto h=object(o["hydro"],"overlay.hydro");overlay.hydroAvailable=boolean(h["available"],"hydro.available");QSet<QString> keys;
-        for(auto item:array(h["markers"],"hydro.markers",32)){
-            auto m=object(item,"hydro.marker");auto key=string(m["key"],"hydro.key");
-            if(keys.contains(key))invalid("duplicate hydro marker");
-            keys.insert(key);
-            overlay.markers.append({key,string(m["text"],"hydro.text"),vector(m["p"],"hydro.p")});
-        }
-        for(auto item:array(h["areas"],"hydro.areas",10000)){
-            auto a=object(item,"hydro.area");overlay.areas.append({vector(a["p"],"hydro.area.p"),number(a["value"],"hydro.area.value")});
-        }
-        for(auto item:array(h["path"],"hydro.path",100000))overlay.areaPath.append(vector(item,"hydro.path.p"));
-        if(!overlay.hydroAvailable&&(!overlay.markers.isEmpty()||!overlay.areas.isEmpty()||!overlay.areaPath.isEmpty()))invalid("unavailable hydro data contains results");
+        result.loadHydroAnnotations(object(o["hydro"],"overlay.hydro"));
     }
     result.validate();
     if(data.size()<=64LL*1024*1024) {
@@ -580,6 +576,50 @@ ModelSnapshot ModelSnapshot::fromDisplayCache(const QByteArray& bytes,const QStr
     model.validate();model.cachedPreview_=true;model.metadata_={};model.surfaceGeometry_={};return model;
 }
 
+void ModelSnapshot::loadOpeningMesh(const QByteArray& bytes){
+    using namespace opening_mesh;
+    if(bytes.size()>maxBytes||bytes.size()<20||!triangles.isEmpty())invalid("opening mesh envelope");
+    QDataStream stream(bytes);
+    configure(stream);
+    quint32 signature=0,protocol=0,vertices=0,faces=0,edges=0;
+    stream>>signature>>protocol>>vertices>>faces>>edges;
+    if(signature!=magic||protocol!=version||vertices>maxItems||faces>maxItems||edges>maxItems||
+       20+12LL*vertices+16LL*faces+16LL*edges>bytes.size())
+        invalid("opening mesh header");
+    auto topology=std::make_shared<SurfaceTopology>();
+    topology->points.reserve(vertices);
+    for(quint32 i=0;i<vertices;++i){
+        float x=0,y=0,z=0;stream>>x>>y>>z;
+        const Vec3 p{x,y,z};finiteVector(p,"opening vertex");
+        topology->points.append(p);
+    }
+    QSet<EntityId> knownLayers;
+    for(const auto& layer:layers)knownLayers.insert(layer.id);
+    triangles.reserve(faces);
+    for(quint32 i=0;i<faces;++i){
+        quint32 layer=0,a=0,b=0,c=0;stream>>layer>>a>>b>>c;
+        if(a>=vertices||b>=vertices||c>=vertices||!knownLayers.contains(layer))invalid("opening triangle");
+        triangles.append({layer,{topology->points[a],topology->points[b],topology->points[c]}});
+    }
+    topology->creases.reserve(edges);
+    for(quint32 i=0;i<edges;++i){
+        quint32 a=0,b=0,count=0;stream>>a>>b>>count;
+        if(a>=vertices||b>=vertices||!count||count>knownLayers.size()||
+           4LL*count>stream.device()->bytesAvailable())invalid("opening crease");
+        SurfaceCrease crease{{int(a),int(b)},{}};
+        for(quint32 j=0;j<count;++j){
+            quint32 layer=0;stream>>layer;
+            if(!knownLayers.contains(layer))invalid("opening crease layer");
+            crease.layers.append(layer);
+        }
+        topology->creases.append(std::move(crease));
+    }
+    if(stream.status()!=QDataStream::Ok||!stream.atEnd())invalid("truncated or extra opening mesh data");
+    surfaceTopology=std::move(topology);
+    sourceDigest_.clear();
+    cachedPreview_=true;
+}
+
 ModelSnapshot ModelSnapshot::withMetadata(const QJsonObject &patch,const QString &document,quint64 nextRevision,
                                           std::optional<int> historyLayer) const {
     if(metadata_.empty()||document!=documentId||!nextRevision||nextRevision>maxJsonInteger)invalid("metadata base identity");
@@ -590,6 +630,7 @@ ModelSnapshot ModelSnapshot::withMetadata(const QJsonObject &patch,const QString
         else if(k=="designer")result.designer=string(v,k,true);
         else if(k=="comment")result.comment=string(v,k,true);
         else if(k=="created_by")result.createdBy=string(v,k,true);
+        else if(k=="arrangement")result.arrangement=arr::validate(v);
         else if(k=="save_preview")result.savePreview=boolean(v,k);
         else if(k=="generate_auxiliary_reports")result.generateAuxiliaryReports=boolean(v,k);
         else invalid("unsupported metadata field");
@@ -597,6 +638,24 @@ ModelSnapshot ModelSnapshot::withMetadata(const QJsonObject &patch,const QString
     if(historyLayer){if(!patch.isEmpty()||*historyLayer< -1)invalid("invalid history layer");result.lastLayerNumber=*historyLayer;}
     result.revision=nextRevision;result.metadata_=metadata_.updated(patch,nextRevision,historyLayer);
     result.sourceDigest_=snapshotSha256(result.metadata_.bytes());return result;
+}
+
+void ModelSnapshot::loadHydroAnnotations(const QJsonObject& h) {
+    auto next=overlay;
+    next.markers.clear();next.areas.clear();next.areaPath.clear();
+    next.hydroAvailable=boolean(h["available"],"hydro.available");QSet<QString> keys;
+    for(auto item:array(h["markers"],"hydro.markers",32)){
+        auto m=object(item,"hydro.marker");auto key=string(m["key"],"hydro.key");
+        if(keys.contains(key))invalid("duplicate hydro marker");
+        keys.insert(key);
+        next.markers.append({key,string(m["text"],"hydro.text"),vector(m["p"],"hydro.p")});
+    }
+    for(auto item:array(h["areas"],"hydro.areas",10000)){
+        auto a=object(item,"hydro.area");next.areas.append({vector(a["p"],"hydro.area.p"),number(a["value"],"hydro.area.value")});
+    }
+    for(auto item:array(h["path"],"hydro.path",100000))next.areaPath.append(vector(item,"hydro.path.p"));
+    if(!next.hydroAvailable&&(!next.markers.isEmpty()||!next.areas.isEmpty()||!next.areaPath.isEmpty()))invalid("unavailable hydro data contains results");
+    overlay=std::move(next);
 }
 
 void ModelSnapshot::loadSectionDisplay(const QByteArray& data) {

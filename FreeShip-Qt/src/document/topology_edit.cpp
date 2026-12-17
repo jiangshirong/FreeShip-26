@@ -2,6 +2,7 @@
 // FreeSubdivisionControl{Point,Edge,Face,Curve}. Geometry remains in FBM Singles.
 // Mutations happen on a private net. Only a fully serialized candidate is returned.
 #include "topology_edit.h"
+#include "core/arrangement_model.h"
 #include "definition_edit.h"
 #include "attribute_edit.h"
 #include "group_fixes.h"
@@ -331,6 +332,8 @@ public:
     }
 };
 
+#include "layer_transform.inc"
+
 using Triangle=std::array<fs::native_geometry::Vec3,3>;
 bool inTriangle(fs::native_geometry::Vec3 p,const Triangle& t){
     using fs::native_geometry::Vec3;
@@ -394,9 +397,96 @@ TopologyEdit constructHullNet(const Fbm& source,const QJsonObject& bindings,
     net.changed=true;return net.finish(source);
 }
 TopologyEdit editTopology(const Fbm& source,const QJsonObject& bindings,const QJsonObject& r){
-    static const QSet<QString> basic{"add_point","split_edge","set_crease","set_locked","add_face","assign_layer","delete"};
+    static const QSet<QString> basic{"add_point","split_edge","set_crease","set_locked","add_face","assign_layer","delete","layer_transform","paste_geometry","define_equipment"};
     if(!nativeTopologyCommand(r)||(r["method"]=="topology"&&!basic.contains(r["operation"].toString())))bad("Unsupported native topology operation");
     const auto op=r["operation"].toString();
+    if(op=="layer_transform")return transformLayer(source,bindings,r);
+    if(op=="paste_geometry"){
+        Net net(source,bindings);
+        const auto delta=vector(r,"delta");
+        const auto points=r["vertices"].toArray();
+        if(points.isEmpty())bad("No clipboard points");
+        const int first=int(net.n.points.size());
+        for(auto item:points){
+            auto row=item.toObject();
+            auto p=vector(row,"p");
+            p.x+=delta.x;p.y+=delta.y;p.z+=delta.z;check(p);
+            auto v=at(p);
+            const int type=row["type"].toInt(-1);
+            if(type<0||type>3)bad("Invalid point type");
+            v.vertexType=type;v.locked=row["locked"].toBool();
+            net.addPoint(v);
+        }
+        auto index=[&](QJsonValue value){
+            const int i=value.toInt(-1);
+            if(i<0||i>=points.size())bad("Invalid clipboard index");
+            return first+i;
+        };
+        for(auto item:r["polygons"].toArray()){
+            const auto row=item.toObject();
+            std::vector<int> polygon;
+            QSet<int> distinct;
+            for(auto v:row["vertices"].toArray()){
+                int i=index(v);if(distinct.contains(i))bad("Repeated face vertex");
+                distinct.insert(i);polygon.push_back(i);
+            }
+            if(polygon.size()<3)bad("Invalid clipboard face");
+            net.addFace(polygon,net.layer(row["layer"]),false);
+        }
+        for(auto item:r["segments"].toArray()){
+            const auto e=item.toArray();
+            const int u=index(e.at(0)),v=index(e.at(1));
+            if(u==v||e.size()!=3)bad("Invalid clipboard edge");
+            net.crease(net.addEdge(u,v),e.at(2).toBool());
+        }
+        net.changed=true;
+        return net.finish(source);
+    }
+    if(op=="define_equipment"){
+        Net net(source,bindings);
+        const auto faces=net.selection(2,r);
+        const auto target=r.contains("layer_id")?net.layer(r["layer_id"]):-1;
+        const auto geom=documentGeometry(source);
+        const int number=target<0?0:geom.layers.at(target).layerId;
+        if(target>=0&&std::count_if(geom.layers.begin(),geom.layers.end(),[&](const auto& l){return l.layerId==number;})!=1)
+            bad("目标图层编号重复。");
+        const double unit=documentGeometrySettings(source).imperial?.3048:1.;
+        fs::arr::EquipmentBuilder builder;
+        const bool keep=flag(r,"keep_source");
+        const QSet<int> selected(faces.begin(),faces.end());
+        QSet<int> curvePoints;
+        if(!keep)for(const auto& c:net.n.curves)for(int i:c.points)curvePoints.insert(i);
+        for(int f:faces){
+            if(!keep)net.editableFace(f);
+            builder.beginFace();
+            for(int i:net.n.faces[f].points){
+                if(!keep&&!builder.remap.contains(i)){
+                    for(int neighbour:net.pointFaces[i])if(!selected.contains(neighbour))
+                        bad("选区与其他面共用控制点。请选完整部件或保留原几何体。");
+                    for(int e:net.pointEdges[i])if(!net.faceCount(e)||curvePoints.contains(i))
+                        bad("选区连接着独立控制边或控制曲线，请保留原几何体。");
+                }
+                const auto& v=net.n.points[i].value;
+                builder.vertex(i,{unit*v.x,unit*v.y,unit*v.z});
+            }
+        }
+        auto params=source.calculationParameters();
+        auto layout=builder.finish(params["arrangement"].toObject(),r["part_id"].toString(),
+            r["type_id"].toString(),r["name"].toString(),number);
+        if(target<0){
+            auto rows=layout["parts"].toObject();const auto id=r["part_id"].toString();
+            auto p=rows[id].toObject();p.remove("layer");rows[id]=p;layout["parts"]=rows;
+        }
+        fs::arr::checkEquipmentBudget(layout);
+        params["arrangement"]=fs::arr::validate(layout);
+        TopologyEdit result{source,bindings,true};
+        if(!keep){
+            net.deleteFaceGroup(faces);net.changed=true;
+            result=net.finish(source);
+        }
+        result.document=result.document.withCalculationParameters(params);
+        return result;
+    }
     if(op=="appendage"){
         const auto mesh=appendageGeometry(r);
         const QJsonObject layerFields{{"name",mesh.rudder?"Rudder":"Keel"},{"symmetric",false},

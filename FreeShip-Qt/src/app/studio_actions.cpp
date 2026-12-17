@@ -7,8 +7,10 @@
 #include "app/ui_language.h"
 #include "core/model_checks.h"
 #include "main_window.h"
+#include "general_dialog.h"
 #include "modeling_length_unit.h"
 #include "point_coordinate_popup.h"
+#include "mesh_details.h"
 #include "render/hull_line_palette.h"
 #include "studio_view_grid.h"
 #include "section_dialog.h"
@@ -225,7 +227,8 @@ void MainWindow::updateDisplayControls() {
         if(operation=="section_visibility"){
             const int kind=action->property("section_kind").toInt();
             action->setEnabled(model&&std::any_of(model->sections.cbegin(),model->sections.cend(),[kind](const auto& section){return section.kind==kind;}));
-        }else if(operation=="hydro_display_menu")action->setEnabled(bool(model));
+        }else if(operation=="curvature_menu")action->setEnabled(hasDisplayData(model.get(),"show_curvature"));
+        else if(operation=="hydro_display_menu")action->setEnabled(bool(model));
         else if(const auto feature=action->property("hydro_display_feature");feature.isValid()){
             action->setEnabled(model&&session_.ready()&&!session_.busy());
             action->setChecked(model&&model->hydroFeatures[feature.toInt()]);
@@ -243,7 +246,7 @@ void MainWindow::buildStudioShell() {
     auto action=[this](const QString& text,const QString& icon,const QString& operation={}) {
         auto* a=new QAction(studioIcon(icon),text,this);a->setObjectName("Studio"+icon);
         if(!operation.isEmpty())a->setProperty("operation",operation);
-        static const QSet<QString> windows{"add_face","assign_layer","delete","layer_properties",
+        static const QSet<QString> windows{"add_face","assign_layer","delete","layer_properties","object_properties",
             "translate","scale","rotate","extrude","mirror",
             "model_check","compare_models","develop_plates","sections","lines_window","shortcut_guide","tutorial"};
         if(windows.contains(operation)||operation.startsWith("hydro_")||operation.startsWith("performance_"))
@@ -314,17 +317,43 @@ void MainWindow::buildStudioShell() {
     delete_->setProperty("studio_opens_dialog",true);
     connect(delete_,&QAction::triggered,this,&MainWindow::deleteSelection);
     layerProperties_=action(uiText("图层","collection"),"Layers","layer_properties");
-    bindUiText(layerProperties_,"text","图层","collection");visibilityMenu->addAction(layerProperties_);
+    bindUiText(layerProperties_,"text","图层","collection");
     layerProperties_->setProperty("studio_opens_dialog",true);
     connect(layerProperties_,&QAction::triggered,this,&MainWindow::openLayers);
+    auto* objects=action(uiText("对象"),"Object","object_properties");
+    bindUiText(objects,"text","对象");
+    objects->setEnabled(layerProperties_->isEnabled());
+    connect(layerProperties_,&QAction::enabledChanged,objects,&QAction::setEnabled);
+    connect(objects,&QAction::triggered,this,[this]{
+        if(!session_.ready())return;
+        layers_->setObjectPage(true);
+        for(auto* view:views_)if(view&&view->projection()==HullProjection::Perspective){
+            layers_->inheritObjectPerspective(*view);break;
+        }
+        layerDialog_->setAttribute(Qt::WA_DontShowOnScreen,workflow_);
+        layerDialog_->show();layerDialog_->raise();layerDialog_->activateWindow();
+    });
     auto* sides=action(uiText("双舷显示"),"BothSides","both_sides");bindDisplayToggle(sides);visibilityMenu->addAction(sides);
-    auto* curvature=action(uiText("曲率梳"),"Curvature","show_curvature");bindDisplayToggle(curvature);
+    auto* curvature=action(uiText("显示曲率梳"),"Curvature","show_curvature");bindDisplayToggle(curvature);
     auto* normals=action(uiText("法向"),"Normals","show_normals");bindDisplayToggle(normals);
     increaseCurvature_=action(uiText("增大曲率梳"),"ZoomIn","curvature_increase");
     decreaseCurvature_=action(uiText("减小曲率梳"),"ZoomOut","curvature_decrease");
     connect(increaseCurvature_,&QAction::triggered,this,[this]{requestDisplayChange("curvature_scale",double(float(displayModel()->curvatureScale*1.1)));});
     connect(decreaseCurvature_,&QAction::triggered,this,[this]{requestDisplayChange("curvature_scale",double(float(displayModel()->curvatureScale/1.1)));});
     auto* grid=action(uiText("网格"),"Grid","overlay_grid");grid->setProperty("viewPreference","overlay_grid");grid->setCheckable(true);grid->setChecked(true);visibilityMenu->addAction(grid);
+    auto* legend=action({},"Legend","overlay_legend");
+    bindUiText(legend,"text","图例");
+    legend->setProperty("viewPreference","overlay_legend");
+    legend->setCheckable(true);
+    legend->setChecked(true);
+    visibilityMenu->addAction(legend);
+    connect(legend,&QAction::toggled,this,[this](bool visible){
+        for(auto* view:views_)view->setLegendVisible(visible);
+    });
+    auto* combMenu=visibilityMenu->addMenu(studioIcon("Curvature"),uiText("曲率梳"));
+    bindUiText(combMenu,"title","曲率梳");
+    combMenu->menuAction()->setProperty("operation","curvature_menu");
+    combMenu->addActions({increaseCurvature_,decreaseCurvature_,curvature});
     auto* hydroMenu=visibilityMenu->addMenu(studioIcon("Hydrostatics"),uiText("静水力数据"));
     bindUiText(hydroMenu,"title","静水力数据");
     hydroMenu->menuAction()->setProperty("operation","hydro_display_menu");
@@ -394,15 +423,32 @@ void MainWindow::buildStudioShell() {
     compareModels_->setObjectName("StudioCompareModels");
     connect(compareModels_,&QAction::triggered,this,[this]{openHullComparison();});
     QMenu* calculationsMenu=nullptr;auto* calculations=group("计算","Calculate",calculationsMenu,"menu");
-    platesAction_=action(uiText("板材展开"),"Develop","develop_plates");
+    platesAction_=action(uiText("板材展开"),"PlatePiece","develop_plates");
     connect(platesAction_,&QAction::triggered,this,&MainWindow::openPlates);
     stationEditorAction_=action(uiText("横剖站编辑…"),"ViewBody","edit_station");
     bindUiText(stationEditorAction_,"text","横剖站编辑…");
     stationEditorAction_->setProperty("studio_opens_dialog",true);
-    toolsMenu_->addActions({stationEditorAction_,compareModels_,platesAction_});
+    laminateAction_=action(uiText("玻璃钢铺层与备料"),"FiberglassLaminate","fiberglass_laminate");
+    bindUiText(laminateAction_,"text","玻璃钢铺层与备料");
+    laminateAction_->setProperty("studio_opens_dialog",true);
+    connect(laminateAction_,&QAction::triggered,this,&MainWindow::openLaminate);
+    moldToolingAction_=action(uiText("模具生成与脱模检查"),"MoldRelease","mold_tooling");
+    bindUiText(moldToolingAction_,"text","模具生成与脱模检查");
+    moldToolingAction_->setProperty("studio_opens_dialog",true);
+    connect(moldToolingAction_,&QAction::triggered,this,&MainWindow::openMoldTooling);
+    auto* design=action(uiText("总布置图"),"Sections","general_design");
+    design->setObjectName("GeneralDesignAction");design->setProperty("studio_opens_dialog",true);
+    bindUiText(design,"text","总布置图");
+    connect(design,&QAction::triggered,this,[this]{syncGeneralDesign(this,session_,true);});
+    toolsMenu_->addActions({stationEditorAction_,design,compareModels_,platesAction_});
+    // Retain the unfinished manufacturing dialogs for internal workflows only.
+    for(auto* tool:{laminateAction_,moldToolingAction_}){
+        removeAction(tool);
+        tool->setVisible(false);
+    }
     connect(stationEditorAction_,&QAction::triggered,this,&MainWindow::openStationEditor);
     buildModelingActions(pointMenu,edgeMenu,faceMenu,visibilityMenu,checksMenu,lightToolsMenu);
-    visibilityMenu->addActions({markers,normals,curvature,decreaseCurvature_,increaseCurvature_});
+    visibilityMenu->addActions({markers,normals});
     auto* paletteMenu=visibilityMenu->addMenu(QString{});
     bindUiText(paletteMenu,"title","点线配色审阅");
     paletteMenu->setIcon(studioIcon("FillColor"));
@@ -435,7 +481,23 @@ void MainWindow::buildStudioShell() {
         paletteMenu->menuAction()->setVisible(enabled);
     });
     for(auto* view:views_){
-        view->onPopulateContextMenu=[](QMenu& menu){
+        view->onPopulateContextMenu=[this](QMenu& menu){
+            if(menu.property("object_context").toBool()){layers_->equipmentMenu(menu);return;}
+            const auto faces=layers_->selectedEquipmentFaces();
+            if(!faces.isEmpty()){
+                auto* entry=new QAction(studioIcon("Equipment"),uiText("定义为设备"),&menu);
+                entry->setObjectName("equipment_define");
+                entry->setEnabled(session_.ready()&&!session_.busy());
+                menu.insertAction(menu.actions().value(0),entry);
+                connect(entry,&QAction::triggered,this,[this,faces]{
+                    const auto model=session_.model();
+                    if(!model||session_.busy()||faces!=layers_->selectedEquipmentFaces())return;
+                    for(const auto& face:model->faces)if(faces.contains(face.id)){
+                        layers_->openEquipmentDefinition(face.layer);
+                        break;
+                    }
+                });
+            }
             for(auto* item:menu.actions()){
                 const auto operation=item->property("view_operation").toString();
                 if(operation!="save_image"&&operation!="export_pdf")continue;
@@ -467,6 +529,12 @@ void MainWindow::buildStudioShell() {
     hydrodynamicsMenu->setIcon(studioIcon("Hydrostatics"));
     for(const auto& [key,source]:QVector<QPair<QString,QString>>{{"wind","空气动力特性"},{"maneuver","操纵性预估"},{"acceleration","加速与制动"},{"addmass","附加质量计算"}})
         addPerformanceAction(hydrodynamicsMenu,key,source,"Calculate");
+#ifdef Q_OS_WIN
+    openFoamAction_=action("OpenFOAM", "Resistance", "openfoam_resistance");
+    openFoamAction_->setProperty("studio_opens_dialog",true);
+    calculationsMenu->addAction(openFoamAction_);
+    connect(openFoamAction_,&QAction::triggered,this,&MainWindow::openOpenFoam);
+#endif
     auto* sections=action(uiText("剖面线"),"Sections","sections");sectionsAction_=sections;
     sections->setProperty("studio_opens_dialog",true);
     connect(sections,&QAction::triggered,this,&MainWindow::editSections);
@@ -505,7 +573,7 @@ void MainWindow::buildStudioShell() {
         while(showShortcutGuide(this,languageShortcut_,[this]{switchUiLanguage();},&activeTab)){}
     });
     bar->addGroup({menu,points,edges,faces,visibility,checks,lightTools,heavyTools,calculations},QColor(237,244,248));
-    bar->addGroup({project_,sections,lines,recent},QColor(248,243,232));
+    bar->addGroup({project_,layerProperties_,objects,sections,lines,recent},QColor(248,243,232));
     bar->addGroup({net,viewActions_[1],viewActions_[0],viewActions_[2],viewActions_[3]},QColor(229,239,223));
     auto* tutorial=action(uiText("教程"),"Tutorial","tutorial");tutorial->setProperty("studio_opens_dialog",true);
     connect(tutorial,&QAction::triggered,this,[this]{
@@ -562,6 +630,8 @@ void MainWindow::editSections(){
         sections_=new SectionDialog(this);sections_->setAttribute(Qt::WA_DontShowOnScreen,workflow_);
         bindHistoryShortcut(sections_,undo_,QKeySequence(Qt::CTRL | Qt::Key_Z));
         bindHistoryShortcut(sections_,redo_,QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z));
+        connect(sections_->findChild<QTabWidget*>("SectionKinds"),&QTabWidget::currentChanged,sections_,
+                [this]{syncConstructionFrames(sections_,session_);});
         sections_->onPreviewHistory=[this](bool redo){return session_.sectionPreviewHistory(redo);};
         sections_->onPredictionMismatch=[this]{session_.dropQueuedSectionCommands();};
         sections_->onEdit=[this](const QString& operation,int kind,QJsonObject fields){return session_.editSections(operation,kind,std::move(fields));};
@@ -581,6 +651,7 @@ void MainWindow::editSections(){
 }
 void MainWindow::openLayers(){
     if(!session_.ready())return;
+    layers_->setObjectPage(false);
     layerDialog_->setAttribute(Qt::WA_DontShowOnScreen,workflow_);layerDialog_->show();layerDialog_->raise();layerDialog_->activateWindow();
 }
 void MainWindow::createLayer(){
@@ -952,21 +1023,6 @@ void MainWindow::endPointPlacement(){
     if(placePoint_){QSignalBlocker block(placePoint_);placePoint_->setChecked(false);}
     if(stationCanvas_&&stationCanvas_->pointPlacement())stationCanvas_->setPointPlacement(false);
     if(stationPlacement_)stationPlacement_->setChecked(false);
-}
-namespace {
-struct MeshDetails {QList<fs::Layer> layers;int count=0;bool crease=false;};
-MeshDetails meshDetails(const fs::ModelSnapshot& model,HullEntity kind,fs::EntityId id){
-    MeshDetails result;QSet<fs::EntityId> layerIds;fs::EntityId a=0,b=0;
-    if(kind==HullEntity::Edge)for(const auto& edge:model.edges)if(edge.id==id){a=edge.a;b=edge.b;result.crease=edge.crease;break;}
-    for(const auto& face:model.faces){
-        if(kind==HullEntity::Point){if(face.points.contains(id))layerIds.insert(face.layer);}
-        else if(kind==HullEntity::Face){if(face.id==id){layerIds.insert(face.layer);result.count=face.points.size();break;}}
-        else for(qsizetype i=0;i<face.points.size();++i){const auto x=face.points[i],y=face.points[(i+1)%face.points.size()];
-            if((x==a&&y==b)||(x==b&&y==a)){layerIds.insert(face.layer);++result.count;break;}}
-    }
-    for(const auto& layer:model.layers)if(layerIds.contains(layer.id))result.layers.append(layer);
-    return result;
-}
 }
 void MainWindow::showEntityPopup(HullView* view,HullEntity kind,fs::EntityId id,QPoint at){
     const auto model=session_.model();if(!model||view->snapshot()!=model||!entitySelection_.contains(id))return;

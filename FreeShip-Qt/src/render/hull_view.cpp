@@ -1,7 +1,14 @@
+#include "core/interior.h"
+#include "core/equipment_shapes.h"
+#include <QVector3D>
+#include "core/equipment_mount.h"
 #include "app/ui_language.h"
+#include "app/modeling_length_unit.h"
 #include "app/studio_theme.h"
 #include "app/math_notation.h"
 #include "hull_view.h"
+#include <QPointer>
+#include "core/arrangement_model.h"
 #include "hull_line_palette.h"
 #include "viewport_camera.h"
 #include "text_style.h"
@@ -103,7 +110,8 @@ const DisplayModeEntry* displayModeEntry(const QString& key){
 struct SelectionModeEntry {HullEntity kind;const char* text;const char* icon;};
 constexpr SelectionModeEntry selectionModes[]{
     {HullEntity::Point,"选择控制点","Point"},{HullEntity::Edge,"选择边","Edge"},
-    {HullEntity::Face,"选择面","Face"},{HullEntity::Layer,"选择图层","Layers"},
+    {HullEntity::Face,"选择面","Face"},{HullEntity::Equipment,"选择对象","Object"},
+    {HullEntity::Layer,"选择图层","Layers"},
     {HullEntity::Curve,"选择控制曲线","NewCurve"},{HullEntity::Flowline,"选择流线","Flowlines"}
 };
 class SelectionModeMenu final : public QMenu {
@@ -618,17 +626,17 @@ void prepareAnalysis(const DisplayData& data,const fs::ModelSnapshot& snapshot){
 }
 
 std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSnapshot> owner,bool bothSides,bool splitBody,const QSet<fs::EntityId>& hidden,
-        const QSet<fs::EntityId>& flipped,const DisplayData* previous,const fs::Section* station=nullptr) {
+        const QSet<fs::EntityId>& flipped,const DisplayData* previous,const fs::Section* station,int tint) {
     const auto &snapshot=*owner;
     // Four cameras share geometry. Only live displays retain their source;
     // this weak index does not keep unused revisions alive.
-    static std::map<std::tuple<const fs::ModelSnapshot*,bool,bool,std::vector<fs::EntityId>,std::vector<fs::EntityId>,int>, std::weak_ptr<const DisplayData>> cache;
+    static std::map<std::tuple<const fs::ModelSnapshot*,bool,bool,std::vector<fs::EntityId>,std::vector<fs::EntityId>,int,int>, std::weak_ptr<const DisplayData>> cache;
     for (auto it=cache.begin(); it!=cache.end();) {
         if (it->second.expired()) it=cache.erase(it); else ++it;
     }
     std::vector<fs::EntityId> hiddenIds(hidden.begin(),hidden.end());std::sort(hiddenIds.begin(),hiddenIds.end());
     std::vector<fs::EntityId> flips(flipped.begin(),flipped.end());std::sort(flips.begin(),flips.end());
-    auto key=std::make_tuple(&snapshot,bothSides,splitBody,hiddenIds,flips,station?station->index:-1);auto found=cache.find(key);
+    auto key=std::make_tuple(&snapshot,bothSides,splitBody,hiddenIds,flips,station?station->index:-1,tint);auto found=cache.find(key);
     if (found!=cache.end()) if (auto existing=found->second.lock()) return existing;
     auto result=std::make_shared<DisplayData>();
     result->owner=std::move(owner);
@@ -656,7 +664,7 @@ std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSn
     mesh.shadeUnderwater=snapshot.underwaterShadeOverride.value_or(snapshot.shadeUnderwater);
     mesh.waterlineZ=snapshot.waterlineZ;
     mesh.underwaterColor=sourceColor(snapshot.underwaterColorOverride.value_or(snapshot.underwaterColor));
-    mesh.underwaterAlpha=snapshot.underwaterColorAlpha;
+    mesh.underwaterAlpha=tint;
     mesh.minimum={std::numeric_limits<double>::max(),std::numeric_limits<double>::max(),
                   std::numeric_limits<double>::max()};
     mesh.maximum={-mesh.minimum.x,-mesh.minimum.y,-mesh.minimum.z};
@@ -787,6 +795,10 @@ std::shared_ptr<const DisplayData> displayData(std::shared_ptr<const fs::ModelSn
         for(auto id:face.points)item.points.append(result->pointIndices.value(id));
         result->faceIndices.insert(item.id,result->faces.size());
         result->faces.append(std::move(item));
+    }
+    if(!hasBounds&&!snapshot.arrangement.isEmpty()&&
+       (snapshot.maximum.x>snapshot.minimum.x||snapshot.maximum.y>snapshot.minimum.y||snapshot.maximum.z>snapshot.minimum.z)){
+        include(snapshot.minimum);include(snapshot.maximum);
     }
     if (!hasBounds) { mesh.minimum={-0.5,-0.5,-0.5};mesh.maximum={0.5,0.5,0.5}; }
     mesh.center={(mesh.minimum.x+mesh.maximum.x)/2,(mesh.minimum.y+mesh.maximum.y)/2,
@@ -1150,6 +1162,8 @@ struct HullView::State {
     mutable DotStamp haloStamp,selectedStamp,netHaloStamp,netPointStamp;
     mutable std::array<DotStamp,5> styledNetStamps;
     QSet<fs::EntityId> hiddenControlLayers,visibilityChanges;
+    #include "equipment_view.inc"
+    #include "mount_view.inc"
     std::shared_ptr<const DisplayData> previousVisibilityDisplay;
     QJsonObject preferenceColors;
     std::optional<fs::presentation::HullReviewPalette> drawingPalette;
@@ -1209,6 +1223,7 @@ struct HullView::State {
     bool gridVisible=true,hydroVisible=true,animations=true;
     int coordinateAxis=0;
     mutable fs::presentation::Entrance entrance;
+
     struct SectionLayer {
         QPixmap pixels;
         std::weak_ptr<const fs::ModelSnapshot> source;
@@ -1220,6 +1235,16 @@ struct HullView::State {
         bool grid=false,fill=false;
     };
     mutable SectionLayer entranceSections;
+    struct EntranceNet {
+        std::weak_ptr<const DisplayData> source;
+        DragRasterKey key;
+        std::array<QColor,3> colors;
+        bool styled=false,visible=false;
+        QImage pixels;
+        QVector<QPointF> points;
+        QVector<QLineF> obstacles;
+    };
+    mutable EntranceNet entranceNet;
     struct ProjectedSection {QPolygonF line, mirror; bool initialized=false;};
     mutable std::weak_ptr<const fs::ModelSnapshot> sectionSource;
     mutable HullProjection sectionProjection=HullProjection::Profile;
@@ -1241,6 +1266,15 @@ struct HullView::State {
     std::optional<double> stationX;
     int sectionProjectionKind() const {return int(stationX?HullProjection::Perspective:projection);}
     bool allowsStationAxis(HullTransform tool,int axis) const {
+        if(hasPanel()){
+            if(tool!=HullTransform::Move)return false;
+            for(auto& id:equipmentIds){
+                const auto k=inside.scene->kinds.value(id);
+                if(k=="transverse"&&axis!=1&&axis!=4)return false;
+                if(k=="longitudinal"&&axis!=2&&axis!=4)return false;
+                if(k=="decks"&&axis==2&&!inside.scene->panels.value(id).width)return false;
+            }
+        }
         return !stationX||axis==4||(isRotationTransform(tool)?axis==1:axis!=1);
     }
     struct CurvePath {QPainterPath path,hit;quint64 hitRevision=~quint64(0);};
@@ -1280,8 +1314,20 @@ struct HullView::State {
     double scale=1;
     double orbitFitScale=1;
     fs::Vec3 cameraCenter;
+    std::optional<fs::Vec3> orbitAnchor;
+    fs::Vec3 orbitCameraOffset;
     double cameraExtent=1;
     int focalLength=50;
+    struct ObjectCamera {
+        QString document;
+        fs::Vec3 center,minimum,maximum;
+        double extent,yaw,pitch;
+    };
+    std::optional<ObjectCamera> objectCamera;
+    bool useObjectCamera()const{
+        return deviceDetail&&projection==HullProjection::Perspective&&objectCamera&&snapshot&&
+               objectCamera->document==snapshot->documentId;
+    }
     HullLight light;
     HullShade shadeMode=HullShade::Flat;
     quint64 lightRevision=0;
@@ -1596,12 +1642,22 @@ struct HullView::State {
         return false;
     }
     QString digits;double radius=0;fs::Vec3 pivot;QHash<fs::EntityId,double> weights;
+    fs::Vec3 handlePosition(fs::Vec3 p)const{return equipmentIds.isEmpty()?controlPosition(p):p;}
     QPointF axisVector(int a,fs::Vec3 at) const {
-        const double h=std::max(1e-8,cameraExtent*1e-6);auto p=controlPosition(at),q=p;
-        if(a==1)q.x+=h;else if(a==2)q.y+=(splitBody() && at.x<=fs::presentation::splitLocation(*snapshot))?-h:h;else q.z+=h;
+        const double h=std::max(1e-8,cameraExtent*1e-6);auto p=handlePosition(at),q=p;
+        if(a==1)q.x+=h;else if(a==2)q.y+=(equipmentIds.isEmpty() && splitBody() && at.x<=fs::presentation::splitLocation(*snapshot))?-h:h;else q.z+=h;
         return (projectPoint(q).pixel-projectPoint(p).pixel)/h;
     }
+    fs::ga::InteriorPtr liveDeck;
     QHash<fs::EntityId,fs::Vec3> pendingPointPositions;
+    struct DeferredHandle {
+        int axis;
+        HullTransform tool;
+        QPointF start,last;
+        bool released=false;
+    };
+    std::optional<DeferredHandle> deferredHandle;
+    bool handlePublicationPending=false;
     double dragBodySign=1;
     QSet<fs::EntityId> boxBase,boxPreview;
     QPolygonF stroke;bool strokeAdditive=false;
@@ -1749,7 +1805,8 @@ struct HullView::State {
     void rebuildDisplay(bool visibilityOnly=false){
         // Keep just the preceding visibility combination for an immediate toggle back.
         const auto next=snapshot?displayData(committedSnapshot,snapshot->bothSides,splitBody(),hiddenControlLayers,
-            visibilityChanges,visibilityOnly?display.get():nullptr,stationX?&snapshot->sections.front():nullptr):nullptr;
+            visibilityChanges,visibilityOnly?display.get():nullptr,stationX?&snapshot->sections.front():nullptr,
+            preferenceColors.value("underwatercoloralpha").toInt(snapshot->underwaterColorAlpha)):nullptr;
         previousVisibilityDisplay=visibilityOnly?display:nullptr;display=next;
     }
     fs::Vec3 controlPosition(fs::Vec3 p)const{return splitBody()?fs::presentation::bodyPoint(p,fs::presentation::splitLocation(*snapshot)):p;}
@@ -2410,6 +2467,7 @@ struct HullView::State {
         }
         drawLineTiles(painter,viewport,dpr,cache,pen);
     }
+    bool legendVisible=true;
     mutable QRect legendBounds;
     mutable std::array<QRect,2> edgeLegendRects;
     std::array<EdgeLegendButton*,2> edgeLegendButtons{};
@@ -2445,6 +2503,7 @@ struct HullView::State {
         if(!final)legendBounds=bounds;
     }
     QRect drawInspection(QPainter& painter,QRect viewport,bool final)const{
+        if(!legendVisible)return {};
         QVector<LegendKey> items{{uiText("已有控制面"),faceFill()}};
         if(!emptyControlCells(*display).isEmpty())items.append({uiText("无控制面"),Qt::white});
         return drawLegend(painter,viewport,final,items);
@@ -2565,7 +2624,7 @@ struct HullView::State {
     }
     void drawShadeLegend(QPainter& painter,QRect viewport,bool final)const{
         shadeLegendEvidence={};
-        if(!display||!display->hasShadedSurface||!fillVisible||
+        if(!legendVisible||!display||!display->hasShadedSurface||!fillVisible||
            inspection!=Inspection::Off||faceOrientationPreview)return;
         if(shadeMode!=HullShade::Flat&&!display->analysis)return;
         QVector<LegendKey> items;
@@ -2624,7 +2683,7 @@ struct HullView::State {
         if(!final)legendBounds=bounds;
     }
     void drawWireLegend(QPainter& painter,QRect viewport,bool final,bool layoutEdgeButtons=false)const{
-        if(!styledWireframe()||!display||!snapshot)return;
+        if(!legendVisible||!styledWireframe()||!display||!snapshot)return;
         const auto* palette=reviewPalette(final);
         QVector<LegendKey> items;
         if(controlNetVisible){
@@ -2719,6 +2778,7 @@ struct HullView::State {
         }
     }
     bool transformCenter(fs::Vec3 &p,int minimum=1,bool original=false)const{
+        if(!equipmentIds.isEmpty())return equipmentCenter(p);
         const auto& selection=transformPoints();
         p={};if(selection.isEmpty()||selection.intersects(undoingPlacements))return false;
         qsizetype count=0;
@@ -2730,6 +2790,7 @@ struct HullView::State {
         p={p.x/count,p.y/count,p.z/count};return true;
     }
     bool transformPivot(HullTransform tool,fs::Vec3& p,bool original=false)const{
+        if(hasPanel()&&tool!=HullTransform::Move)return false;
         const int minimum=tool==HullTransform::Rotate||tool==HullTransform::Scale?2:1;
         if(!transformCenter(p,minimum,original))return false;
         if(tool==HullTransform::RotateMidship)p={fs::presentation::splitLocation(*snapshot),0,0};
@@ -2740,8 +2801,9 @@ struct HullView::State {
     }
     struct Handle { QPointF start,neck,tip,label,side; };
     bool axisHandle(int a,fs::Vec3 base,Handle &h,double start=12.)const{
+        if(hasPanel()&&!allowsStationAxis(HullTransform::Move,a))return false;
         auto dir=axisVector(a,base);const double n=std::hypot(dir.x(),dir.y());if(n<scale*.01)return false;
-        dir/=n;const auto o=projectPoint(controlPosition(base)).pixel;
+        dir/=n;const auto o=projectPoint(handlePosition(base)).pixel;
         h={o+dir*start,o+dir*46,o+dir*59,o+dir*72,QPointF(-dir.y(),dir.x())};return true;
     }
     struct RotationRing {
@@ -2776,7 +2838,7 @@ struct HullView::State {
         const double major=std::sqrt((uu+vv+std::hypot(uu-vv,2.*uv))*.5);
         // An edge-on ring has no stable angle to drag.
         if(major<=0||std::abs(u.x()*v.y()-u.y()*v.x())<.075*major*major)return false;
-        ring={projectPoint(controlPosition(base)).pixel,u*(57./major),v*(57./major)};
+        ring={projectPoint(handlePosition(base)).pixel,u*(57./major),v*(57./major)};
         return true;
     }
     static double handleDistance(QPointF pos,QPointF from,QPointF to){
@@ -2785,7 +2847,7 @@ struct HullView::State {
         return QLineF(pos,from+t*d).length();
     }
     int transformHandleAt(QPointF pos,fs::Vec3 base,HullTransform tool)const{
-        const double radius=QLineF(pos,projectPoint(controlPosition(base)).pixel).length();
+        const double radius=QLineF(pos,projectPoint(handlePosition(base)).pixel).length();
         if(!isRotationTransform(tool)&&std::abs(radius-14.)<=5.)return 4;
         if(radius<11)return 0;
         int hit=0;double best=1.;
@@ -2814,6 +2876,85 @@ struct HullView::State {
         const double inverse=1/qMax(w,1e-6);
         return {{offset.x()+scale*dot(relative,right)*inverse,
                  offset.y()-scale*dot(relative,up)*inverse},-z*inverse/2,inverse};
+    }
+    // The ship camera supplies the perspective, but the pivot belongs to the
+    // geometry in the current object view. Freeze it for the entire drag.
+    fs::Vec3 objectOrbitCenter(int scope,QSize viewport)const{
+        using V=fs::Vec3;
+        namespace mt=fs::mount;
+        V lo{},hi{};
+        bool any=false;
+        const auto include=[&](V p){
+            if(!any){lo=hi=p;any=true;return;}
+            lo={qMin(lo.x,p.x),qMin(lo.y,p.y),qMin(lo.z,p.z)};
+            hi={qMax(hi.x,p.x),qMax(hi.y,p.y),qMax(hi.z,p.z)};
+        };
+        if(deviceDetail){include(snapshot->minimum);include(snapshot->maximum);}
+        const auto& model=deviceDetail?environment:snapshot;
+        if(!model)return any?mt::mul(mt::sum(lo,hi),.5):cameraCenter;
+        V right,up,depth;basis(right,up,depth);
+        const auto distance=cameraExtent*cameraDistanceFactor();
+        const auto planes=[&](V p){
+            const auto v=subtract(p,cameraCenter);
+            const auto w=1-dot(v,depth)/distance;
+            const auto x=offset.x()*w+scale*dot(v,right),y=offset.y()*w-scale*dot(v,up);
+            return std::array<double,5>{w-1e-4,x,viewport.width()*w-x,y,viewport.height()*w-y};
+        };
+        const auto edge=[&](V a,V b){
+            if(scope!=1){include(a);include(b);return;}
+            // Clip in homogeneous coordinates so long hull lines contribute
+            // their visible segment even when both endpoints are off screen.
+            const auto u=planes(a),v=planes(b);
+            double first=0,last=1;
+            for(size_t i=0;i<u.size();++i){
+                if(u[i]<0&&v[i]<0)return;
+                if(u[i]<0)first=qMax(first,u[i]/(u[i]-v[i]));
+                if(v[i]<0)last=qMin(last,u[i]/(u[i]-v[i]));
+            }
+            if(first>last)return;
+            const auto d=subtract(b,a);
+            include(mt::sum(a,mt::mul(d,first)));include(mt::sum(a,mt::mul(d,last)));
+        };
+        if(scope)for(const auto& e:model->edges){
+            const auto* a=model->point(e.a);const auto* b=model->point(e.b);
+            if(!a||!b)continue;
+            edge(a->position,b->position);
+            if(model->bothSides)edge(mirrored(a->position),mirrored(b->position));
+        }
+        const auto factor=1./fs::arr::metres(*model);
+        if(hasInterior())for(const auto& f:inside.scene->displayFaces){
+            if((deviceDetail&&f.id==editedObject)||isolated(f.id)||!inside.scene->panels.value(f.id).visible||f.vertices.isEmpty())continue;
+            auto a=mt::mul(f.vertices.last(),factor);
+            for(auto p:f.vertices){auto b=mt::mul(p,factor);edge(a,b);a=b;}
+        }
+        const auto visible=fs::arr::visibleLayers(*model,visibilityChanges);
+        const auto parts=model->arrangement["parts"].toObject(),types=model->arrangement["types"].toObject();
+        for(auto it=parts.begin();it!=parts.end();++it){
+            const auto p=it.value().toObject();
+            if((deviceDetail&&it.key()==editedObject)||isolated(p["reflectionOf"].toString(it.key()))||
+               !p["visible"].toBool()||(p.contains("layer")&&!visible.contains(p["layer"].toInt())))continue;
+            const auto t=types[p["type"].toString()].toObject();
+            const auto world=[&](double x,double y,double z){
+                return mt::mul(fs::arr::world(p,{x*t["length"].toDouble(),y*t["width"].toDouble(),z*t["height"].toDouble()}),factor);
+            };
+            if(t["shape"]=="mesh"){
+                const auto* mesh=cachedEquipmentMesh(p,t);
+                if(!mesh)continue;
+                QVector<V> points;points.reserve(mesh->points.size());
+                for(const auto& q:mesh->points)points.append(world(q[0],q[1],q[2]));
+                for(const auto& face:mesh->faces){
+                    auto last=face.last();
+                    for(auto i:face){edge(points[last],points[i]);last=i;}
+                }
+            }else fs::arr::equipmentBoxes(t,[&](double x,double y,double z,double l,double w,double h,QColor){
+                std::array<V,8> corners;
+                for(int i=0;i<8;++i){
+                    corners[i]=world(x+(i&1?l:0),y+(i&2?w:0),z+(i&4?h:0));
+                    for(int bit:{1,2,4})if(i&bit)edge(corners[i^bit],corners[i]);
+                }
+            });
+        }
+        return any?mt::mul(mt::sum(lo,hi),.5):cameraCenter;
     }
     QRectF projectedMeshBounds() const {
         const auto& mesh=display->mesh;
@@ -3350,8 +3491,17 @@ HullView::~HullView(){
 void HullView::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
                            std::shared_ptr<const fs::ModelSnapshot> presentation,bool drawingUnchanged,const QSet<fs::EntityId>& visibilityChanges) {
     if (snapshot==state_->committedSnapshot&&!state_->stationX){setLayerVisibilityPreview(visibilityChanges);return;}
+    state_->equipmentPreview={};state_->placementPanels.reset();
+    state_->liveDeck.reset();
     state_->releasedCreases.reset();
     const bool sameDocument=snapshot && state_->committedSnapshot && snapshot->documentId==state_->committedSnapshot->documentId;
+    const bool continuingEdit=sameDocument&&state_->handlePublicationPending;
+    auto deferred=std::exchange(state_->deferredHandle,std::nullopt);
+    const auto selected=deferred?state_->transformPoints():QSet<fs::EntityId>{};
+    const auto resume=qScopeGuard([&]{
+        if(!continuingEdit||!deferred||selected!=state_->transformPoints())return;
+        state_->deferredHandle=std::move(deferred);
+    });
     const bool nudgePublication=sameDocument&&state_->nudge.awaitingRevision==snapshot->revision;
     if(!nudgePublication)cancelPointNudge();
     if(state_->precise)cancelGesture();
@@ -3396,6 +3546,9 @@ void HullView::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> snapshot,
     if (!sameDocument) {
         state_->selected=0;state_->selection.clear();state_->entities.clear();state_->entityPoints.clear();
         state_->yaw=-30*Pi/180;state_->pitch=25*Pi/180;
+        if(state_->objectCamera&&state_->snapshot&&state_->snapshot->documentId==state_->objectCamera->document){
+            state_->yaw=state_->objectCamera->yaw;state_->pitch=state_->objectCamera->pitch;
+        }
         fit();
     } else {
         state_->pruneSelection();
@@ -3520,6 +3673,10 @@ DragSections HullView::dragSectionComparison()const{return state_->compareSectio
 fs::Vec3 HullView::pointMoveAnchor()const{return state_->pivot;}
 bool HullView::axisPointMove()const{return state_->precise;}
 bool HullView::keyboardPointMove()const{return state_->nudge.preview;}
+void HullView::setDeckPreview(fs::ga::InteriorPtr deck){
+    state_->liveDeck=std::move(deck);
+    update();
+}
 void HullView::setPendingPointMoves(const QVector<fs::PointMove>& moves,bool deferPaint){
     auto& readout=state_->transformEditor.lastDrag;
     const bool rejected=moves.isEmpty()&&readout&&state_->committedSnapshot&&
@@ -3540,6 +3697,21 @@ void HullView::setPendingPointMoves(const QVector<fs::PointMove>& moves,bool def
         update();
     }
 }
+void HullView::setHandlePublicationPending(bool pending){
+    if(state_->handlePublicationPending==pending)return;
+    state_->handlePublicationPending=pending;
+    if(!pending&&state_->deferredHandle)QTimer::singleShot(0,this,&HullView::resumeDeferredHandle);
+}
+void HullView::setStartupAnnotations(std::shared_ptr<const fs::ModelSnapshot> snapshot,
+                                     std::shared_ptr<const fs::ModelSnapshot> presentation){
+    if(!state_->committedSnapshot||!snapshot->sameDrawing(*state_->committedSnapshot)||
+       snapshot->revision!=state_->committedSnapshot->revision)return;
+    state_->committedSnapshot=std::move(snapshot);
+    state_->snapshot=std::move(presentation);
+    state_->labels.clear();
+    update();
+}
+void HullView::discardDeferredHandle(){state_->deferredHandle.reset();}
 bool HullView::curveEditMotionEnabled()const{return state_->animations&&hullMotionEnabled();}
 void HullView::setCurveEditMotion(std::shared_ptr<fs::curveEdit::Motion> motion){
     if(!curveEditMotionEnabled())motion.reset();
@@ -3624,6 +3796,11 @@ bool HullView::chooseSelectionMode(HullEntity kind){
     if(!canChooseSelectionMode()||(state_->stationX&&kind!=HullEntity::Point&&kind!=HullEntity::Edge))return false;
     state_->defaultFacePick=false;
     state_->selectionPreference=kind;
+    if(state_->deviceDetail&&kind!=state_->kind){
+        state_->equipmentIds.clear();
+        setSelectedPoints({});setSelectedEntities({});state_->viewFrame={};
+        notifySelectionChanged();
+    }
     if(kind==HullEntity::Flowline&&state_->fillVisible)
         selectDisplayMode("wireframe");
     else refreshDisplayModeButton();
@@ -3631,7 +3808,7 @@ bool HullView::chooseSelectionMode(HullEntity kind){
     return true;
 }
 bool HullView::chooseSelectionModeByKey(int key){
-    return key>=Qt::Key_1&&key<=Qt::Key_6&&chooseSelectionMode(selectionModes[key-Qt::Key_1].kind);
+    return key>=Qt::Key_1&&key<=(state_->deviceDetail?Qt::Key_4:Qt::Key_7)&&chooseSelectionMode(selectionModes[key-Qt::Key_1].kind);
 }
 QSet<fs::EntityId> HullView::selectedEntities() const{return state_->entities;}
 void HullView::setSelectedEntities(QSet<fs::EntityId> ids) {
@@ -3678,6 +3855,11 @@ void HullView::setStudioAppearance(bool enabled){
 }
 void HullView::setGraphicPreferences(const QJsonObject& colors){
     state_->preferenceColors=colors;
+    if(state_->display&&state_->snapshot&&state_->display->mesh.underwaterAlpha!=
+       colors.value("underwatercoloralpha").toInt(state_->snapshot->underwaterColorAlpha)){
+        state_->rebuildDisplay();
+        ++state_->cameraRevision;
+    }
     using fs::presentation::HullPalettePreview;
     state_->drawingPalette.reset();
     if(const auto* preset=fs::presentation::hullReviewPalette(static_cast<HullPalettePreview>(colors["drawing_palette"].toInt()))){
@@ -3716,7 +3898,7 @@ void HullView::setPalettePreview(fs::presentation::HullPalettePreview preview){
 void HullView::setFillVisible(bool enabled){state_->faceTiles={};state_->inspection=State::Inspection::Off;state_->defaultFacePick=false;if(enabled&&state_->precise)cancelGesture();state_->fillVisible=enabled;if(enabled){state_->shadeMode=HullShade::Flat;++state_->lightRevision;}refreshDisplayModeButton();update();}
 bool HullView::setShadeMode(HullShade mode){
     if(int(mode)<0||int(mode)>3)return false;
-    if(mode!=HullShade::Flat){if(!state_->snapshot||!state_->snapshot->surfaceTopology||!state_->display)return false;
+    if(mode!=HullShade::Flat){if(!state_->snapshot||state_->snapshot->isCachedPreview()||!state_->snapshot->surfaceTopology||!state_->display)return false;
         try{prepareAnalysis(*state_->display,*state_->snapshot);}catch(const std::exception& e){if(onEditRejected)onEditRejected(QString::fromUtf8(e.what()));return false;}}
     const bool inspecting=state_->inspection!=State::Inspection::Off;state_->inspection=State::Inspection::Off;
     state_->defaultFacePick=false;
@@ -3792,6 +3974,7 @@ void HullView::installDisplayModeButton(const std::function<QIcon(const QString&
 }
 void HullView::installSelectionModeButton(const std::function<QIcon(const QString&)>& icon){
     if(selectionModeButton_)return;
+    state_->deviceDetail=property("deviceDetail").toBool();
     const auto styles=controlEdgeStyles(Qt::black,Qt::black);
     for(size_t i=0;i<styles.size();++i){
         auto* legend=state_->edgeLegendButtons[i]=new EdgeLegendButton(this);
@@ -3828,7 +4011,7 @@ QToolButton* HullView::createSelectionModeButton(QWidget* parent,const std::func
     auto* group=new QActionGroup(menu);
     int number=1;
     for(const auto& entry:selectionModes){
-        if(station&&number>2)break;
+        if((station&&number>2)||(state_->deviceDetail&&number>4))break;
         auto* item=menu->addAction(icon(QLatin1String(entry.icon)),uiText(entry.text));
         if(station)item->setObjectName(entry.kind==HullEntity::Point?"StationEditorSelectPoint":"StationEditorSelectEdge");
         item->setCheckable(true);
@@ -3879,7 +4062,8 @@ void HullView::refreshDisplayModeButton(){
     const auto current=displayModeKey();
     displayModeButton_->setEnabled(bool(state_->snapshot));
     for(auto* action:displayModeButton_->menu()->actions()){
-        action->setEnabled(state_->snapshot&&(!action->property("shade_mode").isValid()||state_->snapshot->surfaceTopology));
+        action->setEnabled(state_->snapshot&&(!action->property("shade_mode").isValid()||
+            (!state_->snapshot->isCachedPreview()&&state_->snapshot->surfaceTopology)));
         const bool active=action->property("view_operation")==current;
         action->setChecked(active);
         if(active){
@@ -3896,6 +4080,11 @@ void HullView::setDisplayModeButtonCorner(Qt::Corner corner){
     displayModeCorner_=corner;positionDisplayModeButton();
 }
 void HullView::positionDisplayModeButton(){
+    if(state_->deviceDetail&&selectionModeButton_){
+        selectionModeButton_->move(6,6);
+        state_->selectionCornerButton=selectionModeButton_->geometry();
+        return;
+    }
     if(!displayModeButton_)return;
     const bool right=displayModeCorner_==Qt::TopRightCorner||displayModeCorner_==Qt::BottomRightCorner;
     const bool bottom=displayModeCorner_==Qt::BottomLeftCorner||displayModeCorner_==Qt::BottomRightCorner;
@@ -3916,7 +4105,8 @@ void HullView::positionDisplayModeButton(){
 }
 QJsonObject HullView::viewSettingsEvidence()const{
     const auto& light=state_->light;
-    return {{"focal_mm",state_->focalLength},{"camera_distance_extents",state_->cameraDistanceFactor()},
+    return {{"underwater_tint",state_->display?state_->display->mesh.underwaterAlpha:-1},
+        {"focal_mm",state_->focalLength},{"camera_distance_extents",state_->cameraDistanceFactor()},
         {"light_direction",QJsonArray{light.direction.x,light.direction.y,light.direction.z}},{"ambient",light.ambient},{"intensity",light.intensity},{"lighting_enabled",light.enabled},
         {"face_projection_builds",double(state_->faceProjectionBuilds)},
         {"inspection_control_projection_builds",double(state_->inspectionControlProjectionBuilds)},
@@ -3925,7 +4115,7 @@ QJsonObject HullView::viewSettingsEvidence()const{
         {"pan_frame_reuses",double(state_->panFrameReuses)},
         {"divider_frame_reuses",double(state_->dividerFrameReuses)},
         {"shade_mode",int(state_->shadeMode)},{"analysis_built",state_->display&&bool(state_->display->analysis)},
-        {"legend_visible",!state_->legendBounds.isEmpty()},
+        {"legend_enabled",state_->legendVisible},{"legend_visible",!state_->legendBounds.isEmpty()},
         {"legend_text_height",state_->legendTextHeight},
         {"shade_legend",state_->shadeLegendEvidence},{"shade_sample_dpr",state_->fillSampleDpr}};
 }
@@ -3953,6 +4143,17 @@ void HullView::setHiddenControlLayers(const QSet<fs::EntityId>& ids){
 void HullView::setSectionVisible(int kind,bool enabled){if(kind>=1&&kind<=4){state_->sectionVisible[kind-1]=enabled;update();}}
 void HullView::highlightSections(int kind,QSet<int> indices){state_->highlightedKind=kind;state_->highlightedSections=std::move(indices);update();}
 void HullView::setGridVisible(bool enabled){state_->gridOverride=enabled;finishPresentation();state_->gridVisible=enabled;state_->labels.clear();update();}
+void HullView::setLegendVisible(bool visible){
+    if(state_->legendVisible==visible)return;
+    state_->legendVisible=visible;
+    if(!visible){
+        state_->legendBounds={};
+        state_->edgeLegendRects={};
+        state_->placeEdgeLegendButtons();
+        state_->shadeLegendEvidence={};
+    }
+    update();
+}
 void HullView::setHydroVisible(bool enabled){state_->hydroOverride=enabled;finishPresentation();state_->hydroVisible=enabled;state_->labels.clear();update();}
 bool HullView::gridVisible()const{return state_->gridVisible;}
 bool HullView::hydroVisible()const{return state_->hydroVisible;}
@@ -3977,6 +4178,9 @@ QJsonObject HullView::interactionMotionEvidence()const{
         {"selection_elapsed_ms",double(interactionTime()-state_->emphasizedAt)},{"camera_active",camera.active},
         {"camera_scale",state_->scale},{"camera_target_scale",camera.active?camera.to.scale:state_->scale},
         {"camera_yaw",state_->yaw},{"camera_pitch",state_->pitch},
+        {"orbit_x",state_->orbitAnchor.value_or(state_->cameraCenter).x},
+        {"orbit_y",state_->orbitAnchor.value_or(state_->cameraCenter).y},
+        {"orbit_z",state_->orbitAnchor.value_or(state_->cameraCenter).z},
         {"camera_offset_x",state_->offset.x()},{"camera_offset_y",state_->offset.y()},
         {"camera_log_velocity",camera.velocity.logScale},{"camera_initial_log_velocity",camera.fromVelocity.logScale},
         {"driver_running",state_->interactionDriver->state()==QAbstractAnimation::Running},
@@ -4023,6 +4227,26 @@ void HullView::contextMenuEvent(QContextMenuEvent* event){
     finishPresentation();
     auto* menu=new QMenu(this);menu->setAttribute(Qt::WA_DeleteOnClose);
     menu->setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
+    if(onPopulateContextMenu&&onPickEquipment&&state_->snapshot&&
+       (selectionKind()==HullEntity::Equipment||!state_->equipmentIds.isEmpty())){
+        bool target=!state_->equipmentIds.isEmpty();
+        if(event->reason()==QContextMenuEvent::Mouse){
+            const auto hit=state_->equipmentAt(nullptr,event->pos());
+            const auto id=state_->snapshot->arrangement["parts"].toObject()[hit].toObject()["reflectionOf"].toString(hit);
+            target=!id.isEmpty()&&state_->equipmentIds.contains(id);
+            if(!target&&!id.isEmpty()&&selectionKind()==HullEntity::Equipment&&state_->editingEnabled){
+                onPickEquipment(id,false);
+                target=state_->equipmentIds.contains(id);
+            }
+        }
+        if(target){
+            menu->setProperty("object_context",true);
+            onPopulateContextMenu(*menu);
+            if(menu->isEmpty())menu->deleteLater();
+            else menu->popup(event->globalPos());
+            event->accept();return;
+        }
+    }
     auto add=[&](QMenu* owner,const QString& text,const QString& operation,auto callback){
         auto* action=owner->addAction(text);
         action->setProperty("view_operation",operation);
@@ -4194,7 +4418,7 @@ void HullView::finishInteractionCamera(){
     if(state_->cameraMotion.active){state_->applyCamera(state_->cameraMotion.to);state_->cameraMotion.active=false;state_->cameraMotion.velocity={};update();}
 }
 void HullView::updateInteractionHover(fs::EntityId id){
-    if(state_->kind==HullEntity::Layer)id=0;
+    if(state_->kind==HullEntity::Layer||state_->kind==HullEntity::Equipment)id=0;
     if(state_->hovered==id)return;
     const auto now=interactionTime();state_->hovered=id;
     for(auto& layer:state_->hoverMotion){layer.from=layer.alpha;layer.target=0;layer.start=now;layer.duration=80;}
@@ -4256,7 +4480,46 @@ void HullView::fitToViewport(bool resizing) {
     state_->scale=1;state_->offset={};
     const auto& mesh=state_->display->mesh;
     state_->cameraCenter=mesh.center;state_->cameraExtent=mesh.extent;
-    const auto bounds=state_->projectedMeshBounds();
+    // Crop the ship projection to the object. Recomputing camera distance
+    // from its dimensions would change perspective with every selection.
+    const bool shared=state_->useObjectCamera();
+    if(shared){
+        state_->cameraCenter=state_->objectCamera->center;
+        state_->cameraExtent=state_->objectCamera->extent;
+    }
+    auto bounds=state_->projectedMeshBounds();
+    if(const auto& hull=state_->environment){
+        if(state_->environmentScope==2){
+            auto lo=hull->minimum,hi=hull->maximum;
+            if(shared){
+                lo=state_->objectCamera->minimum;hi=state_->objectCamera->maximum;
+            }else{
+                if(hull->bothSides)lo.y=qMin(lo.y,-hi.y);
+                state_->cameraCenter={(lo.x+hi.x)/2,(lo.y+hi.y)/2,(lo.z+hi.z)/2};
+                state_->cameraExtent=std::max({hi.x-lo.x,hi.y-lo.y,hi.z-lo.z,mesh.extent});
+            }
+            bounds=state_->projectedMeshBounds();
+            for(int i=0;i<8;++i){
+                const auto q=state_->projectPoint({i&1?hi.x:lo.x,i&2?hi.y:lo.y,i&4?hi.z:lo.z}).pixel;
+                bounds|=QRectF(q,QSizeF(1e-8,1e-8));
+            }
+        }
+    }
+    if(state_->deviceDetail&&state_->environmentScope!=2&&!state_->display->points.empty()){
+        // Use the projected silhouette, not the corners of a long 3D box.
+        const auto first=state_->projectPoint(state_->display->points.front().position).pixel;
+        double left=first.x(),right=left,top=first.y(),bottom=top;
+        for(const auto& p:state_->display->points){
+            const auto q=state_->projectPoint(p.position).pixel;
+            left=qMin(left,q.x());right=qMax(right,q.x());
+            top=qMin(top,q.y());bottom=qMax(bottom,q.y());
+        }
+        bounds=QRectF(QPointF(left,top),QPointF(right,bottom));
+        if(state_->environmentScope==1){
+            const auto margin=bounds.size()*.12;
+            bounds.adjust(-margin.width(),-margin.height(),margin.width(),margin.height());
+        }
+    }
     state_->scale=state_->orbitFitScale=state_->fitScale(size(),state_->fitSpan(bounds));
     state_->offset=QPointF(width()/2.0,height()/2.0+9)-bounds.center()*state_->scale;
     state_->fitted=true;
@@ -4265,6 +4528,7 @@ void HullView::fitToViewport(bool resizing) {
         state_->cameraMotion.fromVelocity=velocity;state_->cameraMotion.velocity=velocity;
         if(state_->interactionDriver->state()!=QAbstractAnimation::Running)state_->interactionDriver->start();
     }
+    if(state_->deviceDetail&&state_->transformEditor.panel)refreshTransformEditor();
     update();
 }
 void HullView::panBy(QPointF delta) {
@@ -4298,7 +4562,22 @@ void HullView::zoomAt(QPointF anchor,double factor) {
     }else{state_->cameraMotion.active=false;state_->applyCamera(to);}
     update();
 }
+// Invert the camera projection on the plane through the copied anchor
+// parallel to the screen. At constant depth the perspective divisor is fixed.
+std::optional<fs::Vec3> HullView::pasteOffset(fs::Vec3 anchor,QPointF pixel)const{
+    const auto p=state_->projectPoint(anchor);
+    const auto scale=state_->scale*p.reciprocalW;
+    if(!(scale>0)||!std::isfinite(scale)||p.reciprocalW>=1e6)return {};
+    fs::Vec3 u,v,n;state_->basis(u,v,n);
+    const auto d=(pixel-p.pixel)/scale;
+    return fs::Vec3{u.x*d.x()-v.x*d.y(),u.y*d.x()-v.y*d.y(),u.z*d.x()-v.z*d.y()};
+}
 QPointF HullView::project(const fs::Vec3& point) const { return state_->projectPoint(point).pixel; }
+HullView::OverlayCamera HullView::overlayCamera() const {
+    const auto c=state_->dragCamera();
+    return {c.center,c.right,c.up,c.depth,c.offset,c.scale,
+            c.perspective?1./(c.extent*c.distanceFactor):0.,quint64(state_->cameraRevision)};
+}
 std::optional<fs::Vec3> HullView::displayedControlPoint(fs::EntityId id)const{
     if(state_->display){
         const auto found=state_->display->pointIndices.constFind(id);
@@ -4406,7 +4685,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                                   !state_->drawDividerFill(painter,rect(),dpr,forceSoftware,filled))) {
         QScopedValueRollback<HullShade> restoreShade(state_->shadeMode);
         if(state_->shadeMode!=HullShade::Flat){
-            if(state_->snapshot->surfaceTopology)prepareAnalysis(*data,*state_->snapshot);
+            if(state_->snapshot->surfaceTopology&&!state_->snapshot->isCachedPreview())prepareAnalysis(*data,*state_->snapshot);
             else state_->shadeMode=HullShade::Flat;
         }
         if (!forceSoftware && !data->translucent && !data->mesh.triangles.isEmpty() && state_->gpuMesh.lock()!=data) {
@@ -5006,9 +5285,9 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                     target.restore();
                     return true;
                 };
-                const bool dragging=!final&&!released&&(shellFocus||state_->gesture==State::Gesture::Move||
-                    !state_->pendingPointPositions.isEmpty());
-                if(dragging&&key.usable()){
+                const bool retainCreases=!final&&!released&&(shellFocus||state_->gesture==State::Gesture::Move||
+                    !state_->pendingPointPositions.isEmpty()||state_->entrance.active());
+                if(retainCreases&&key.usable()){
                     auto& layer=state_->dragCreaseLayers[shellFocus?1:0];
                     if(layer.source.lock()!=data||!(layer.key==key)||layer.color!=color){
                         layer={data,key,color,QImage(key.pixels,QImage::Format_ARGB32_Premultiplied),false};
@@ -5043,7 +5322,66 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             if(styledWireframe)drawAuxiliaryCurves();
             drawComparison();
         }
-        if(state_->controlNetVisible) {
+        bool paintOnly=false;
+        if(state_->deviceDetail){
+            if(const auto& hull=state_->environment){
+                painter.save();
+                painter.setOpacity(state_->environmentScope==2?.65:.35);
+                painter.setPen(QPen(studioColor(0x47737b),1));
+                for(const auto& e:hull->edges){
+                    auto* a=hull->point(e.a);auto* b=hull->point(e.b);
+                    if(!a||!b)continue;
+                    auto line=[&](fs::Vec3 x,fs::Vec3 y){
+                        const auto u=state_->projectPoint(x),v=state_->projectPoint(y);
+                        if(u.reciprocalW<1e4&&v.reciprocalW<1e4)painter.drawLine(u.pixel,v.pixel);
+                    };
+                    auto x=a->position,y=b->position;
+                    line(x,y);
+                    if(hull->bothSides&&(x.y||y.y)){x.y=-x.y;y.y=-y.y;line(x,y);}
+                }
+                state_->equipmentAt(&painter,{},false,true);
+                painter.restore();
+            }
+            if(!final&&state_->liveDeck){
+                // A clipped span may gain or lose vertices. Suppress the old
+                // control net and draw the new topology in the same camera.
+                paintOnly=true;
+                painter.save();
+                const double factor=1./fs::arr::metres(*snapshot);
+                painter.setBrush(QColor(44,159,158,92));
+                painter.setPen(QPen(state_->meshEdgeColor(palette),1.3));
+                QPolygonF poly;
+                for(const auto& face:state_->liveDeck->displayFaces){
+                    poly.clear();
+                    for(const auto& v:face.vertices)poly<<project(fs::mount::mul(v,factor));
+                    painter.drawPolygon(poly);
+                }
+                painter.restore();
+            }else if(state_->kind==HullEntity::Equipment&&!snapshot->arrangement.isEmpty()){
+                paintOnly=true;
+                state_->equipmentAt(&painter,{},final);
+            }else{
+            // Paint from the live control positions, including the in-progress drag.
+            painter.save();
+            painter.setPen(Qt::NoPen);
+            const auto types=snapshot->arrangement["types"].toObject();
+            const auto colors=types.isEmpty()?QVector<QColor>{}:fs::arr::faceColors(types.constBegin().value().toObject(),snapshot->faces.size());
+            if(colors.isEmpty()){
+                painter.setBrush(QColor(44,159,158,92));
+                QPolygonF poly;
+                for(const auto& face:data->faces){
+                    poly.clear();
+                    for(int i:face.points)poly<<project(state_->displayedPosition(data->points[i],final));
+                    painter.drawPolygon(poly);
+                }
+            }else{
+                paintOnly=state_->kind==HullEntity::Face;
+#include "device_surface.inc"
+            }
+            painter.restore();
+            }
+        }
+        if(state_->controlNetVisible&&!paintOnly) {
         const QRectF clip=QRectF(rect()).adjusted(-8,-8,8,8);
         const auto edgeColor=state_->meshEdgeColor(palette);
         if(wire&&!wire->net.isNull()&&!cache&&state_->gesture==State::Gesture::None&&state_->pendingPointPositions.isEmpty()&&
@@ -5053,7 +5391,9 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             painter.drawImage(wireOrigin,wire->net);
             state_->paintedHull|=wire->netVisible;
         }else{
-        if(collectObstacles)labelEdges.reserve(data->edges.size());
+        const auto paintNet=[&](QPainter& painter,QVector<QPointF>& labelPoints,QVector<QLineF>& labelEdges,
+                                bool keepObstacles){
+        if(keepObstacles)labelEdges.reserve(data->edges.size());
         QVector<QLineF> edges,creases,mirrors;
         ControlEdgeStrokes styledEdges,styledMirrors;
         labelPoints.reserve(data->points.size());
@@ -5066,7 +5406,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             auto b=state_->displayedPosition(data->points[edge.ib],final);
             if(preview){auto span=std::max(1e-6,snapshot->maximum.x-snapshot->minimum.x);auto t=std::clamp(state_->entrance.previewFraction()*1.6-((a.x+b.x)*.5-snapshot->minimum.x)/span*.6,0.,1.);t=1-(1-t)*(1-t);if(t<=0)continue;b={a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t};}
             const auto appendLine=[&](QLineF line){
-                if(collectObstacles)labelEdges.append(line);
+                if(keepObstacles)labelEdges.append(line);
                 if(!clip.intersects(QRectF(line.p1(),line.p2()).normalized().adjusted(-1,-1,1,1)))return;
                 if(styledWireframe)styledEdges.add(edge,line);
                 else (edge.crease?creases:edges).append(line);
@@ -5089,7 +5429,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         }
         if(shellFocus)painter.setOpacity(.3);
         const auto hasVisibleLine=[](const QVector<QLineF>& lines){return std::any_of(lines.begin(),lines.end(),[](const auto& line){return line.length()>=1.;});};
-        state_->paintedHull|=styledEdges.visible||styledMirrors.visible||
+        const bool visible=styledEdges.visible||styledMirrors.visible||
             hasVisibleLine(edges)||hasVisibleLine(creases)||hasVisibleLine(mirrors);
         if(styledWireframe)styledEdges.paint(painter,state_->wireEdgeStyles(palette));
         else{
@@ -5099,6 +5439,32 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             painter.drawLines(creases);
         }
         painter.restore();
+        return visible;
+        };
+        auto& layer=state_->entranceNet;
+        const bool retainNet=!final&&!preview&&state_->entrance.active()&&data->edges.size()>=2048&&
+            !cache&&!shellFocus&&state_->gesture==State::Gesture::None&&state_->pendingPointPositions.isEmpty()&&key.usable();
+        if(retainNet){
+            const std::array<QColor,3> colors{edgeColor,mirrorNetPen(palette).color(),
+                                            palette?QColor::fromRgb(palette->lines.crease):QColor(0xAC4A00)};
+            if(layer.source.lock()!=data||!(layer.key==key)||layer.colors!=colors||layer.styled!=styledWireframe){
+                layer={};
+                layer.source=data;layer.key=key;layer.colors=colors;layer.styled=styledWireframe;
+                layer.pixels=QImage(key.pixels,QImage::Format_ARGB32_Premultiplied);
+                if(!layer.pixels.isNull()){
+                    layer.pixels.setDevicePixelRatio(dpr);layer.pixels.fill(Qt::transparent);
+                    QPainter target(&layer.pixels);
+                    target.setRenderHints(painter.renderHints());target.translate(key.phase/dpr);
+                    layer.visible=paintNet(target,layer.points,layer.obstacles,true);
+                }
+            }
+        }
+        if(retainNet&&!layer.pixels.isNull()){
+            labelPoints=layer.points;
+            if(collectObstacles)labelEdges=layer.obstacles;
+            painter.drawImage(-key.phase/dpr,layer.pixels);
+            state_->paintedHull|=layer.visible;
+        }else state_->paintedHull|=paintNet(painter,labelPoints,labelEdges,collectObstacles);
         }
         if(styledWireframe)drawAuxiliaryCurves();
         drawComparison();
@@ -5208,6 +5574,16 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         state_->evidence.insert("show_markers",snapshot->showMarkers);
         state_->evidence.insert("auxiliary_path_builds",state_->curvePathBuilds);state_->evidence.insert("auxiliary_curves",data->curves.size());
     }
+    if(!final&&state_->inside.mode&&state_->snapshot&&!state_->stationX){
+        auto shade=state_->canvasColor(palette);
+        shade.setAlpha(state_->inside.mode==1?190:255);painter.fillRect(rect(),shade);
+    }
+    if(!state_->deviceDetail)state_->equipmentAt(&painter,{},final);
+    if(!final&&!state_->objectBox.isEmpty()){
+        painter.save();painter.setPen(QPen(QColor("#167966"),1,Qt::DashLine));
+        painter.setBrush(QColor(40,160,123,36));painter.drawRect(state_->objectBox);painter.restore();
+    }
+    if(!final)state_->drawMount(painter);
     if(!final){
         painter.save();painter.setClipRect(rect());painter.setRenderHint(QPainter::Antialiasing,true);
         for(const auto& hover:state_->hoverMotion)if(hover.alpha>.001){
@@ -5230,7 +5606,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
     if(!final&&backgroundData&&backgroundData->visible&&state_->backgroundMode==BackgroundMode::Frame){
         painter.setPen(QPen(Qt::yellow,3,Qt::DashLine));painter.setBrush(Qt::NoBrush);painter.drawRect(backgroundData->targetRect(project({}),state_->scale));
     }
-    if(!state_->studio){
+    if(!state_->studio&&!state_->deviceDetail){
         auto titleFont=QApplication::font();titleFont.setPointSizeF(std::max(11.,titleFont.pointSizeF()));
         titleFont.setWeight(QFont::Normal);
         titleFont.setStyleStrategy(QFont::StyleStrategy(QFont::PreferAntialias|QFont::PreferQuality));
@@ -5264,7 +5640,7 @@ void HullView::paintEvent(QPaintEvent*) {
     auto& frame=state_->viewFrame;
     const bool panning=state_->gesture==State::Gesture::Pan&&state_->fillVisible&&state_->denseSurface();
     const auto drawFrameChrome=[&]{
-        if(state_->inspection==State::Inspection::Faces)state_->drawInspection(painter,rect(),false);
+        if(state_->inspection==State::Inspection::Faces)state_->legendBounds=state_->drawInspection(painter,rect(),false);
         else {
             state_->drawShadeLegend(painter,rect(),false);
             state_->drawWireLegend(painter,rect(),false,true);
@@ -5327,7 +5703,7 @@ void HullView::paintEvent(QPaintEvent*) {
     }
     state_->entrance.endFrame();
     state_->placeEdgeLegendButtons();
-    if(!state_->entrance.active())state_->entranceSections.pixels={};
+    if(!state_->entrance.active()){state_->entranceSections.pixels={};state_->entranceNet={};}
     if(state_->curveEditMotion&&!state_->curveEditMotion->active())setCurveEditMotion({});
     if((state_->entrance.active()||state_->labels.animating())&&!state_->entrance.frozen()){
         if(!state_->timer.isActive())state_->timer.start();
@@ -5398,7 +5774,51 @@ void HullView::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
 }
 #include "point_transform.inc"
+void HullView::setMountProbe(const fs::mount::Probe& probe){
+    if(state_->mountProbe.id.isEmpty()&&probe.id.isEmpty())return;
+    const auto& old=state_->mountProbe;
+    if(old.id!=probe.id||old.pick!=probe.pick||old.feature!=probe.feature){
+        state_->mountCache={};state_->mountHover.reset();
+    }
+    state_->mountProbe=probe;state_->viewFrame={};update();
+}
+void HullView::inheritObjectPerspective(const HullView& source){
+    const auto& camera=*source.state_;
+    if(!state_->deviceDetail||!camera.display||!camera.snapshot||camera.projection!=HullProjection::Perspective)return;
+    const auto& mesh=camera.display->mesh;
+    state_->objectCamera=State::ObjectCamera{camera.snapshot->documentId,camera.cameraCenter,
+        mesh.minimum,mesh.maximum,camera.cameraExtent,camera.yaw,camera.pitch};
+    state_->yaw=camera.yaw;state_->pitch=camera.pitch;state_->focalLength=camera.focalLength;
+    if(state_->useObjectCamera())fit();
+}
+void HullView::setDeviceEnvironment(std::shared_ptr<const fs::ModelSnapshot> hull,const QString& active,int scope){
+    auto& s=*state_;
+    const bool frame=s.environmentScope!=scope||s.editedObject!=active;
+    if(s.editedObject!=active)s.equipmentIds.clear();
+    s.environmentScope=scope;s.editedObject=active;
+    s.environment=scope?std::move(hull):nullptr;
+    s.inside=property("interiorOptions").value<fs::ga::ViewOptions>();
+    s.inside.mode=0;
+    if(frame&&s.snapshot)fit();
+    update();
+}
+void HullView::setEquipmentSelection(const QStringList& ids){
+    const auto options=property("interiorOptions");
+    const auto opts=options.value<fs::ga::ViewOptions>();
+    const auto& prior=state_->inside;
+    if(state_->equipmentIds==ids&&opts.scene==prior.scene&&opts.ids==prior.ids&&opts.cut==prior.cut&&opts.mode==prior.mode&&opts.snap==prior.snap)return;
+    state_->inside=opts;
+    if(state_->deviceDetail)state_->inside.mode=0;
+    state_->mountCache.grid.clear();state_->mountCache={};
+    if(state_->precise)cancelGesture();
+    state_->equipmentIds=ids;state_->transformEditor.lastDrag.reset();
+    state_->viewFrame={};refreshTransformEditor();update();
+}
 void HullView::cancelGesture(bool committingPointMove) {
+    state_->objectStart.reset();state_->objectBox={};
+    if(!state_->equipmentPreview.isEmpty()||state_->placementPanels)sharePlacementPreview({},{});
+    if(property("watchPlacement").toBool())setProperty("placementPreview",{});
+    state_->deferredHandle.reset();
     const bool restorePointPreview=!committingPointMove&&state_->gesture==State::Gesture::Move&&state_->moved;
     repeatPoint_=0;
     if(!committingPointMove && (state_->precise||restorePointPreview) && onTransformPreview)onTransformPreview({});
@@ -5426,6 +5846,31 @@ void HullView::cancelTransformWithRightClick(){
     setFocus(Qt::OtherFocusReason);
     refreshTransformEditor();
 }
+bool HullView::pressTransformHandle(QPointF position){
+    fs::Vec3 center;
+    if(!showsTransformHandles()||!state_->handleCenter(center))return false;
+    const auto tool=state_->transformTool;
+    const int axis=state_->transformHandleAt(position,center,tool);
+    if(!axis)return false;
+    if(canTransform()){
+        updateInteractionHover(0);
+        setFocus(Qt::MouseFocusReason);
+        beginTransform(axis,position,true,tool);
+    }else if(state_->handlePublicationPending){
+        setFocus(Qt::MouseFocusReason);
+        state_->deferredHandle=State::DeferredHandle{axis,tool,position,position};
+    }
+    return true;
+}
+void HullView::resumeDeferredHandle(){
+    const auto drag=std::exchange(state_->deferredHandle,std::nullopt);
+    if(!drag||!isVisible()||!hasFocus()||state_->transformTool!=drag->tool||
+       (canSubmitPointNudge&&!canSubmitPointNudge()))return;
+    if(drag->released&&(drag->last-drag->start).manhattanLength()<3.)return;
+    if(!beginTransform(drag->axis,drag->start,true,drag->tool))return;
+    if(drag->last!=drag->start)previewTransform(drag->last);
+    if(drag->released)finishTransform();
+}
 void HullView::mousePressEvent(QMouseEvent* event) {
     const bool orbit=event->button()==Qt::MiddleButton&&state_->projection==HullProjection::Perspective&&!state_->precise;
     if(event->button()!=Qt::LeftButton&&event->button()!=Qt::RightButton&&!orbit){
@@ -5441,11 +5886,31 @@ void HullView::mousePressEvent(QMouseEvent* event) {
             if(hit&&!s.moved){s.axis=hit;s.fromHandle=true;s.press=s.last=pos;s.digits.clear();update();}else if(s.axis)finishTransform();}
         event->accept();return;
     }
-    if(event->button()==Qt::LeftButton && !event->modifiers() && canTransform()){
-        fs::Vec3 center;const int axis=state_->handleCenter(center)
-            ?state_->transformHandleAt(event->position(),center,state_->transformTool):0;
-        if(axis){updateInteractionHover(0);setFocus(Qt::MouseFocusReason);
-            beginTransform(axis,event->position(),true,state_->transformTool);event->accept();return;}}
+    state_->deferredHandle.reset();
+    if(state_->mountPicking()&&onMountPick&&event->button()==Qt::LeftButton){
+        setFocus(Qt::MouseFocusReason);state_->mountPressed=true;
+        const auto hit=state_->mountAt(event->position());
+        if(hit)onMountPick(hit->hit);
+        event->accept();return;
+    }
+    if(!state_->equipmentIds.isEmpty()&&event->button()==Qt::LeftButton&&!event->modifiers()&&
+       pressTransformHandle(event->position())){event->accept();return;}
+    if(onPickEquipment&&event->button()==Qt::LeftButton&&state_->editingEnabled&&
+       state_->backgroundMode==BackgroundMode::None&&state_->snapshot&&!state_->pointPlacement&&!state_->flowPlacement){
+        if(selectionKind()==HullEntity::Equipment&&(!state_->deviceDetail||!state_->snapshot->arrangement.isEmpty())){
+            setFocus(Qt::MouseFocusReason);
+            const auto hit=state_->equipmentAt(nullptr,event->position());
+            const auto id=state_->snapshot->arrangement["parts"].toObject()[hit].toObject()["reflectionOf"].toString(hit);
+            const bool append=event->modifiers().testFlag(Qt::ControlModifier);
+            if(!id.isEmpty())onPickEquipment(id,append);
+            else{state_->objectStart=event->position();state_->objectBox={};}
+            event->accept();return;
+        }
+        if(!state_->equipmentIds.isEmpty())onPickEquipment({},false);
+    }
+    if(event->button()==Qt::LeftButton&&!event->modifiers()&&pressTransformHandle(event->position())){
+        event->accept();return;
+    }
     setFocus(Qt::MouseFocusReason);
     state_->sampleCamera(interactionTime());state_->cameraMotion.active=false;updateInteractionHover(0);
     finishPresentation();
@@ -5523,6 +5988,15 @@ void HullView::mousePressEvent(QMouseEvent* event) {
     event->accept();
 }
 void HullView::selectWithLeftButton(QPointF position,bool additive) {
+    if(state_->deviceDetail&&state_->kind==HullEntity::Equipment){
+        QSet<fs::EntityId> faces;
+        if(entityAt(position)){
+            if(!additive||state_->entities.isEmpty())
+                for(const auto& face:state_->display->faces)faces.insert(face.id);
+        }else if(additive)return;
+        setSelectedEntities(HullEntity::Face,std::move(faces));
+        return;
+    }
     if(state_->kind==HullEntity::Layer){
         const auto layer=entityAt(position);
         auto faces=additive&&state_->entityKind==HullEntity::Face?state_->entities:QSet<fs::EntityId>{};
@@ -5607,6 +6081,23 @@ void HullView::selectWithLeftButton(QPointF position,bool additive) {
     }
 }
 void HullView::mouseMoveEvent(QMouseEvent* event) {
+    if(state_->objectStart&&event->buttons().testFlag(Qt::LeftButton)){
+        state_->objectBox=QRectF(*state_->objectStart,event->position()).normalized();
+        state_->viewFrame={};update();event->accept();return;
+    }
+    if(state_->mountPicking()&&event->buttons()==Qt::NoButton&&state_->gesture==State::Gesture::None){
+        const auto hit=state_->mountAt(event->position());
+        const auto next=hit?std::optional<QPointF>(hit->pixel.pixel):std::nullopt;
+        if(next!=state_->mountHover){
+            if(state_->mountHover)update(QRect(state_->mountHover->toPoint()-QPoint(12,12),QSize(25,25)));
+            if(next)update(QRect(next->toPoint()-QPoint(12,12),QSize(25,25)));
+            state_->mountHover=next;
+        }
+        event->accept();return;
+    }
+    if(state_->deferredHandle&&!state_->deferredHandle->released&&event->buttons().testFlag(Qt::LeftButton)){
+        state_->deferredHandle->last=event->position();event->accept();return;
+    }
     if(state_->nudge.preview){event->accept();return;}
     if(repeatPoint_ && (event->position()-state_->press).manhattanLength()>=3)repeatPoint_=0;
     if(state_->precise){
@@ -5634,14 +6125,30 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
             // Ignore click-sized motion before starting a camera gesture.
             rotationDelta=event->position()-state_->press;
             if(rotationDelta.manhattanLength()<3)break;
+            state_->orbitAnchor.reset();
+            const auto scope=property("objectOrbitScope");
+            if(state_->snapshot&&(state_->deviceDetail||scope.isValid())){
+                state_->orbitAnchor=state_->objectOrbitCenter(state_->deviceDetail?state_->environmentScope:scope.toInt(),size());
+                fs::Vec3 r,u,d;state_->basis(r,u,d);
+                const auto v=subtract(state_->cameraCenter,*state_->orbitAnchor);
+                state_->orbitCameraOffset={dot(v,r),dot(v,u),dot(v,d)};
+            }
             state_->gesture=State::Gesture::Rotate;setCursor(Qt::SizeAllCursor);
         }
-        // Dampen both axes in proportion to magnification above the fitted view.
+        // Use the same gentle zoom response on both axes.
         // Keep the baseline through a drag; orbiting alone must not alter sensitivity.
-        const double radiansPerPixel=fs::presentation::orbitRadiansPerPixel(state_->orbitFitScale,state_->scale);
+        const double radiansPerPixel=fs::presentation::modelOrbitRadiansPerPixel(state_->orbitFitScale,state_->scale);
         const auto oldYaw=state_->yaw,oldPitch=state_->pitch;
         state_->yaw-=rotationDelta.x()*radiansPerPixel;
         state_->pitch=qBound(-Pi*0.48,state_->pitch+rotationDelta.y()*radiansPerPixel,Pi*0.48);
+        if(state_->orbitAnchor){
+            // Rotate the inherited camera about the pivot without changing
+            // its initial perspective or disturbing the user's pan and zoom.
+            fs::Vec3 r,u,d;state_->basis(r,u,d);
+            const auto v=state_->orbitCameraOffset;
+            using fs::mount::sum;using fs::mount::mul;
+            state_->cameraCenter=sum(*state_->orbitAnchor,sum(sum(mul(r,v.x),mul(u,v.y)),mul(d,v.z)));
+        }
         state_->moved|=oldYaw!=state_->yaw||oldPitch!=state_->pitch;
         state_->fitted=false;++state_->cameraRevision;update();break;
     }
@@ -5691,6 +6198,28 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
     state_->last=event->position();event->accept();
 }
 void HullView::mouseReleaseEvent(QMouseEvent* event) {
+    if(state_->objectStart&&event->button()==Qt::LeftButton){
+        const auto box=QRectF(*state_->objectStart,event->position()).normalized();
+        state_->objectStart.reset();state_->objectBox={};state_->viewFrame={};
+        if(onPickEquipment&&state_->snapshot){
+            const auto index=state_->objectBounds;
+            const auto parts=state_->snapshot->arrangement["parts"].toObject();
+            const bool append=event->modifiers().testFlag(Qt::ControlModifier);
+            QSet<QString> seen;
+            if(box.width()>3&&box.height()>3)for(auto i=index.begin();i!=index.end();++i)if(box.intersects(i.value())){
+                auto id=parts.value(i.key()).toObject()["reflectionOf"].toString(i.key());
+                if(!seen.contains(id)){onPickEquipment(id,append||!seen.isEmpty());seen.insert(id);}
+            }
+            if(seen.isEmpty()&&!append)onPickEquipment({},false);
+        }
+        update();event->accept();return;
+    }
+    if(state_->mountPressed&&event->button()==Qt::LeftButton){state_->mountPressed=false;event->accept();return;}
+    if(state_->deferredHandle&&event->button()==Qt::LeftButton){
+        state_->deferredHandle->last=event->position();
+        state_->deferredHandle->released=true;
+        event->accept();return;
+    }
     const bool orbit=state_->gesture==State::Gesture::PendingRotate||state_->gesture==State::Gesture::Rotate;
     const auto button=event->button();
     if(orbit ? button!=Qt::MiddleButton : button!=Qt::LeftButton&&button!=Qt::RightButton){
@@ -5771,6 +6300,17 @@ void HullView::mouseDoubleClickEvent(QMouseEvent* event) {
             mousePressEvent(event);
             return;
         }
+        // Qt can send a rapid second press as a double-click.
+        if(!modifiers&&!state_->precise&&pressTransformHandle(event->position())){
+            event->accept();return;
+        }
+        if(state_->deviceDetail&&!state_->precise&&!modifiers){
+            if(entityAt(event->position())){mousePressEvent(event);return;}
+            if(state_->equipmentAt(nullptr,event->position()).isEmpty()&&!state_->hit(event->position())){
+                cancelGesture();fit();
+            }
+            event->accept();return;
+        }
         if(!state_->hit(event->position())&&
            (!usesControlSelectionInk(state_->kind)||!entityAt(event->position()))){
             cancelGesture();fit();event->accept();return;
@@ -5815,6 +6355,7 @@ bool HullView::eventFilter(QObject* watched,QEvent* event){
 }
 void HullView::keyPressEvent(QKeyEvent* event) {
     const auto key=event->key();
+    if(state_->deviceDetail&&!event->modifiers()&&chooseSelectionModeByKey(key)){event->accept();return;}
     if(!samePosition(state_->nudge.delta,{})&&event->matches(QKeySequence::Undo)){
         cancelGesture();event->accept();return;
     }
@@ -5823,8 +6364,9 @@ void HullView::keyPressEvent(QKeyEvent* event) {
        (state_->gesture==State::Gesture::None||(state_->precise&&!state_->fromHandle))&&
        !state_->pointPlacement&&!state_->flowPlacement&&state_->backgroundMode==BackgroundMode::None){
         if(!event->isAutoRepeat()){
-            const auto tool=key==Qt::Key_G?HullTransform::Move:key==Qt::Key_S?HullTransform::Scale:
-                state_->transformTool==HullTransform::Rotate?HullTransform::RotateMidship:HullTransform::Rotate;
+            const bool vertex=state_->deviceDetail&&state_->selection.size()==1&&state_->entities.isEmpty();
+            const auto tool=(key==Qt::Key_G||vertex)?HullTransform::Move:key==Qt::Key_S?HullTransform::Scale:
+                !state_->deviceDetail&&state_->transformTool==HullTransform::Rotate?HullTransform::RotateMidship:HullTransform::Rotate;
             if(state_->precise)cancelGesture();
             setTransformTool(tool);
             if(onViewAction)onViewAction(tool==HullTransform::Move?"gizmo_move":tool==HullTransform::Scale?"gizmo_scale":
@@ -5859,6 +6401,12 @@ void HullView::keyPressEvent(QKeyEvent* event) {
     if((key==Qt::Key_X||key==Qt::Key_Y||key==Qt::Key_Z) && event->modifiers()==Qt::NoModifier &&
        state_->gesture==State::Gesture::None && canTransform()){
         beginTransform(key-Qt::Key_X+1,mapFromGlobal(QCursor::pos()),false);event->accept();return;
+    }
+    if(key==Qt::Key_Escape&&state_->mountPicking()&&onMountPick){
+        onMountPick(std::nullopt);event->accept();return;
+    }
+    if(key==Qt::Key_Escape&&state_->deferredHandle){
+        discardDeferredHandle();event->accept();return;
     }
     if(key==Qt::Key_Escape){
         const bool cancelling=!state_->nudge.keys.isEmpty()||!samePosition(state_->nudge.delta,{})||
@@ -5896,4 +6444,4 @@ void HullView::focusInEvent(QFocusEvent* event) {
     QWidget::focusInEvent(event);
     refreshTransformEditor();
 }
-void HullView::leaveEvent(QEvent* event){if(state_->hoverAxis){state_->hoverAxis=0;unsetCursor();update();}updateInteractionHover(0);QWidget::leaveEvent(event);}
+void HullView::leaveEvent(QEvent* event){if(state_->mountHover){state_->mountHover.reset();update();}if(state_->hoverAxis){state_->hoverAxis=0;unsetCursor();update();}updateInteractionHover(0);QWidget::leaveEvent(event);}

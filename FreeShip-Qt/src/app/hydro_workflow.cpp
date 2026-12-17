@@ -115,7 +115,15 @@ void MainWindow::hydroStep(const QString& operation){
         captureWorkflow("after");
         const auto before=quint64(workflowArtifacts_["before_revision"].toDouble());
         const auto after=session_.model()->revision;
-        if(!workflowArtifacts_["entry_unavailable"].toBool())
+        if(hydroRequest_["exercise_equipment"].toBool()){
+            // A successful calculation may itself record its parameters.
+            // The only other document edit must be the engine movement.
+            workflowArtifacts_["after_revision"]=double(after);
+            workflowCase("hydro.document-revision",
+                workflowArtifacts_["added_input_revision"].toDouble()==double(before)&&
+                workflowArtifacts_["moved_input_revision"].toDouble()==workflowArtifacts_["added_recorded_revision"].toDouble()+1&&
+                workflowArtifacts_["moved_recorded_revision"].toDouble()==double(after));
+        }else if(!workflowArtifacts_["entry_unavailable"].toBool())
             workflowCase("hydro.document-revision",after==before||
                          (workflowArtifacts_["table_range_recorded"].toBool()&&after==before+1));
         finishWorkflow();return;
@@ -350,6 +358,55 @@ void MainWindow::hydroStep(const QString& operation){
             }
             return nullptr;
         };
+        if(hydroRequest_["exercise_equipment"].toBool()){
+            auto* include=hydroDialog_->findChild<QCheckBox*>("include_arrangement");
+            auto* compare=hydroDialog_->findChild<QCheckBox*>("compare_arrangement");
+            auto* remember=hydroDialog_->findChild<QPushButton*>("remember_arrangement");
+            auto* impact=hydroDialog_->findChild<QTableWidget*>("EquipmentImpact");
+            if(!include||!compare||!remember||!impact){unavailable("Missing equipment controls");return;}
+            if(*stage==0){
+                selectNamed(true);selectPage(pageByKey("loading_cases"));
+                workflowArtifacts_["raw_book"]=hydroDialog_->savedInputs()["loading_book"];
+                include->click();compare->click();settleLayout();
+                hydroDialog_->grab().save(workflowOutput_+"/views/impact-controls.png");
+                selectNamed(true);runHydro();return;
+            }
+            if(session_.busy())return;
+            if(*stage==7){
+                selectNamed(true);runHydro();return;
+            }
+            if(!hydroDialog_->property("hydro_finished").toBool())return;
+            const bool moved=workflowArtifacts_.contains("added");
+            const QString step=moved?"moved":"added";
+            auto result=hydroDialog_->result();
+            workflowArtifacts_[step+"_input_revision"]=result["calculated_revision"];
+            workflowArtifacts_[step+"_recorded_revision"]=result["recorded_revision"];
+            workflowArtifacts_[step]=result["rows"];
+            workflowArtifacts_[step+"_inputs"]=hydroDialog_->result()["inputs"];
+            workflowArtifacts_[step+"_error"]=hydroDialog_->property("hydro_error").toString();
+            workflowCase(step+"-impact-visible",impact->rowCount()>=8&&parameterTabs->currentWidget()==impact);
+            workflowCase(step+"-raw-book",hydroDialog_->savedInputs()["loading_book"]==workflowArtifacts_["raw_book"]);
+            QJsonArray values;
+            for(int row=0;row<impact->rowCount();++row){
+                QJsonArray cells;
+                for(int c=0;c<5;++c)cells.append(impact->item(row,c)->text());
+                values.append(cells);
+            }
+            workflowArtifacts_[step+"_display"]=values;
+            settleLayout();hydroDialog_->grab().save(workflowOutput_+"/views/impact-"+step+".png");
+            if(!moved){
+                selectPage(pageByKey("loading_cases"));remember->click();
+                auto a=session_.model()->arrangement,parts=a["parts"].toObject();
+                const QString key=parts.keys().value(0);
+                auto engine=parts[key].toObject();engine["x"]=engine["x"].toDouble()-1;
+                parts[key]=engine;a["parts"]=parts;
+                *stage=7;
+                if(!session_.updateProject({{"arrangement",a}}))unavailable("Engine move failed");
+                return;
+            }
+            *stage=4;
+            workflowCase("engine-save",session_.save(workflowOutput_+"/engine-after.fbm"));return;
+        }
         if(*stage==0){
             workflowArtifacts_["initial_inputs"]=hydroDialog_->savedInputs();
             if(hydroRequest_["observe_stability_rules"].toBool()){
@@ -669,9 +726,28 @@ void MainWindow::hydroStep(const QString& operation){
                 cases->setCurrentRow(1);settleLayout();
                 const auto beforeFill=dlg->savedInputs().value("loading_book");
                 const auto fillIndex=grid->model()->index(0,Fill);
-                click(grid->viewport(),grid->visualRect(fillIndex).center());
-                auto* fillEditor=grid->findChild<QLineEdit*>();
+                grid->scrollTo(fillIndex,QAbstractItemView::EnsureVisible);
+                settleLayout();
+                auto activeEditor=[grid]()->QLineEdit*{
+                    for(auto* edit:grid->findChildren<QLineEdit*>())
+                        if(edit->isVisibleTo(grid))return edit;
+                    return nullptr;
+                };
+                const auto point=grid->visualRect(fillIndex).center();
+                grid->clearSelection();
+                for(auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
+                    QMouseEvent e(type,point,grid->viewport()->mapToGlobal(point),Qt::LeftButton,
+                        type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::ControlModifier);
+                    QApplication::sendEvent(grid->viewport(),&e);
+                }
+                workflowCase("ctrl-select-without-edit",!activeEditor()&&grid->selectionModel()->isSelected(fillIndex));
+                click(grid->viewport(),point);
+                auto* fillEditor=activeEditor();
+                auto* fillMark=fillEditor?fillEditor->findChild<QWidget*>("studio_numeric_pencil"):nullptr;
+                workflowCase("load-pencil-edit",fillMark&&fillMark->isVisibleTo(grid)&&!fillEditor->hasFrame()&&fillEditor->textMargins().left()>=fillMark->width());
+                dlg->grab().save(workflowOutput_+"/views/loading-pencil.png");
                 if(fillEditor){fillEditor->setText("25");key(fillEditor,Qt::Key_Return);settleLayout();}
+                workflowCase("load-pencil-commit",!activeEditor());
                 workflowCase("live-tank-displacement",fillEditor&&mass()==205);
                 const auto afterFill=dlg->savedInputs()["loading_book"].toObject();
                 const auto savedFill=afterFill["cases"].toArray().at(1).toArray().at(1).toArray().at(0).toObject().value("fill");
@@ -700,7 +776,7 @@ void MainWindow::hydroStep(const QString& operation){
                     unitCount==2&&unitsVisible&&metrics==QJsonArray{"205","10","0","1.9573"});
                 addItem->click();settleLayout();
                 const int row=grid->rowCount()-1;
-                auto* edit=grid->findChild<QLineEdit*>();
+                auto* edit=activeEditor();
                 if(edit){edit->setText("Cargo check");key(edit,Qt::Key_Return);settleLayout();}
                 editCell(grid,row,X,"91.25");
                 const auto combo=[&](int r){return qobject_cast<QComboBox*>(grid->cellWidget(r,Kind));};

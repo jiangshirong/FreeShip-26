@@ -10,10 +10,12 @@
 #include <QtEndian>
 #include <stdexcept>
 #include "core/principal_dimensions.h"
+#include "core/laminate.h"
+#include "core/arrangement.h"
 
 namespace fs::document::calculation_parameters_format {
 inline QByteArray magic(){return QByteArray("FS26CALCPARAMS\0",14);}
-inline constexpr qsizetype MaximumPayload=1024*1024;
+inline constexpr qsizetype MaximumPayload=1024*1024+fs::arr::meshAllowance;
 inline bool validValue(const QString& calculator,const QString& key,const QJsonValue& value){
     const auto finite=[](const QJsonValue& number){
         return number.isDouble()&&std::isfinite(number.toDouble())&&std::abs(number.toDouble())<=1e15;
@@ -29,7 +31,11 @@ inline QJsonObject validate(const QByteArray& bytes){
     const auto root=doc.object();
     if(error.error!=QJsonParseError::NoError||!doc.isObject()||root["format"]!="FreeShip26CalculationParameters"||root["version"]!=1||!root["calculators"].isObject())
         throw std::invalid_argument("Invalid calculation-parameter extension");
+    if(bytes.size()>1024*1024+fs::arr::meshBytes(root["arrangement"].toObject()))
+        throw std::invalid_argument("Calculation parameters exceed 1 MiB");
     const auto calculators=root["calculators"].toObject();if(calculators.size()>64)throw std::invalid_argument("Too many calculation input sets");
+    if(root.contains("arrangement"))fs::arr::validate(root["arrangement"]);
+    if(root.contains("laminate"))fs::validateLaminate(root["laminate"]);
     if(root.contains("principal_dimensions"))fs::validatePrincipalDimensions(root["principal_dimensions"]);
     if(root.contains("stability_loading_parameters")){
         const auto loading=root["stability_loading_parameters"].toObject();

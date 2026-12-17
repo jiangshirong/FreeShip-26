@@ -62,6 +62,8 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
     connect(addOne_,&QAction::triggered,this,[this]{add(false);});connect(addRange_,&QAction::triggered,this,[this]{add(true);});
     connect(clear_,&QAction::triggered,this,&SectionDialog::clearCurrent);
     tabs_=new QTabWidget;for(const auto* name:{uiText("横剖线"),uiText("纵剖线"),uiText("水线"),uiText("斜剖线")})tabs_->addTab(new QWidget,QString::fromUtf8(name));
+    tabs_->setObjectName("SectionKinds");
+    tabs_->addTab(new QWidget,uiText("施工肋位"));
     auto* stationActions=new QWidget;
     auto* actionRow=new QHBoxLayout(stationActions);
     actionRow->setContentsMargins(0,0,0,0);
@@ -96,7 +98,17 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
     table_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Fixed);table_->setColumnWidth(0,180);
     table_->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);layout->addWidget(table_,1);
     error_=new StudioMessage(StudioMessageRole::Warning);error_->setObjectName("SectionWarning");layout->addWidget(error_);
-    connect(tabs_,&QTabWidget::currentChanged,this,[this]{refill();});
+    auto* frames=new QWidget(this);
+    frames->setObjectName("ConstructionFramePage");
+    layout->insertWidget(layout->indexOf(error_),frames,1);
+    frames->hide();
+    connect(tabs_,&QTabWidget::currentChanged,this,[this,frames]{
+        const bool framing=kind()==0;
+        table_->setVisible(!framing);
+        frames->setVisible(framing);
+        showError({});
+        refill();
+    });
     connect(table_,&QTableWidget::itemSelectionChanged,this,&SectionDialog::selectionChanged);
     connect(table_,&QTableWidget::cellChanged,this,[this](int row,int column){
         if(filling_||!enabled_||!model_||!onEdit)return;
@@ -110,8 +122,9 @@ SectionDialog::SectionDialog(QWidget* parent):QDialog(parent) {
     });
     updateActions();
 }
-int SectionDialog::kind()const{return tabs_->currentIndex()+1;}
+int SectionDialog::kind()const{return tabs_->currentIndex()==4?0:tabs_->currentIndex()+1;}
 QSet<int> SectionDialog::selectedIndices()const{
+    if(!kind())return {};
     QSet<int> ids;for(auto index:table_->selectionModel()->selectedRows())ids.insert(table_->item(index.row(),0)->data(Qt::UserRole).toInt());return ids;
 }
 void SectionDialog::setSnapshot(std::shared_ptr<const fs::ModelSnapshot> model,int historyStates){
@@ -185,7 +198,8 @@ void SectionDialog::submit(const QString& operation,int sectionKind,QJsonObject 
 }
 void SectionDialog::setEditingEnabled(bool enabled){enabled_=enabled;table_->setEnabled(enabled);tabs_->setEnabled(enabled);updateActions();}
 void SectionDialog::updateActions(){
-    addOne_->setEnabled(enabled_);addRange_->setEnabled(enabled_);clear_->setEnabled(enabled_&&table_->rowCount()>0);
+    const bool editable=enabled_&&kind();
+    addOne_->setEnabled(editable);addRange_->setEnabled(editable);clear_->setEnabled(editable&&table_->rowCount()>0);
     tabs_->cornerWidget(Qt::TopRightCorner)->setVisible(kind()==1);
     templates_->setEnabled(enabled_ && !pending_ && model_);
     comparison_->setEnabled(templates_->isEnabled() && table_->rowCount()>0);
@@ -206,6 +220,11 @@ void SectionDialog::refreshLengthUnit(){
         table_->item(row,1)->setData(Qt::EditRole,QString::number(unit_.display(rendered_[row].distance),'g',17));
 }
 void SectionDialog::refill(){
+    if(!kind()){
+        updateActions();
+        if(onSelection)onSelection(1,{});
+        return;
+    }
     unit_=modelingLengthUnit(model_?model_->units:QString{});
     Rows next;QStringList rowIdentities;for(const auto& s:draft_)if(s.kind==kind()){
         next.append(s);rowIdentities.append(QString::number(s.kind)+":"+QString::number(s.distance,'g',17));

@@ -12,6 +12,9 @@
 #include "shortcuts_dialog.h"
 #include "preferences_dialog.h"
 #include "layer_panel.h"
+#include "laminate_dialog.h"
+#include "laminate_region_view.h"
+#include "mold_tooling_dialog.h"
 #include "calculation_layers.h"
 #include "light_dialog.h"
 #include <QGroupBox>
@@ -26,9 +29,11 @@
 #include <QDoubleSpinBox>
 #include <QDialogButtonBox>
 #include <QLineEdit>
+#include <QLayout>
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QMenu>
@@ -301,15 +306,18 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
         doc->session_.setRecoveryRoot(output+"/startup-recovery-"+mode);
         doc->fileHistory_=std::make_unique<FileHistory>(output+"/startup-history-"+mode+".json");
         const bool historyReady=mode!="restored"||doc->fileHistory_->remember(a);
-        const auto expected=mode=="blank"?QString::fromUtf8(uiText("未命名船模")):QFileInfo(a).fileName();
+        const auto expected=mode=="blank"?QString::fromUtf8(uiText("未命名船模")):QFileInfo(a).completeBaseName();
         QString shownName;
         bool shownWithNoLoadedModel=false;
+        bool formatIconMatches=false;
         doc->startSession(mode=="explicit"?a:QString{},[&]{
             showStudioMainWindow(&startupHost);
             shownName=startupHost.tabBar()->tabText(0);
+            const auto icon=startupHost.tabBar()->tabIcon(0);
+            formatIconMatches=mode=="blank"?icon.isNull():icon.name()=="studio-title-format:FBM";
             shownWithNoLoadedModel=startupHost.isVisible()&&!doc->session_.model();
         });
-        workflowCase("first-show-title-"+mode,historyReady&&shownWithNoLoadedModel&&shownName==expected,shownName);
+        workflowCase("first-show-title-"+mode,historyReady&&shownWithNoLoadedModel&&shownName==expected&&formatIconMatches,shownName);
         if(mode!="blank"){
             const bool pendingName=startupHost.tabBar()->tabText(0)==expected&&QFileInfo(doc->documentDisplayPath())==QFileInfo(a);
             const bool loaded=wait([&]{return !doc->encodingDialog_&&!doc->session_.busy();})&&doc->session_.ready()&&QFileInfo(doc->session_.sourcePath())==QFileInfo(a);
@@ -328,14 +336,15 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
     const auto externalPath=p["external"].toString();
     workflowCase("irrelevant-and-remote-drops-ignored",!drop({QUrl("https://example.invalid/ship.fbm"),QUrl::fromLocalFile(request)}));
     workflowCase("multi-file-drop-accepted",drop({QUrl::fromLocalFile(a),QUrl::fromLocalFile(b),QUrl::fromLocalFile(a)}));
-    const bool firstName=tabs->tabText(0)==QFileInfo(a).fileName();
+    const bool firstName=tabs->tabText(0)==QFileInfo(a).completeBaseName();
     QPointer<MainWindow> other;
     if(!wait([&]{
         other=windowForFile(b);
         return other&&other!=this&&session_.ready()&&other->session_.ready()&&!session_.busy()&&!other->session_.busy();
     })){finishWorkflow("Both dropped models must load");return;}
     workflowCase("new-document-tabs-use-source-names",firstName&&tabs->count()==2&&
-                 tabs->tabText(0)==QFileInfo(a).fileName()&&tabs->tabText(1)==QFileInfo(b).fileName());
+                 tabs->tabText(0)==QFileInfo(a).completeBaseName()&&tabs->tabText(1)==QFileInfo(b).completeBaseName()&&
+                 tabs->tabIcon(0).name()=="studio-title-format:FBM"&&tabs->tabIcon(1).name()=="studio-title-format:FBM");
     workflowCase("independent-documents-and-deduplicated-load",documentWindows().size()==2&&windowForFile(a)==this&&session_.model()->documentId!=other->session_.model()->documentId);
     const auto id=other->session_.model()->documentId;const auto rev=other->session_.model()->revision;
     const bool edited=session_.updateLayer(session_.model()->layers.front().id,{{"name","QA temporary name"}})&&wait([&]{return !session_.busy();});
@@ -353,7 +362,7 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
     openDocument(b);
     workflowCase("switch-preserves-edit-and-isolates-undo",edited&&session_.modified()&&session_.canUndo()&&!other->session_.modified()&&!other->session_.canUndo()&&other->session_.model()->revision==rev&&documentWindows().size()==2);
     workflowCase("one-frame-two-tabs",!isWindow()&&!other->isWindow()&&window()==host&&other->window()==host&&host->active()==other&&tabs->count()==2&&other->isVisible()&&!isVisible());
-    workflowCase("caption-filenames-and-full-path-tooltips",host->windowTitle()=="FreeShip 26"&&tabs->tabText(0)==QFileInfo(a).fileName()+" *"&&tabs->tabText(1)==QFileInfo(b).fileName()&&QFileInfo(tabs->tabToolTip(0))==QFileInfo(a)&&QFileInfo(tabs->tabToolTip(1))==QFileInfo(b));
+    workflowCase("caption-filenames-and-full-path-tooltips",host->windowTitle()=="FreeShip 26"&&tabs->tabText(0)==QFileInfo(a).completeBaseName()+" *"&&tabs->tabText(1)==QFileInfo(b).completeBaseName()&&QFileInfo(tabs->tabToolTip(0))==QFileInfo(a)&&QFileInfo(tabs->tabToolTip(1))==QFileInfo(b));
     tabs->setCurrentIndex(0);workflowCase("select-tab-restores-editor",host->active()==this&&isVisible()&&!other->isVisible());
 #ifdef Q_OS_WIN
     if(qEnvironmentVariableIsSet("FREESHIP_QA_DESKTOP")){
@@ -376,7 +385,8 @@ void MainWindow::verifyDocumentWindows(const QString& request,const QString& out
     const bool redone=session_.redo()&&wait([&]{return !session_.busy();})&&session_.model()->layers.front().name=="QA temporary name";
     workflowCase("undo-redo-affects-only-active-document",undone&&redone&&other->session_.model()->revision==rev&&!other->session_.modified());
     const auto saved=p["saved"].toString();workflowCase("save-edited-model",session_.save(saved)&&wait([&]{return !session_.busy();})&&!session_.modified()&&QFileInfo(session_.sourcePath())==QFileInfo(saved));
-    workflowCase("save-as-renames-tab",tabs->tabText(0)==QFileInfo(saved).fileName()&&QFileInfo(tabs->tabToolTip(0))==QFileInfo(saved));
+    workflowCase("save-as-renames-tab",tabs->tabText(0)==QFileInfo(saved).completeBaseName()&&
+                 tabs->tabIcon(0).name()=="studio-title-format:FBM"&&QFileInfo(tabs->tabToolTip(0))==QFileInfo(saved));
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     if(auto* caption=host->menuWidget()){
         const auto path=workflowOutput_+"/document-tabs.png";
@@ -393,9 +403,14 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
     QDir().mkpath(workflowOutput_);QFile file(request);
     if(!file.open(QIODevice::ReadOnly)){finishWorkflow("Cannot read startup request");return;}
     const auto config=QJsonDocument::fromJson(file.readAll()).object();
+    if(workspace_&&config.value("manufacturing_workspace").toBool()){
+        workspace_->resize(1280,800);
+        workspace_->show();
+    }
     const auto settings=config["settings_file"].toString();
     if(!settings.isEmpty())loadPreferences(settings);
     const bool observeEntrance=config["observe_open_entrance"].toBool();
+    setProperty("measure_open_without_lines",config["measure_open_without_lines"].toBool());
     const bool observeGuide=config["observe_rotation_guide"].toBool();
     if(observeEntrance||observeGuide||config["measure_first_frame"].toBool()||config["observe_restore_notice"].toBool()) {
 #ifdef Q_OS_WIN
@@ -463,6 +478,10 @@ void MainWindow::verifyStartup(const QString& request,const QString& output){
         if(sample.isEmpty()){
             sample["first_ms"]=now;
             sample["first_visible_frame_has_legend"]=view->viewSettingsEvidence()["legend_visible"];
+        }else{
+            auto gaps=sample["frame_gaps_ms"].toArray();
+            gaps.append(now-sample["last_ms"].toDouble());
+            sample["frame_gaps_ms"]=gaps;
         }
         sample["last_ms"]=now;
         sample["count"]=sample["count"].toInt()+1;
@@ -511,20 +530,43 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
         setProperty("deferred_drawing_evidence",evidence);linesDialog_->hide();
     }
     if(operation=="load"&&session_.ready()&&property("observe_open_entrance").toBool()){
-        const auto capture=[this,operation,error]{
+        const QJsonObject menuEnabled{{"project",project_->isEnabled()},{"sections",sectionsAction_->isEnabled()},
+            {"lines_plan",linesAction_->isEnabled()},{"station_editor",stationEditorAction_->isEnabled()},
+            {"compare",compareModels_->isEnabled()},{"plates",platesAction_->isEnabled()},
+            {"openfoam",openFoamAction_->isEnabled()}};
+        const auto readyMs=workflowTimer_.elapsed();
+        const bool hadAnnotations=session_.property("startup_annotations_received").toBool();
+        const auto capture=[this,operation,error,menuEnabled,readyMs,hadAnnotations]{
             QJsonArray active;
             for(auto* view:views_)if(view->presentationActive())active.append(int(view->projection()));
             workflowArtifacts_["open_entrance"]=QJsonObject{
                 {"views",property("open_entrance_frames").toJsonObject()},
                 {"resized",property("open_entrance_resize_applied").toBool()},
                 {"rebuilt_first_frame",property("rebuilt_opening_frame").toBool()},{"still_active",active}};
+            auto evidence=workflowArtifacts_["open_entrance"].toObject();
+            evidence["menu_enabled"]=menuEnabled;
+            evidence["menu_ready_ms"]=readyMs;
+            evidence["annotations_at_menu_ready"]=hadAnnotations;
+            evidence["annotations_received"]=session_.property("startup_annotations_received").toBool();
+            evidence["hydro_available"]=session_.model()->overlay.hydroAvailable;
+            workflowArtifacts_["open_entrance"]=evidence;
             if(property("capture_open_legend").toBool()){
                 const auto picture=workflowOutput_+"/opening-wireframe-legend.png";
                 if(window()->grab().save(picture))workflowArtifacts_["opening_wireframe_legend"]=picture;
             }
             startupStep(operation,error);
         };
-        QTimer::singleShot(3000,this,[this,capture]{setProperty("observe_open_entrance",false);capture();});
+        if(property("measure_open_without_lines").toBool()&&
+           session_.lastLoadTimings()["startup_annotations_pending"].toBool()){
+            auto* wait=new QTimer(this);
+            const auto deadline=workflowTimer_.elapsed()+60000;
+            connect(wait,&QTimer::timeout,this,[this,wait,capture,deadline]{
+                if(!session_.property("startup_annotations_received").toBool()&&workflowTimer_.elapsed()<deadline)return;
+                wait->stop();wait->deleteLater();
+                setProperty("observe_open_entrance",false);capture();
+            });
+            wait->start(100);
+        }else QTimer::singleShot(3000,this,[this,capture]{setProperty("observe_open_entrance",false);capture();});
         return;
     }
     if(operation=="load"&&session_.ready()&&!property("startup_ready_ms").isValid())setProperty("startup_ready_ms",workflowTimer_.elapsed());
@@ -532,7 +574,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
         setProperty("frame_probe_waits",property("frame_probe_waits").toInt()+1);
         QTimer::singleShot(16,this,[this,operation,error]{startupStep(operation,error);});return;
     }
-    if(operation=="load"&&session_.ready()&&!session_.scene()){
+    if(operation=="load"&&session_.ready()&&!session_.scene()&&!property("measure_open_without_lines").toBool()){
         const auto published=QFileInfo(session_.modelPath()).dir();QFile native(published.filePath("native-report.json")),model(session_.modelPath());
         QJsonObject evidence{{"no_scene_or_dxf_at_load",!QFileInfo::exists(published.filePath("scene.fslp"))&&!QFileInfo::exists(published.filePath("reference.dxf"))},
             {"load_timings",session_.lastLoadTimings()},{"operation_ms",session_.lastOperationMs()}};
@@ -821,6 +863,10 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 }
                 if(kind=="layer"){
                     LayerPanel* panel=nullptr;std::unique_ptr<QDialog> dialog(createLayerPropertiesDialog(this,panel));
+                    // The language fixture owns an isolated snapshot without a live document session.
+                    panel->onListCommand=[](const QString& command,QJsonObject args){
+                        return command=="update_layer"&&args["changes"].toObject().contains("color");
+                    };
                     panel->setSnapshot(snapshot);panel->setEditingEnabled(true);return dialog;
                 }
                 if(kind=="preferences")return std::make_unique<PreferencesDialog>(preferences_,this);
@@ -849,29 +895,47 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         if(trigger)throw std::runtime_error("Ambiguous color-picker action");
                         trigger=button;
                     }
-                    if(!trigger||!trigger->isEnabled())throw std::runtime_error("Missing enabled color-picker action");
+                    auto* layerPicker=id=="layer"?owner->findChild<QDialog*>("layer_color"):nullptr;
+                    if(!layerPicker&&(!trigger||!trigger->isEnabled()))throw std::runtime_error("Missing enabled color-picker action");
                     QPointer<QPushButton> colorButton(trigger);
                     const auto currentColor=[&]{return !colorButton?QVariant{}:colorButton->property(id=="preferences"?"color":"colorValue");};
                     const auto original=currentColor();
                     QJsonObject result;
                     QTimer ready;ready.setSingleShot(true);
                     connect(&ready,&QTimer::timeout,owner.get(),[&]{
-                        auto* picker=qobject_cast<QColorDialog*>(frontStudioDialog());
-                        if(!picker){if(auto* modal=qobject_cast<QDialog*>(frontStudioDialog()))modal->reject();return;}
-                        if(picker->parentWidget()!=(id=="preferences"?static_cast<QWidget*>(owner.get()):static_cast<QWidget*>(colorButton.data()))){picker->reject();return;}
-                        picker->setCurrentColor(QColor("#3a70a1"));
+                        auto* picker=qobject_cast<QDialog*>(frontStudioDialog());
+                        auto* native=qobject_cast<QColorDialog*>(picker);
+                        if(!picker||(layerPicker?picker!=layerPicker:!native)){if(auto* modal=qobject_cast<QDialog*>(frontStudioDialog()))modal->reject();return;}
+                        if(!layerPicker&&picker->parentWidget()!=(id=="preferences"?static_cast<QWidget*>(owner.get()):static_cast<QWidget*>(colorButton.data()))){picker->reject();return;}
+                        if(layerPicker){
+                            const auto originalColor=picker->property("sample").value<QColor>();
+                            auto* hex=picker->findChild<QLineEdit*>("layer_hex");
+                            hex->setText("#3a70a1");hex->editingFinished();
+                            auto sample=[&]{return picker->property("sample").value<QColor>().name();};
+                            bool valid=sample()=="#3a70a1";
+                            picker->findChild<QToolButton*>("color_undo")->click();
+                            valid=valid&&sample()==originalColor.name();
+                            picker->findChild<QToolButton*>("color_redo")->click();
+                            valid=valid&&sample()=="#3a70a1";
+                            picker->findChild<QToolButton*>("color_reset")->click();
+                            valid=valid&&sample()==originalColor.name();
+                            picker->findChild<QToolButton*>("color_undo")->click();
+                            result["hex_and_history"]=valid&&sample()=="#3a70a1";
+                        }
+                        else native->setCurrentColor(QColor("#3a70a1"));
                         QApplication::setActiveWindow(picker);
                         const auto frame=[&]{
                             auto surface=collect(picker);
-                            surface["color"]=picker->currentColor().name(QColor::HexArgb);
+                            surface["color"]=(layerPicker?picker->property("sample").value<QColor>():native->currentColor()).name(QColor::HexArgb);
                             return surface;
                         };
                         result["before"]=frame();
                         if(switchWhileOpen){chord(picker);result["after"]=frame();chord(picker);result["restored"]=frame();}
                         picker->reject();
                     });
-                    ready.start(0);trigger->click();
-                    result["cancel_keeps_original"]=bool(colorButton)&&original==currentColor();
+                    ready.start(0);if(layerPicker)runStudioDialog(*layerPicker);else trigger->click();
+                    if(layerPicker)result["close_keeps_edit"]=layerPicker->property("sample").value<QColor>().name()=="#3a70a1";
+                    else result["cancel_keeps_original"]=bool(colorButton)&&original==currentColor();
                     return result;
                 };
                 auto observed=observePicker(true);
@@ -942,13 +1006,42 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             }
             if(command["plates"].toBool()){
                 PlatesDialog dialog(session_,true,this);
-                auto controls=[&]{QJsonObject states;for(auto* button:dialog.findChildren<QPushButton*>())if(button->property("plates_action").isValid())states[button->property("plates_action").toString()]=button->isEnabled();
-                    for(auto* field:dialog.findChildren<QWidget*>())if(field->property("plate_field").isValid())states[field->property("plate_field").toString()]=field->isEnabled();return states;};
+                auto controls=[&]{
+                    QJsonObject states;
+                    for(auto* button:dialog.findChildren<QPushButton*>())if(button->property("plates_action").isValid())
+                        states[button->property("plates_action").toString()]=button->isEnabled();
+                    for(auto* field:dialog.findChildren<QWidget*>())if(field->property("plate_field").isValid())
+                        states[field->property("plate_field").toString()]=field->isEnabled();
+                    // Mirror moved to the plate context menu; scale is in PDF settings.
+                    states["mirror"]=false;
+                    if(auto* item=dialog.plateRows_.value(dialog.currentPlate())){
+                        auto* tree=dialog.layerTree_;
+                        tree->doItemsLayout();
+                        tree->customContextMenuRequested(tree->visualItemRect(item).center());
+                        if(auto* menu=dialog.findChild<QMenu*>("PlateContextMenu")){
+                            for(auto* a:menu->actions())if(a->property("plate_operation")=="mirror")
+                                states["mirror"]=a->isEnabled();
+                            menu->close();
+                        }
+                    }
+                    return states;
+                };
                 row["plates_empty"]=controls();
                 if(command["plate_result"].isObject()){
                     dialog.receive(command["plate_result"].toObject());row["plates_ready"]=dialog.hasResult();row["plates_populated"]=controls();
                     if(!dialog.hasResult())row["plate_fixture_error"]=dialog.failure();
-                    dialog.findChild<QListWidget*>()->setCurrentRow(-1);row["plates_unselected"]=controls();
+                    dialog.setCurrentPlate(-1);row["plates_unselected"]=controls();
+                    if(dialog.hasResult()){
+                        QTimer::singleShot(0,&dialog,[&]{
+                            if(auto* pdf=dialog.findChild<QDialog*>("PlatePdfSettings")){
+                                auto* scale=pdf->findChild<QWidget*>("PdfScale");
+                                row["pdf_scale_available"]=scale&&scale->isEnabled()&&scale->isVisibleTo(pdf);
+                                pdf->reject();
+                            }
+                        });
+                        std::shared_ptr<PlatesDialog::PdfSheet> sheet;
+                        dialog.selectPdfSettings(sheet);
+                    }
                 }
             }
             auto rows=workflowArtifacts_["data_dependencies"].toArray();rows.append(row);workflowArtifacts_["data_dependencies"]=rows;
@@ -2126,14 +2219,14 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         }
                         auto* confirm=footer->button(QDialogButtonBox::Ok);
                         if(mode=="fit"||mode=="panned"){
-                            auto* fit=settings->findChild<QCheckBox*>("PdfFitSinglePage");
+                            auto* fit=pdfScaleControls(settings);
                             if(!fit){settings->reject();finishWorkflow("Missing fit selector");return;}
                             if(mode=="fit"){
                                 denominator->setValue(qMin(denominator->maximum(),denominator->value()*2));
-                                workflowCase("lines-pdf-fit-animates",observePdfPreviewMotion(settings,[&]{fit->setChecked(true);})
+                                workflowCase("lines-pdf-fit-animates",observePdfPreviewMotion(settings,[&]{fit->setFitSinglePage(true);})
                                     &&!numerator->isVisible()&&!denominator->isVisible());
                                 workflowCase("lines-pdf-preview-image",settings->grab().save(workflowOutput_+"/lines-pdf-settings.png"));
-                            }else fit->setChecked(true);
+                            }else fit->setFitSinglePage(true);
                         }
                         if(mode=="fixed"){
                             paper->setCurrentIndex(1); // A3
@@ -2145,25 +2238,25 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         }
                          if(mode=="body-fit"||mode=="body-tiles"){
                              auto* content=settings->findChild<QComboBox*>("LinesPdfContent");
-                             auto* fit=settings->findChild<QCheckBox*>("PdfFitSinglePage");
-                             auto* pages=settings->findChild<QSpinBox*>("PdfPreviewPage");
+                             auto* fit=pdfScaleControls(settings);
+                             auto* pages=settings->findChild<QTableWidget*>("PdfPreviewPages");
                              if(!content||content->count()!=2||!fit||!pages){
                                  settings->reject();finishWorkflow("Missing body-plan controls");return;
                              }
                              content->setCurrentIndex(1);
                              const auto suggested=denominator->value();
-                             if(mode=="body-fit")fit->setChecked(true);
+                             if(mode=="body-fit")fit->setFitSinglePage(true);
                              else {
                                  denominator->setValue(qMax(denominator->minimum(),suggested/2.75));
-                                 workflowCase("lines-pdf-body-tiles-keep-ratio",!fit->isChecked()&&confirm->isEnabled()&&pages->maximum()>1);
+                                 workflowCase("lines-pdf-body-tiles-keep-ratio",!fit->fitsSinglePage()&&confirm->isEnabled()&&pages->rowCount()>1);
                                  const auto preview=settings->findChild<QWidget*>("PdfFirstPagePreview");
                                  waitForPdfPreview(340);
                                  const auto first=preview->grab().toImage();
-                                 pages->setValue(2);waitForPdfPreview(340);
+                                 pages->setCurrentCell(1,0);waitForPdfPreview(340);
                                  workflowCase("lines-pdf-body-tiles-page-navigation",first!=preview->grab().toImage());
                                  settings->grab().save(workflowOutput_+"/lines-body-tiles-settings.png");
                                  workflowArtifacts_["lines_body_tiles_denominator"]=denominator->value();
-                                 workflowArtifacts_["lines_body_tiles_count"]=pages->maximum();
+                                 workflowArtifacts_["lines_body_tiles_count"]=pages->rowCount();
                              }
                          }
                         if(mode=="cancel"){settings->reject();return;}
@@ -2276,6 +2369,628 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
             if(session_.busy())return;
         }
         else if(kind=="update_project")session_.updateProject(command["changes"].toObject());
+        else if(kind=="manufacturing_tab_check"){
+            if(!workspace_||!session_.ready()||session_.busy()){finishWorkflow("Manufacturing workspace unavailable");return;}
+            const bool closeOwner=command["close_owner"].toBool();
+            auto* host=workspace_;
+            auto* tabs=host->tabBar();
+            const int ownerIndex=tabs->currentIndex();
+            const int originalCount=tabs->count();
+            laminateAction_->trigger();
+            auto* ply=laminateDialog_.data();
+            moldToolingAction_->trigger();
+            auto* mold=moldToolingDialog_.data();
+            workflowCase("manufacturing-tabs-linked-to-model",ply&&mold&&!ply->isWindow()&&!mold->isWindow()&&
+                         ply->window()==host&&mold->window()==host&&tabs->count()==originalCount+2&&
+                         tabs->tabData(ownerIndex+1).toBool()&&tabs->tabData(ownerIndex+2).toBool()&&
+                         !tabs->tabIcon(ownerIndex+1).isNull()&&!tabs->tabIcon(ownerIndex+2).isNull()&&host->active()==this);
+            if(ply&&mold){
+                auto* rail=mold->findChild<QToolButton*>("MoldWorkflowStep1");
+                if(rail)rail->click();
+                laminateAction_->trigger();
+                auto* pages=ply->findChild<QTabWidget*>("LaminatePages");
+                auto* mode=dynamic_cast<StudioOptionButtons*>(ply->findChild<QComboBox*>("LaminateQuantityMode"));
+                auto* table=ply->findChild<QTableWidget*>("LaminateStock");
+                if(pages&&mode){
+                    pages->setCurrentIndex(1);
+                    if(auto* option=mode->option(1))option->click();
+                }
+                moldToolingAction_->trigger();
+                workflowCase("manufacturing-existing-page-preserves-current-step",
+                             tabs->count()==originalCount+2&&mold->isVisible()&&rail&&rail->isChecked());
+                const int tabIndex=tabs->currentIndex();
+                auto* close=tabs->tabButton(tabIndex,QTabBar::RightSide);
+                if(!close)close=tabs->tabButton(tabIndex,QTabBar::LeftSide);
+                if(auto* button=qobject_cast<QAbstractButton*>(close))button->click();
+                workflowCase("manufacturing-close-child-keeps-owner",tabs->count()==originalCount+1&&
+                             isVisible()&&!mold->isVisible(),
+                             QString("tabs %1/%2, selected %3, owner visible %4, tool visible %5")
+                                 .arg(tabs->count()).arg(originalCount+1).arg(tabs->currentIndex())
+                                 .arg(isVisible()).arg(mold->isVisible()));
+                laminateAction_->trigger();
+                workflowCase("manufacturing-laminate-quantity-mode-persists",ply->isVisible()&&table&&
+                             table->isVisible()&&mode&&mode->currentIndex()==1);
+                if(pages)pages->setCurrentIndex(0);
+                auto* plies=ply->findChild<QTableWidget*>("LaminatePlies");
+                auto* add=ply->findChild<QPushButton*>("LaminateAddPly");
+                if(plies&&add&&command.contains("layout_captures")){
+                    const QSize originalSize=host->size();
+                    QJsonArray observations;
+                    for(auto entry:command["layout_captures"].toArray()){
+                        const auto sample=entry.toObject();
+                        host->resize(sample["width"].toInt(),sample["height"].toInt());
+                        const int count=sample["rows"].toInt()-plies->rowCount();
+                        for(int i=0;i<count&&add->isEnabled();++i)add->click();
+                        QEventLoop settle;
+                        QTimer::singleShot(300,&settle,&QEventLoop::quit);
+                        settle.exec(QEventLoop::ExcludeUserInputEvents);
+                        const auto file=sample["path"].toString();
+                        observations.append(QJsonObject{{"width",host->width()},{"height",host->height()},
+                            {"rows",plies->rowCount()},{"viewport_height",plies->viewport()->height()},
+                            {"vertical_scroll",plies->verticalScrollBar()->isVisible()},
+                            {"capture",file},{"saved",host->grab().save(file)}});
+                    }
+                    workflowArtifacts_["ply_table_layout"]=observations;
+                    host->resize(originalSize);
+                }
+                const auto capture=command["capture"].toString();
+                if(!capture.isEmpty()){
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    workflowCase("manufacturing-laminate-captured",host->grab().save(capture));
+                }
+                moldToolingAction_->trigger();
+                if(auto* first=mold->findChild<QToolButton*>("MoldWorkflowStep0"))first->click();
+            }
+            if(closeOwner){
+                host->activate(this);
+                workflowCase("manufacturing-close-owner-removes-children",close()&&tabs->count()==originalCount-1);
+                finishWorkflow();return;
+            }
+        }
+        else if(kind=="mold_tooling"){
+            QList<QAction*> actions;
+            for(auto* candidate:findChildren<QAction*>())
+                if(candidate->property("operation")=="mold_tooling")actions.append(candidate);
+            if(actions.size()!=1){
+                workflowCases_.append(QJsonObject{{"name","mold-action-unavailable"},{"status","not_run"}});
+                finishWorkflow();return;
+            }
+            if(command["observe_unavailable"].toBool())workflowCase("mold-disabled-without-model",!actions.first()->isEnabled());
+            else{
+                actions.first()->trigger();
+                QPointer<MoldToolingDialog> dialog=moldToolingDialog_;
+                auto* tilt=dialog?dialog->findChild<QDoubleSpinBox*>("MoldPullTilt"):nullptr;
+                auto* flange=dialog?dialog->findChild<QDoubleSpinBox*>("MoldFlangeWidth"):nullptr;
+                auto* generate=dialog?dialog->findChild<QPushButton*>("MoldGenerate"):nullptr;
+                auto* save=dialog?dialog->findChild<QPushButton*>("MoldExport"):nullptr;
+                auto* draft=dialog?dialog->findChild<QDoubleSpinBox*>("MoldDraftLimit"):nullptr;
+                if(!tilt||!flange||!draft||!generate||!save){finishWorkflow("Mold controls unavailable");return;}
+                tilt->setValue(command["tilt"].toDouble());
+                flange->setValue(command["flange"].toDouble(50));
+                draft->setValue(command["draft"].toDouble(3));
+                for(const auto& [name,key]: {std::pair{"MoldClearance","clearance"},
+                                             std::pair{"MoldThickness","thickness"},std::pair{"MoldStock","stock"}}){
+                    if(auto* input=dialog->findChild<QDoubleSpinBox*>(name))input->setValue(command[key].toDouble());
+                }
+                workflowCase("mold-input-change-clears-export",!save->isEnabled());
+                if(!generate->isEnabled()){finishWorkflow("Mold Generate disabled");return;}
+                generate->click();
+                auto* wait=new QTimer(this);
+                const auto started=workflowTimer_.elapsed();
+                connect(wait,&QTimer::timeout,this,[this,dialog,save,tilt,command,wait,started]{
+                    if(workflowFinished_){wait->stop();wait->deleteLater();return;}
+                    if(!dialog||workflowTimer_.elapsed()-started>20000){
+                        wait->stop();wait->deleteLater();finishWorkflow("Mold preview timed out");return;
+                    }
+                    const auto* result=dialog->result();
+                    if(!result)return;
+                    wait->stop();wait->deleteLater();
+                    auto observations=workflowArtifacts_["mold_tooling"].toArray();
+                    QJsonObject row{{"non_modal",dialog->windowModality()==Qt::NonModal},
+                        {"error",int(result->error)},{"shell_faces",result->shellFaces},{"rim_vertices",int(result->rim.size())},
+                        {"flange_vertices",int(result->flange.size())},{"minimum_draft",result->minimumDraft},
+                        {"low_draft",result->lowDraft},{"reverse_draft",result->reverseDraft},{"interference",result->interference},
+                        {"export_ready",save->isEnabled()},{"elapsed_ms",workflowTimer_.elapsed()-started}};
+                    row["back_vertices"]=int(result->back.size());
+                    row["blank_vertices"]=int(result->rough.size());
+                    const auto exportFile=[this](QPushButton* button,const QString& path){
+                        if(!button||!button->isEnabled()||path.isEmpty())return false;
+                        QTimer::singleShot(0,this,[path]{
+                            if(auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog())){
+                                picker->selectFile(path);
+                                QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+                            }
+                        });
+                        button->click();
+                        return QFileInfo(path).size()>0;
+                    };
+                    if(command.contains("export"))row["exported"]=exportFile(save,command["export"].toString());
+                    if(command.contains("export_blank"))row["blank_exported"]=exportFile(
+                        dialog->findChild<QPushButton*>("MoldExportBlank"),command["export_blank"].toString());
+                    if(command.contains("support_export")) {
+                        auto* tabs=dialog->findChild<QTabWidget*>("MoldWorkflowPages");
+                        auto* x=dialog->findChild<QDoubleSpinBox*>("MoldSupportX");
+                        auto* base=dialog->findChild<QDoubleSpinBox*>("MoldSupportBaseZ");
+                        auto* stations=dialog->findChild<QTableWidget*>("MoldSupportStations");
+                        auto* button=dialog->findChild<QPushButton*>("MoldSupportExport");
+                        if(!tabs||!x||!base||!stations||!button){finishWorkflow("Mold support controls unavailable");return;}
+                        if(auto* step=dialog->findChild<QToolButton*>("MoldWorkflowStep1"))step->click();
+                        row["support_workflow_page"]=tabs->currentIndex()==1&&x->isVisibleTo(dialog)&&!tilt->isVisibleTo(dialog);
+                        row["support_stations"]=stations->rowCount();
+                        row["support_station_ready"]=button->isEnabled();
+                        x->setValue(100000);
+                        row["support_outside_disabled"]=!button->isEnabled();
+                        x->setValue(command["support_x"].toDouble());
+                        const double defaultBase=base->value();
+                        base->setValue(100000);
+                        row["support_high_base_disabled"]=!button->isEnabled();
+                        base->setValue(defaultBase);
+                        row["support_x"]=x->value();
+                        row["support_base"]=base->value();
+                        row["support_exported"]=exportFile(button,command["support_export"].toString());
+                        if(command.contains("support_capture"))row["support_captured"]=dialog->grab().save(command["support_capture"].toString());
+                        tabs->setCurrentIndex(0);
+                    }
+                    const auto capture=command["capture"].toString();
+                    if(!capture.isEmpty())row["captured"]=dialog->grab().save(capture);
+                    const auto complete=[this,dialog,command,observations](const QJsonObject& finished) {
+                        auto rows=observations;
+                        rows.append(finished);
+                        workflowArtifacts_["mold_tooling"]=rows;
+                        if(command["close"].toBool()&&dialog)dialog->close();
+                        startupStep("idle");
+                    };
+                    if(command.contains("assembly_export")){
+                        auto* tabs=dialog->findChild<QTabWidget*>("MoldWorkflowPages");
+                        auto* x=dialog->findChild<QDoubleSpinBox*>("MoldSupportX");
+                        auto* add=dialog->findChild<QPushButton*>("MoldAssemblyInclude");
+                        auto* button=dialog->findChild<QPushButton*>("MoldAssemblyExport");
+                        auto* table=dialog->findChild<QTableWidget*>("MoldAssemblyStations");
+                        if(!tabs||!x||!add||!table||!button){finishWorkflow("Assembly controls unavailable");return;}
+                        tabs->setCurrentIndex(1);
+                        x->setValue(2300.25);
+                        if(add->isEnabled())add->click();
+                        row["assembly_requires_two"]=!button->isEnabled();
+                        int selected=0;
+                        const auto choices=command["assembly_stations"].toArray();
+                        for(int i=0;i<table->rowCount();++i){
+                            auto* item=table->item(i,0);
+                            const double position=table->item(i,1)->data(Qt::UserRole).toDouble();
+                            if(std::abs(position-2300.25)<1e-6)row["assembly_added_custom"]=item->checkState()==Qt::Checked;
+                            const bool wanted=std::any_of(choices.cbegin(),choices.cend(),[position](const auto& value){
+                                return std::abs(position-value.toDouble())<.01;
+                            });
+                            item->setCheckState(wanted?Qt::Checked:Qt::Unchecked);
+                            selected+=wanted;
+                        }
+                        row["assembly_selected"]=selected;
+                        auto* ready=new QTimer(this);
+                        const auto assembled=workflowTimer_.elapsed();
+                        connect(ready,&QTimer::timeout,this,[this,dialog,ready,assembled,button,command,complete,row,exportFile]() mutable {
+                            if(workflowFinished_){ready->stop();ready->deleteLater();return;}
+                            if(dialog&&!button->isEnabled()&&workflowTimer_.elapsed()-assembled<10000)return;
+                            ready->stop();ready->deleteLater();
+                            const QString path=command["assembly_export"].toString();
+                            row["assembly_exported"]=dialog&&exportFile(button,path);
+                            const auto image=command["assembly_capture"].toString();
+                            if(dialog&&!image.isEmpty())row["assembly_captured"]=dialog->grab().save(image);
+                            if(dialog&&command.contains("fit_capture")){
+                                const auto motion=qApp->property("studio_motion_enabled");
+                                qApp->setProperty("studio_motion_enabled",false);
+                                const auto restoreMotion=qScopeGuard([motion]{qApp->setProperty("studio_motion_enabled",motion);});
+                                auto* tabs=dialog->findChild<QTabWidget*>("MoldAssemblyResults");
+                                auto* stations=dialog->findChild<QTableWidget*>("MoldAssemblyStations");
+                                auto* fit=dialog->findChild<QTableWidget*>("MoldSupportFitSides");
+                                if(!tabs||!stations||!fit){finishWorkflow("Support fit controls unavailable");return;}
+                                tabs->setCurrentWidget(fit->parentWidget());
+                                QJsonArray fits;
+                                for(int i=0;i<stations->rowCount();++i){
+                                    if(stations->item(i,0)->checkState()!=Qt::Checked)continue;
+                                    stations->setCurrentCell(i,1);
+                                    QJsonArray sides;
+                                    for(int side=0;side<fit->rowCount();++side){
+                                        sides.append(QJsonObject{
+                                            {"interference",QJsonArray::fromVariantList(fit->item(side,1)->data(Qt::UserRole).toList())},
+                                            {"gap",QJsonArray::fromVariantList(fit->item(side,2)->data(Qt::UserRole).toList())},
+                                            {"partial_coverage",fit->item(side,3)->data(Qt::UserRole).toBool()}
+                                        });
+                                    }
+                                    const double x=stations->item(i,1)->data(Qt::UserRole).toDouble();
+                                    if(std::abs(x-command["fit_station"].toDouble())<.01){
+                                        fit->setCurrentCell(1,0);
+                                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                                        fit->scrollToTop();
+                                        row["fit_table_fully_visible"]=fit->horizontalScrollBar()->maximum()==0 &&
+                                            fit->verticalScrollBar()->maximum()==0;
+                                        row["fit_captured"]=dialog->grab().save(command["fit_capture"].toString());
+                                    }
+                                    fits.append(QJsonObject{{"station",x},{"sides",sides}});
+                                }
+                                row["fit"]=fits;
+                                if(command.contains("contact_export"))
+                                    row["contact_exported"]=exportFile(button,command["contact_export"].toString());
+                            }
+                            if(dialog&&command.contains("materials_export")){
+                                auto* tabs=dialog->findChild<QTabWidget*>("MoldAssemblyResults");
+                                auto* table=dialog->findChild<QTableWidget*>("MoldMaterialsConnectors");
+                                auto* parts=dialog->findChild<QTableWidget*>("MoldMaterialsParts");
+                                auto* add=dialog->findChild<QToolButton*>("MoldMaterialsAddConnector");
+                                auto* saveMaterials=dialog->findChild<QPushButton*>("MoldMaterialsExport");
+                                if(!tabs||!table||!parts||!add||!saveMaterials){finishWorkflow("Material controls unavailable");return;}
+                                tabs->setCurrentWidget(table->parentWidget());
+                                row["materials_parts"]=parts->rowCount();
+                                row["materials_initially_ready"]=saveMaterials->isEnabled();
+                                if(command.contains("joint_unconfigured_export")){
+                                    auto* positions=dialog->findChild<QTableWidget*>("MoldJointPositions");
+                                    if(!positions){finishWorkflow("Joint positions unavailable");return;}
+                                    tabs->setCurrentWidget(positions->parentWidget());
+                                    row["joint_unconfigured_exported"]=exportFile(button,command["joint_unconfigured_export"].toString());
+                                    tabs->setCurrentWidget(table->parentWidget());
+                                    row["materials_unconfigured_exported"]=exportFile(saveMaterials,command["materials_unconfigured_export"].toString());
+                                }
+                                const auto appendConnector=[&]{
+                                    add->click();
+                                    if(auto* editor=QApplication::focusWidget();editor&&table->isAncestorOf(editor)){
+                                        QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                                        QApplication::sendEvent(editor,&cancel);
+                                    }
+                                };
+                                appendConnector();
+                                row["materials_incomplete_disabled"]=table->rowCount()==1&&!saveMaterials->isEnabled();
+                                if(table->rowCount()!=1){finishWorkflow("Connector row was not added");return;}
+                                table->item(0,0)->setText(command["connector_name"].toString());
+                                table->item(0,1)->setText(command["connector_spec"].toString());
+                                table->item(0,2)->setData(Qt::EditRole,-1);
+                                row["materials_negative_disabled"]=!saveMaterials->isEnabled();
+                                table->item(0,2)->setData(Qt::EditRole,command["connector_count"].toInt());
+                                appendConnector();
+                                for(auto* remove:table->findChildren<QToolButton*>("MoldMaterialsDeleteConnector"))
+                                    if(remove->isVisible()&&table->visualItemRect(table->item(1,0)).contains(remove->geometry().center())){
+                                        remove->click();
+                                        break;
+                                    }
+                                row["materials_removed_draft"]=table->rowCount()==1;
+                                row["materials_total"]=table->item(0,3)->data(Qt::EditRole).toDouble();
+                                const auto capture=command["materials_capture"].toString();
+                                if(!capture.isEmpty())row["materials_captured"]=dialog->grab().save(capture);
+                                if(command.contains("joint_export")){
+                                    auto* positions=dialog->findChild<QTableWidget*>("MoldJointPositions");
+                                    auto* holes=dialog->findChild<QTableWidget*>("MoldJointHoles");
+                                    auto* method=dialog->findChild<QLineEdit*>("MoldJointMethod");
+                                    auto* addHole=dialog->findChild<QToolButton*>("MoldJointAddHole");
+                                    if(!positions||!holes||!method||!addHole){finishWorkflow("Joint controls unavailable");return;}
+                                    tabs->setCurrentWidget(positions->parentWidget());
+                                    positions->setCurrentCell(1,0);
+                                    QJsonArray joints;
+                                    for(int i=0;i<positions->rowCount();++i){
+                                        QJsonArray values{positions->item(i,0)->text()};
+                                        for(int j=1;j<4;++j) values.append(positions->item(i,j)->data(Qt::UserRole).toDouble());
+                                        joints.append(values);
+                                    }
+                                    row["joints"]=joints;
+                                    method->setText(command["joint_method"].toString());
+                                    const auto appendHole=[&]{
+                                        addHole->click();
+                                        if(auto* editor=QApplication::focusWidget();editor&&holes->isAncestorOf(editor)){
+                                            QKeyEvent cancel(QEvent::KeyPress,Qt::Key_Escape,Qt::NoModifier);
+                                            QApplication::sendEvent(editor,&cancel);
+                                        }
+                                    };
+                                    appendHole();
+                                    if(holes->rowCount()!=1){finishWorkflow("Hole row was not added");return;}
+                                    row["joint_blank_diameter_disabled"]=!button->isEnabled()&&!saveMaterials->isEnabled();
+                                    holes->item(0,3)->setData(Qt::EditRole,10.);
+                                    holes->item(0,1)->setData(Qt::EditRole,7.);
+                                    row["joint_outside_disabled"]=!button->isEnabled()&&!saveMaterials->isEnabled();
+                                    holes->item(0,1)->setData(Qt::EditRole,2.);
+                                    holes->item(0,2)->setData(Qt::EditRole,-1.);
+                                    holes->item(0,3)->setData(Qt::EditRole,4.);
+                                    appendHole();
+                                    if(holes->rowCount()!=2){finishWorkflow("Second hole row was not added");return;}
+                                    holes->item(1,3)->setData(Qt::EditRole,4.);
+                                    row["joint_overlapping_disabled"]=!button->isEnabled()&&!saveMaterials->isEnabled();
+                                    holes->item(1,1)->setData(Qt::EditRole,-2.);
+                                    holes->item(1,2)->setData(Qt::EditRole,7.);
+                                    row["joint_exported"]=exportFile(button,command["joint_export"].toString());
+                                    const auto jointCapture=command["joint_capture"].toString();
+                                    if(!jointCapture.isEmpty()){
+                                        QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                                        row["joint_captured"]=dialog->grab().save(jointCapture);
+                                    }
+                                    tabs->setCurrentWidget(table->parentWidget());
+                                }
+                                row["materials_exported"]=exportFile(saveMaterials,command["materials_export"].toString());
+                            }
+                            complete(row);
+                        });
+                        ready->start(20);
+                        return;
+                    }
+                    complete(row);
+                });
+                wait->start(15);return;
+            }
+        }
+        else if(kind=="workshop_record"){
+            QAction* action=nullptr;
+            for(auto* candidate:findChildren<QAction*>())
+                if(candidate->property("operation")=="mold_tooling"){action=candidate;break;}
+            if(!action||!action->isEnabled()){finishWorkflow("Workshop entry unavailable");return;}
+            action->trigger();
+            QPointer<MoldToolingDialog> dialog=moldToolingDialog_;
+            auto* tabs=dialog?dialog->findChild<QTabWidget*>("MoldWorkflowPages"):nullptr;
+            auto* page=dialog?dialog->findChild<QWidget*>("StudioWorkshopPage"):nullptr;
+            if(!tabs||!page){finishWorkflow("Workshop page unavailable");return;}
+            tabs->setCurrentWidget(page);
+            auto* rows=page->findChild<QTableWidget*>("WorkshopStages");
+            auto* save=page->findChild<QPushButton*>("WorkshopSave");
+            auto* spreadsheet=page->findChild<QPushButton*>("WorkshopExport");
+            auto* binder=page->findChild<QLineEdit*>("WorkshopDrawingRevision");
+            auto* number=page->findChild<QLineEdit*>("WorkshopBuildNumber");
+            auto* evidence=page->findChild<QLineEdit*>("WorkshopEvidence");
+            auto* date=page->findChild<QLineEdit*>("WorkshopDate");
+            auto* recorder=page->findChild<QLineEdit*>("WorkshopRecorder");
+            auto* actual=page->findChild<QPlainTextEdit*>("WorkshopActual");
+            auto* followup=page->findChild<QPlainTextEdit*>("WorkshopFollowup");
+            auto* result=page->findChild<QComboBox*>("WorkshopOutcome");
+            const bool create=command["create"].toBool();
+            auto* fileButton=page->findChild<QPushButton*>(create?"WorkshopNew":"WorkshopOpen");
+            if(!rows||!save||!spreadsheet||!binder||!number||!evidence||!date||!recorder||
+               !actual||!followup||!result||!fileButton){finishWorkflow("Workshop controls unavailable");return;}
+            const auto choose=[this](QPushButton* button,const QString& path){
+                if(!button->isEnabled()||path.isEmpty())return;
+                QTimer::singleShot(0,this,[path]{
+                    if(auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog())){
+                        picker->selectFile(path);
+                        QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+                    }
+                });
+                button->click();
+            };
+            auto recordPath=command["record"].toString();
+            const auto conflictPath=command["conflict_file"].toString();
+            if(!conflictPath.isEmpty()){
+                if(!QFile::copy(recordPath,conflictPath)){finishWorkflow("Cannot prepare workshop conflict fixture");return;}
+                recordPath=conflictPath;
+            }
+            choose(fileButton,recordPath);
+            const int trialRow=command["row"].toInt();
+            rows->setCurrentCell(trialRow,0);
+            if(create){
+                binder->setText(command["revision"].toString());
+                number->setText(command["number"].toString());
+                evidence->setText(command["evidence"].toString());
+                date->setText(command["date"].toString());
+                recorder->setText(command["recorder"].toString());
+                actual->setPlainText(command["actual"].toString());
+                followup->setPlainText(command["followup"].toString());
+                result->setCurrentIndex(command["outcome"].toInt());
+                auto* timer=new QTimer(this);
+                const auto started=workflowTimer_.elapsed();
+                connect(timer,&QTimer::timeout,this,[this,dialog,timer,save,spreadsheet,started]{
+                    if(workflowFinished_){timer->stop();timer->deleteLater();return;}
+                    if(dialog&&save->isEnabled()&&workflowTimer_.elapsed()-started<5000)return;
+                    timer->stop();timer->deleteLater();
+                    workflowCase("workshop-autosaves-edited-record",dialog&&!save->isEnabled()&&spreadsheet->isEnabled());
+                    if(dialog)dialog->close();
+                    QTimer::singleShot(0,this,[this]{startupStep("idle");});
+                });
+                timer->start(20);return;
+            }
+            if(!conflictPath.isEmpty()){
+                QSaveFile external(conflictPath);
+                const QByteArray replacement("{\"external_test_change\":true}\n");
+                if(!external.open(QIODevice::WriteOnly)||external.write(replacement)!=replacement.size()||
+                   !external.commit()){finishWorkflow("Cannot replace workshop conflict fixture");return;}
+                number->setText(command["number"].toString());
+                save->click();
+                QFile observed(conflictPath);
+                workflowCase("workshop-external-change-preserved",save->isEnabled()&&!spreadsheet->isEnabled()&&
+                             observed.open(QIODevice::ReadOnly)&&observed.readAll()==replacement);
+                observed.close();
+                auto* copy=page->findChild<QPushButton*>("WorkshopCopy");
+                if(!copy){finishWorkflow("Workshop copy control unavailable");return;}
+                choose(copy,command["recovered"].toString());
+                workflowCase("workshop-conflicting-draft-saved-as-copy",!save->isEnabled()&&spreadsheet->isEnabled());
+                dialog->close();
+                QTimer::singleShot(0,this,[this]{startupStep("idle");});return;
+            }
+            const auto out=command["export"].toString();
+            choose(spreadsheet,out);
+            QJsonObject details{{"row_count",rows->rowCount()},{"number",number->text()},{"revision",binder->text()},
+                {"evidence",evidence->text()},{"recorder",recorder->text()},{"date",date->text()},
+                {"actual",actual->toPlainText()},{"followup",followup->toPlainText()},
+                {"outcome",result->currentIndex()},{"exported",QFileInfo(out).size()>0}};
+            QTimer::singleShot(240,this,[this,dialog,capture=command["capture"].toString(),details]() mutable {
+                if(workflowFinished_)return;
+                if(dialog&&!capture.isEmpty())details["captured"]=dialog->grab().save(capture);
+                workflowArtifacts_["workshop_record"]=details;
+                if(dialog)dialog->close();
+                QTimer::singleShot(0,this,[this]{startupStep("idle");});
+            });
+            return;
+        }
+        else if(kind=="manufacturing_package"){
+            openMoldTooling();
+            QPointer<MoldToolingDialog> dialog=moldToolingDialog_;
+            auto* tabs=dialog?dialog->findChild<QTabWidget*>("MoldWorkflowPages"):nullptr;
+            auto* page=dialog?dialog->findChild<QWidget*>("StudioManufacturingPackagePage"):nullptr;
+            if(!tabs||!page){finishWorkflow("Manufacturing package page unavailable");return;}
+            tabs->setCurrentWidget(page);
+            auto* files=page->findChild<QTableWidget*>("ManufacturingFiles");
+            auto* revision=page->findChild<QLineEdit*>("ManufacturingRevision");
+            auto* attach=page->findChild<QPushButton*>("ManufacturingAttach");
+            auto* issue=page->findChild<QPushButton*>("ManufacturingIssue");
+            auto* open=page->findChild<QPushButton*>("ManufacturingOpen");
+            auto* check=page->findChild<QPushButton*>("ManufacturingCheck");
+            if(!files||!revision||!attach||!issue||!open||!check){
+                finishWorkflow("Manufacturing package controls unavailable");return;
+            }
+            const auto pick=[this](QPushButton* button,const QString& target){
+                if(!button->isEnabled()||target.isEmpty())return;
+                QTimer::singleShot(0,this,[target]{
+                    if(auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog())){
+                        picker->selectFile(target);
+                        QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+                    }
+                });
+                button->click();
+            };
+            const auto attachments=command["files"].toArray();
+            if(!attachments.isEmpty()){
+                workflowCase("manufacturing-missing-files-block-issue",!issue->isEnabled());
+                const auto release=command["revision"].toString();
+                revision->setText(release);
+                for(int row=1;row<files->rowCount()&&row<=attachments.size();++row){
+                    files->setCurrentCell(row,0);
+                    pick(attach,attachments.at(row-1).toString());
+                }
+                revision->setText(release+"-different");
+                workflowCase("manufacturing-workshop-revision-blocks-issue",!issue->isEnabled());
+                revision->setText(release);
+                const auto destination=command["destination"].toString();
+                pick(issue,destination);
+                const auto manifest=QDir(destination).filePath("FS26-"+release+"/fs26-manufacturing.json");
+                QFile recorded(manifest);
+                const auto bytes=recorded.open(QIODevice::ReadOnly)?recorded.readAll():QByteArray{};
+                recorded.close();
+                pick(issue,destination);
+                workflowCase("manufacturing-duplicate-preserves-package",
+                             !bytes.isEmpty()&&recorded.open(QIODevice::ReadOnly)&&recorded.readAll()==bytes);
+            }
+            const auto changedFile=command["changed_attachment"].toString();
+            QFile changedAttachment(changedFile);
+            qint64 originalSize=0;
+            if(!changedFile.isEmpty()){
+                const QByteArray alteration("\n# revision verification\n");
+                originalSize=QFileInfo(changedFile).size();
+                if(originalSize<=0||!changedAttachment.open(QIODevice::Append)||
+                   changedAttachment.write(alteration)!=alteration.size()){
+                    finishWorkflow("Cannot change temporary package attachment");return;
+                }
+                changedAttachment.close();
+            }
+            pick(open,command["manifest"].toString());
+            check->click();
+            QJsonArray states;
+            for(int row=0;row<files->rowCount();++row)states.append(files->item(row,2)->text());
+            if(!changedFile.isEmpty()&&!changedAttachment.resize(originalSize)){
+                finishWorkflow("Cannot restore temporary package attachment");return;
+            }
+            QJsonObject info{{"states",states},{"ready",issue->isEnabled()},{"revision",revision->text()}};
+            const auto capture=command["capture"].toString();
+            const auto key=command["observation"].toString();
+            QTimer::singleShot(240,this,[this,dialog,key,info,capture]() mutable {
+                if(workflowFinished_)return;
+                if(dialog&&!capture.isEmpty())info["captured"]=dialog->grab().save(capture);
+                workflowArtifacts_[key]=info;
+                if(dialog)dialog->close();
+                QTimer::singleShot(0,this,[this]{startupStep("idle");});
+            });
+            return;
+        }
+        else if(kind=="laminate_action"){
+            QList<QAction*> actions;
+            for(auto* candidate:findChildren<QAction*>())
+                if(candidate->property("operation")=="fiberglass_laminate")actions.append(candidate);
+            if(actions.size()!=1){
+                workflowCases_.append(QJsonObject{{"name","laminate_action_unavailable"},{"status","not_run"}});
+                finishWorkflow();return;
+            }
+            if(command["observe_unavailable"].toBool()){
+                workflowCase("laminate-disabled-without-model",!actions.first()->isEnabled());
+            }else{
+                actions.first()->trigger();
+                auto* dialog=laminateDialog_.data();
+                auto* grid=dialog?dialog->findChild<QTableWidget*>("LaminatePlies"):nullptr;
+                auto* quantities=dialog?dialog->findChild<QTableWidget*>("LaminateMaterials"):nullptr;
+                auto* waste=dialog?dialog->findChild<QDoubleSpinBox*>("LaminateWaste"):nullptr;
+                auto* apply=dialog?dialog->findChild<QPushButton*>("LaminateApply"):nullptr;
+                auto* add=dialog?dialog->findChild<QPushButton*>("LaminateAddPly"):nullptr;
+                auto* exportButton=dialog?dialog->findChild<QPushButton*>("LaminateExport"):nullptr;
+                if(!grid||!quantities||!waste||!apply||!add||!exportButton){finishWorkflow("Laminate controls unavailable");return;}
+                if(command.contains("plies")){
+                    add->click();
+                    if(grid->rowCount()!=1){finishWorkflow("Laminate Add did not create a row");return;}
+                    grid->item(0,2)->setData(Qt::EditRole,command["plies"].toInt());
+                    waste->setValue(command["waste"].toDouble());
+                }
+                if(command.contains("region")){
+                    const auto options=command["region"].toObject();
+                    add->click();
+                    const int index=grid->rowCount()-1;
+                    grid->item(index,2)->setData(Qt::EditRole,options["count"].toInt());
+                    auto* widget=dialog->findChild<QWidget*>("LaminateOutlineView");
+                    auto* outline=dynamic_cast<LaminateRegionView*>(widget);
+                    auto* side=dialog->findChild<QComboBox*>("LaminateRegionSide");
+                    auto* angle=dialog->findChild<QDoubleSpinBox*>("LaminateRegionAngle");
+                    auto* use=dialog->findChild<QPushButton*>("LaminateUseRegion");
+                    auto* edit=dialog->findChild<QPushButton*>("LaminateEditRegion");
+                    if(!outline||!side||!angle||!use||!edit){finishWorkflow("Laminate region controls unavailable");return;}
+                    edit->click();
+                    dialog->layout()->activate();
+                    side->setCurrentIndex(side->findData(options["side"].toString()));
+                    angle->setValue(options["angle"].toDouble());
+                    for(auto point:options["outline"].toArray()){
+                        const auto data=point.toArray();
+                        // Test the same committed coordinates even when an intermediate point is dragged.
+                        const double startY=data[1].toDouble()+(options["drag_first"].toBool()&&outline->outline().isEmpty()?.05:0);
+                        const auto pos=outline->projectedPoint({data[0].toDouble(),startY});
+                        QMouseEvent click(QEvent::MouseButtonPress,pos,outline->mapToGlobal(pos.toPoint()),
+                                          Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+                        QApplication::sendEvent(outline,&click);
+                        if(startY!=data[1].toDouble()){
+                            QApplication::sendEvent(outline,&click);
+                            const auto target=outline->projectedPoint({data[0].toDouble(),data[1].toDouble()});
+                            QMouseEvent drag(QEvent::MouseMove,target,outline->mapToGlobal(target.toPoint()),
+                                             Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+                            QApplication::sendEvent(outline,&drag);
+                            QMouseEvent release(QEvent::MouseButtonRelease,target,outline->mapToGlobal(target.toPoint()),
+                                                Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+                            QApplication::sendEvent(outline,&release);
+                        }
+                    }
+                    if(!use->isEnabled()){finishWorkflow("Laminate outline button disabled");return;}
+                    use->click();
+                    workflowCase("laminate-region-applied",grid->item(index,grid->columnCount()-1)->data(Qt::UserRole+1).toJsonObject().contains("outline"));
+                }
+                QJsonArray allValues;
+                for(int row=0;row<quantities->rowCount();++row){
+                    QJsonArray values;
+                    for(int col=2;col<quantities->columnCount();++col)
+                        values.append(QJsonValue::fromVariant(quantities->item(row,col)->data(Qt::UserRole+40)));
+                    allValues.append(values);
+                }
+                QJsonArray values;
+                if(quantities->rowCount())for(int i=2;i<quantities->columnCount();++i){
+                    const auto* item=quantities->item(0,i);
+                    values.append(QJsonValue::fromVariant(item->data(Qt::UserRole+40)));
+                }
+                auto observations=workflowArtifacts_["laminate"].toArray();
+                observations.append(QJsonObject{{"rows",grid->rowCount()},{"values",values},
+                    {"non_modal",dialog->windowModality()==Qt::NonModal},{"export_enabled",exportButton->isEnabled()},
+                    {"waste",waste->value()},{"all_values",allValues}});
+                workflowArtifacts_["laminate"]=observations;
+                if(command.contains("plies")||command.contains("region")){
+                    if(!apply->isEnabled()){finishWorkflow("Laminate Apply disabled");return;}
+                    apply->click();
+                }
+                if(command.contains("export")||command.contains("drawing")){
+                    const bool drawing=command.contains("drawing");
+                    if(drawing)exportButton=dialog->findChild<QPushButton*>("LaminateExportDrawings");
+                    if(!exportButton||!exportButton->isEnabled()){finishWorkflow("Laminate Export disabled");return;}
+                    const auto path=command[drawing?"drawing":"export"].toString();
+                    QTimer::singleShot(0,this,[this,path]{
+                        auto* picker=qobject_cast<QFileDialog*>(frontStudioDialog());
+                        if(!picker){finishWorkflow("Laminate file picker did not open");return;}
+                        picker->selectFile(path);QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection);
+                    });
+                    exportButton->click();
+                    workflowCase(drawing?"laminate-drawing-file":"laminate-export-file",QFileInfo(path).size()>0);
+                }
+                if(command["close"].toBool())dialog->close();
+            }
+        }
         else if(kind=="project_action"){
             QList<QAction*> actions;for(auto* action:findChildren<QAction*>())if(action->property("document_operation")=="project_settings")actions.append(action);
             if(actions.size()!=1||!actions[0]->isEnabled()){
@@ -3326,14 +4041,21 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                 const auto path=workflowOutput_+"/recent-models.png";
                 if(thumbnail&&recentWindow_->grab().save(path))workflowArtifacts_["recent_gallery_image"]=path;
                 auto* tree=recentWindow_->findChild<QTreeWidget*>("RecentModelDirectories");
+                gallery["card_has_format_icon"]=!qvariant_cast<QIcon>(target->data(Qt::UserRole+3)).isNull();
+                QJsonArray cards;
+                for(int i=0;i<list->count();++i){
+                    const auto* item=list->item(i);
+                    cards.append(QJsonObject{{"path",item->data(Qt::UserRole).toString()},{"title",item->text()},
+                        {"has_format_icon",!qvariant_cast<QIcon>(item->data(Qt::UserRole+3)).isNull()}});
+                }
+                gallery["cards"]=cards;
                 if(tree&&!galleryLanguages.isEmpty()){
                     const auto originalLanguage=uiLanguage();
                     QJsonObject captions;
                     for(const auto& language:galleryLanguages){
                         const auto id=language.toString();
                         if(setUiLanguage(id).isEmpty()){
-                            captions[id]=QJsonObject{{"all",tree->topLevelItem(0)->text(0)},
-                                {"directory",tree->accessibleName()},{"file",target->text()}};
+                            captions[id]=QJsonObject{{"directory",tree->accessibleName()},{"file",target->text()}};
                         }
                     }
                     setUiLanguage(originalLanguage);
@@ -3351,7 +4073,10 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         }
                         return paths;
                     };
-                    auto* initialFolder=tree->currentItem();
+                    QJsonArray roots;
+                    for(int i=0;i<tree->topLevelItemCount();++i)roots.append(directoryPath(tree->topLevelItem(i)));
+                    gallery["directory_roots"]=roots;
+                    gallery["default_directory_selected"]=!tree->selectedItems().isEmpty();
                     gallery["default_files"]=visibleFiles();
                     QJsonArray filters;
                     for(const auto& request:directoryFilters){
@@ -3373,9 +4098,27 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         }
                         filters.append(filter);
                     }
-                    tree->setCurrentItem(initialFolder);
                     gallery["directory_filters"]=filters;
-                    gallery["restored_files"]=visibleFiles();
+                    const auto press=[tree](QPoint point,Qt::KeyboardModifiers modifiers){
+                        auto* viewport=tree->viewport();
+                        const auto global=viewport->mapToGlobal(point);
+                        QMouseEvent down(QEvent::MouseButtonPress,point,global,Qt::LeftButton,Qt::LeftButton,modifiers);
+                        QApplication::sendEvent(viewport,&down);
+                        QMouseEvent up(QEvent::MouseButtonRelease,point,global,Qt::LeftButton,Qt::NoButton,modifiers);
+                        QApplication::sendEvent(viewport,&up);
+                    };
+                    const auto blank=tree->viewport()->rect().bottomLeft()+QPoint(8,-4);
+                    if(!tree->itemAt(blank)){
+                        press(blank,Qt::NoModifier);
+                        gallery["restored_files"]=visibleFiles();
+                    }
+                    if(tree->topLevelItemCount()>0){
+                        auto* root=tree->topLevelItem(0);
+                        tree->setCurrentItem(root);
+                        tree->scrollToItem(root);
+                        press(tree->visualItemRect(root).center(),Qt::ControlModifier);
+                        gallery["ctrl_restored_files"]=visibleFiles();
+                    }
                 }
                 setProperty("recent_gallery",gallery);
                 list->setCurrentItem(target);

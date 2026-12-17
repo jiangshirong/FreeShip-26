@@ -5,6 +5,10 @@
 #include <QEventLoop>
 #include <QTimer>
 
+inline PdfScaleInputs* pdfScaleControls(QDialog* dialog) {
+    return dynamic_cast<PdfScaleInputs*>(dialog->findChild<QWidget*>("PdfScale"));
+}
+
 inline void waitForPdfPreview(int ms) {
     QEventLoop turn;
     QTimer::singleShot(ms,&turn,&QEventLoop::quit);

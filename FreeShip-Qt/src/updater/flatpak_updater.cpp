@@ -42,7 +42,9 @@ static QJsonObject fetch(const QJsonObject &installed){
     const auto branch=installed["branch"].toString();
     if(installed["app"]!=appId||installed["arch"]!="x86_64"||(branch!="stable" && branch!="update-test")||!isCommit(installed["commit"].toString()))return {};
     QNetworkAccessManager manager;
-    QNetworkRequest request(QUrl("https://updates.freeship26.work/freeship/flatpak/"+branch+"/x86_64/latest.json"));
+    // The original stable index is reserved for the one-time signing key migration.
+    const auto index=branch=="stable"?QStringLiteral("latest-v2.json"):QStringLiteral("latest.json");
+    QNetworkRequest request(QUrl("https://updates.freeship26.work/freeship/flatpak/"+branch+"/x86_64/"+index));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
     auto *reply=manager.get(request);reply->setReadBufferSize(65537);
     QEventLoop loop;QTimer timer;timer.setSingleShot(true);

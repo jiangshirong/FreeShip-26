@@ -174,8 +174,8 @@ QString exportLinesPdf(QWidget* parent,const Scene& scene,bool imperial,bool fil
     auto pageLayout=[&]{return QPageLayout(QPageSize(QPageSize::PageSizeId(paper.currentData().toInt())),
                                            QPageLayout::Landscape,QMarginsF(),QPageLayout::Point);};
     const auto pageFit=[&]{return sheet().fit(pageLayout().fullRect(QPageLayout::Point).size());};
-    const auto factor=[&]{return options.fit.isChecked()?pageFit():pointsPerUnit*scale.numerator.value()/scale.denominator.value();};
-    const auto caption=[&]{return options.fit.isChecked()?QString(uiText("适合单页")):
+    const auto factor=[&]{return scale.fitsSinglePage()?pageFit():pointsPerUnit*scale.numerator.value()/scale.denominator.value();};
+    const auto caption=[&]{return scale.fitsSinglePage()?QString(uiText("适合单页")):
         QStringLiteral("%1 : %2").arg(scale.numerator.value(),0,'g',15).arg(scale.denominator.value(),0,'g',15);};
     const auto defaultDenominator=[&]{
         const double fit=pageFit();
@@ -205,10 +205,10 @@ QString exportLinesPdf(QWidget* parent,const Scene& scene,bool imperial,bool fil
         options.setPageCount(valid?total:0);
         pages.setText(valid?options.locale().toString(total):QStringLiteral("—"));
         if(!valid){options.preview.clearPage();return;}
-        scale.showFitRatio(options.fit.isChecked(),pointsPerUnit/drawingScale);
+        scale.showFitRatio(pointsPerUnit/drawingScale);
         const auto title=content.currentIndex()==1?QString(uiText("艏艉横剖图")):QString(uiText("型线图"));
         const auto text=title+QStringLiteral("    ")+caption();
-        const auto index=options.pageNumber.value()-1;
+        const auto index=options.previewPage();
         options.preview.showPage(size,drawingScale,content.currentIndex(),[&,text,mm,index](QPainter& p,QSizeF page,double k){
             sheet().paint(p,drawing(),page,mm,k,fill,text,index);
         });
@@ -228,13 +228,13 @@ QString exportLinesPdf(QWidget* parent,const Scene& scene,bool imperial,bool fil
         const bool usingDefault=scale.numerator.value()==1&&scale.denominator.value()==suggestedDenominator;
         suggestedDenominator=defaultDenominator();
         if(usingDefault)scale.denominator.setValue(suggestedDenominator);
-        options.pageNumber.setValue(1);
+        options.pageList.setCurrentCell(0,0);
         validate();
     });
     QObject::connect(&scale.numerator,&QDoubleSpinBox::valueChanged,&options,validate);
     QObject::connect(&scale.denominator,&QDoubleSpinBox::valueChanged,&options,validate);
-    QObject::connect(&options.fit,&QCheckBox::toggled,&options,validate);
-    QObject::connect(&options.pageNumber,&QSpinBox::valueChanged,&options,validate);
+    scale.onFitChanged=validate;
+    QObject::connect(&options.pageList,&QTableWidget::currentCellChanged,&options,validate);
     validate();
     if(runStudioDialog(options)!=QDialog::Accepted)return {};
     auto path=studioSaveFile(parent,options.windowTitle(),suggestedPath,"PDF (*.pdf)");

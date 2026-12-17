@@ -26,6 +26,7 @@ public:
     void showFailure(const QString& error,bool finished=true);
     QJsonObject savedInputs()const;
     void refreshState();
+    void syncArrangement(const QJsonObject& arrangement);
     void refreshLengthUnit();
     void showProgress(const QJsonObject& progress);
     std::function<void()> onBackground;
@@ -35,6 +36,9 @@ protected:
 private:
     CalculationLayers* layerChoice_=nullptr;
     QJsonObject loadingBook_;loadingEditor::Workspace* loadingEditor_=nullptr;QTableWidget* comparison_=nullptr;
+    QTableWidget* impact_=nullptr;
+    bool pendingImpact_=false,resultImpact_=false;
+    bool pendingBaseline_=false,resultBaseline_=false;
     bool useLoadingBook_=false;
     QMap<QString,QWidget*> loadingFields_;
     QMap<QString,QLabel*> loadingFieldLabels_;

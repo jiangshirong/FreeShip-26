@@ -444,7 +444,11 @@ QJsonObject developPlates(const Fbm &source,const QJsonObject &bindings,const QJ
         const auto base=layer.name.empty() ? bindings["layer_name_prefix"].toString()+" "+QString::number(layer.layerId)
             :decodeFbmText(QByteArray::fromStdString(layer.name),style.encoding);
         for(Index i=0;i<groups.size();++i) {
-            Patch patch(mesh,groups[i],meshEdges,job);patch.unroll(layer.symmetric,job);
+            Patch patch(mesh,groups[i],meshEdges,job);
+            if(!patch.edges.empty()&&std::all_of(patch.edges.begin(),patch.edges.end(),
+                    [](const Edge& edge){return edge.faces.size()==2;}))
+                bad("所选图层形成封闭曲面，没有可展开的板片边界。请先沿接缝划分板片。");
+            patch.unroll(layer.symmetric,job);
             const int partNumber=groups.size()==1?0:int(i+1);
             const auto name=base+(partNumber?" "+style.part.toLower()+" "+QString::number(partNumber):QString());
             QJsonObject nameFields{{"layer",base},{"part",partNumber},

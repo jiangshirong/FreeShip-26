@@ -1,6 +1,6 @@
 """Assemble a native runtime from a verified development package, without rebuilding.
 
-No compiler, solver, user preference, test binary or Pascal executable is copied.
+No compiler, OpenFOAM installation, user preference, test binary or Pascal executable is copied.
 The optional local solver setting contains only a reference to separately installed
 tools. Existing destinations are never overwritten. Source/license archives stay.
 """
@@ -66,11 +66,15 @@ def verify(source):
 def select(name,local_solvers):
     parts=PurePosixPath(name).parts
     # Resource folders and provenance must not smuggle extra runnable programs.
-    if name.lower().endswith(('.exe','.bat','.cmd','.ps1')) and name not in PROGRAMS|OPTIONAL_PROGRAMS:return False
+    if name.lower().endswith(('.exe','.bat','.cmd','.ps1')) and name not in PROGRAMS|OPTIONAL_PROGRAMS|{'openfoam/fs26BlockMesh.exe'}:return False
     if len(parts)==1:return name in PROGRAMS|OPTIONAL_PROGRAMS|TEXT_FILES or name.endswith('.dll') or (local_solvers and name=='calculation-tools.json')
     if parts[0] in PLUGINS:return name.endswith('.dll')
     if parts[0]=='languages':
         return len(parts)==2 and parts[1].endswith('.json') and parts[1][:-5] in SUPPORTED_LANGUAGES
+    if parts[0]=='openfoam':
+        return len(parts)==2 and parts[1] in ('fs26PropellerReaction.dll','fs26PropellerReaction.C',
+                                              'build_reaction.py','COPYING','README.md','fs26BlockMesh.exe',
+                                              'background_preview.inc','build_block_mesh.py')
     if parts[0] in ('docs','third_party','licenses'):return True
     if parts[0]=='bridge':
         if len(parts)==2:return parts[1] in PROVENANCE

@@ -776,7 +776,9 @@ Fbm Fbm::readModel(const QByteArray &bytes,const QString& encoding) {
 }
 QByteArray Fbm::toText(const QString& encoding) const {
     if(inspection_["opaque_tail_bytes"].toInteger())badNet("cannot convert unknown extensions to FTM");
-    if(!calculationParameters()["calculators"].toObject().isEmpty()||!calculationParameters()["principal_dimensions"].toObject().isEmpty())badNet("FTM cannot preserve project and calculation parameters; save as FBM");
+    const auto parameters=calculationParameters();
+    if(!parameters["calculators"].toObject().isEmpty()||!parameters["principal_dimensions"].toObject().isEmpty()||
+       !parameters["arrangement"].toObject().isEmpty()||!parameters["laminate"].toObject().isEmpty())badNet("FTM cannot preserve project and calculation parameters; save as FBM");
     if(calculationParameters().contains(GroupFixes::key))badNet("FTM cannot preserve point group pins; save as FBM");
     return FtmCodec(bytes_,false,inspection_,encoding).convert();
 }

@@ -7,6 +7,8 @@
 #include "preview_image.h"
 #include "geometry_input.h"
 #include "core/principal_dimensions.h"
+#include "core/laminate.h"
+#include "core/arrangement.h"
 #include <QJsonArray>
 #include <QSet>
 #include <QtEndian>
@@ -148,12 +150,16 @@ struct Plan {
     bool previewEnabled=false,previewChanged=false,alignToBaseline=false;
     QByteArray visibility;std::map<QString,bool> hydro;
     bool visibilityChanged=false;
-    QJsonObject principalDimensions;
+    QJsonObject principalDimensions, laminate, arrangement;
+    bool arrangementChanged=false;
+    bool laminateChanged=false;
     Plan(const Fbm &source,const QJsonObject &bindings,const QJsonObject &request)
         : before(source,bindings),after(before),precision(source.precision()),minimum(source.version()) {
         if (!nativeProjectCommand(request) || !request["changes"].isObject()) bad("Invalid native project request");
         const auto changes=request["changes"].toObject();const auto encoding=bindings["fbm_encoding"].toString();
-        principalDimensions=source.calculationParameters()["principal_dimensions"].toObject();
+        const auto parameters=source.calculationParameters();
+        principalDimensions=parameters["principal_dimensions"].toObject();
+        laminate=parameters["laminate"].toObject();
         previewEnabled=source.inspect()["preview"].toObject()["enabled"].toBool();
         visibility=source.blockBytes("visibility");
         for(size_t i=0;i<HydroFields.size();++i)hydro[HydroFields[i]]=source.version()<17||visibility.at(24+i)!=0;
@@ -164,6 +170,18 @@ struct Plan {
             if (before.texts.count(key)) {
                 if (!value.isString()) bad("Invalid project text");
                 encoded[key]=encodeFbmText(value.toString(),encoding);
+            } else if(key=="arrangement") {
+                arrangement=fs::arr::validate(value);
+                arrangementChanged=arrangement!=parameters["arrangement"].toObject();
+                const auto refs=fs::arr::references(arrangement);
+                if(!refs.isEmpty()){
+                    QHash<int,int> counts;
+                    const auto geometry=documentGeometry(source);
+                    for(const auto& l:geometry.layers)++counts[l.layerId];
+                    for(int n:refs)if(counts.value(n)!=1)bad("Missing or duplicate FBM layer number");
+                }
+            } else if(key=="laminate") {
+                laminate=fs::validateLaminate(value);
             } else if(key=="principal_dimensions") {
                 principalDimensions=fs::validatePrincipalDimensions(value);
             } else if (key=="units") {
@@ -178,7 +196,9 @@ struct Plan {
             } else bad("Unsupported project field");
         }
         if (changes.contains("units")) after.units.value=changes["units"]=="imperial"?1:0;
-        unitsChanged=after.units.value!=before.units.value;changed=unitsChanged||principalDimensions!=source.calculationParameters()["principal_dimensions"].toObject();
+        unitsChanged=after.units.value!=before.units.value;
+        laminateChanged=laminate!=parameters["laminate"].toObject();
+        changed=arrangementChanged||unitsChanged||laminateChanged||principalDimensions!=parameters["principal_dimensions"].toObject();
         alignToBaseline=changes["align_to_baseline"].toBool();
         if(alignToBaseline && native_geometry::hydrostaticKeel(documentGeometry(source))!=0) {
             // Reject the entire transaction, including other settings. Never
@@ -372,8 +392,14 @@ TopologyEdit editProject(const Fbm &source,const QJsonObject &bindings,const QJs
     if(plan.visibilityChanged)replacements["visibility"]=plan.visibility;
     if (plan.precisionChanged) { auto header=source.blockBytes("header");header.replace(header.size()-4,4,i32(plan.precision));replacements["header"]=header; }
     candidate=candidate.withBlocks(replacements);
-    if(plan.principalDimensions!=source.calculationParameters()["principal_dimensions"].toObject()){
+    if(plan.arrangementChanged||plan.laminateChanged||plan.principalDimensions!=source.calculationParameters()["principal_dimensions"].toObject()){
         auto extension=candidate.calculationParameters();
+        if(plan.arrangementChanged){
+            if(plan.arrangement.isEmpty())extension.remove("arrangement");
+            else extension["arrangement"]=plan.arrangement;
+        }
+        if(plan.laminate.isEmpty())extension.remove("laminate");
+        else extension["laminate"]=plan.laminate;
         if(plan.principalDimensions.isEmpty())extension.remove("principal_dimensions");
         else extension["principal_dimensions"]=plan.principalDimensions;
         candidate=candidate.withCalculationParameters(extension);

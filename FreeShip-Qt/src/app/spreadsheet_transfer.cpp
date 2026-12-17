@@ -5,6 +5,7 @@
 #include "preferences_store.h"
 #include "ui_language.h"
 #include <QApplication>
+#include <QAbstractButton>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QDataStream>
@@ -195,6 +196,25 @@ public:
 PasteHandler* pasteFor(const QTableView& table){
     return static_cast<PasteHandler*>(table.findChild<QObject*>(QStringLiteral("SpreadsheetPaste"),Qt::FindDirectChildrenOnly));
 }
+// A click on a label or on empty space need not move Qt keyboard focus.
+// Clear the highlight without changing the current row or committing an editor.
+void leaveTables(QWidget* target,QTableView* keep){
+    auto* window=target->window();
+    if(window->windowType()==Qt::Popup||qobject_cast<QMenu*>(window))return;
+    for(auto* w=target;w;w=w->parentWidget()){
+        if(qobject_cast<QAbstractButton*>(w)||qobject_cast<QScrollBar*>(w))return;
+        if(w==window)break;
+    }
+    QList<QPointer<QTableView>> previous;
+    for(auto* view:window->findChildren<QTableView*>()){
+        if(view==keep||view->property("studio_persistent_choice").toBool()||view->window()!=window||!view->isVisible()||view->isAncestorOf(target))continue;
+        if(view->selectionModel()&&view->selectionModel()->hasSelection()&&
+           (!keep||view->selectionModel()!=keep->selectionModel()))previous.append(view);
+    }
+    tableSelection().reset(keep);
+    for(const auto& view:previous)if(view)view->clearSelection();
+}
+
 class TableClipboard final:public QObject {
 public:
     using QObject::QObject;
@@ -216,13 +236,14 @@ public:
             table=qobject_cast<QTableView*>(parent);
         if(type==QEvent::FocusIn){
             const auto reason=static_cast<QFocusEvent*>(event)->reason();
-            if(reason==Qt::TabFocusReason||reason==Qt::BacktabFocusReason)selection.reset(table);
+            if(reason==Qt::TabFocusReason||reason==Qt::BacktabFocusReason)leaveTables(widget,table);
             return false;
         }
         if(type==QEvent::MouseButtonPress){
             const auto button=static_cast<QMouseEvent*>(event)->button();
-            if(button!=Qt::RightButton&&!qobject_cast<QScrollBar*>(widget)&&!qobject_cast<QMenu*>(widget->window()))
-                selection.reset(table);
+            // Ignore events propagated from a child to a containing panel.
+            if(button!=Qt::RightButton&&!widget->childAt(static_cast<QMouseEvent*>(event)->position().toPoint()))
+                leaveTables(widget,table);
         }
         const bool tableFocus=table&&(widget==table||widget==table->viewport());
         if(type==QEvent::KeyPress){

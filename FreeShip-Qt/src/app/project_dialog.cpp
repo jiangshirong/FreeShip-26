@@ -41,7 +41,7 @@ QJsonObject projectValues(const fs::ModelSnapshot& snapshot){
         {"appendage_coefficient",snapshot.appendageCoefficient},{"split_section_location",snapshot.splitSectionLocation},
         {"use_default_split_section_location",snapshot.useDefaultSplitSectionLocation},{"simplify_intersections",snapshot.simplifyIntersections},
         {"precision",snapshot.precision},
-        {"coefficient_basis",snapshot.coefficientBasis},{"underwater_color_alpha",snapshot.underwaterColorAlpha}};
+        {"coefficient_basis",snapshot.coefficientBasis},{"arrangement",snapshot.arrangement}};
     values["principal_dimensions"]=snapshot.principalDimensions;
     values["has_perpendiculars"]=snapshot.principalDimensions.contains("aft_perpendicular_m");
     values["has_moulded_depth"]=snapshot.principalDimensions.contains("moulded_depth_m");
@@ -87,7 +87,8 @@ struct ProjectDialog::State {
     StudioSlidingChoice* precision = nullptr;
     QCheckBox* defaultSplit = nullptr;
     QCheckBox *perpendiculars = nullptr, *depth = nullptr;
-    QSpinBox* underwaterOpacity = nullptr;
+    QDoubleSpinBox* minimumGap = nullptr;
+    double minimumGapMm=0.;
     StudioMessage* error = nullptr;
     QTabWidget* tabs = nullptr;
     QTimer* apply = nullptr;
@@ -217,14 +218,19 @@ ProjectDialog::ProjectDialog(const fs::ModelSnapshot& snapshot, QWidget* parent)
     auto* alignBaseline=new QPushButton(studioIcon("Move"),uiText("将船底移至基线（Z = 0）"));
     alignBaseline->setAutoDefault(false);
     alignBaseline->setToolTip(uiText("整体平移船体、参考曲线和剖面，吃水保持不变。含锁定点或约束点时须先解除限制。"));
-    bind("align_to_baseline",alignBaseline);dimensions->addRow(alignBaseline);
+    bind("align_to_baseline",alignBaseline);auto* actions=new QHBoxLayout;
+    actions->addWidget(alignBaseline);actions->addStretch();
+    dimensions->addRow(actions);
     connect(alignBaseline,&QPushButton::clicked,this,[this]{applyChanges(true);});
     addCheck(general, "simplify_intersections", uiText("简化交线"));
-    s.underwaterOpacity=new QSpinBox;
-    s.underwaterOpacity->setRange(0,100);s.underwaterOpacity->setSuffix(" %");
-    s.underwaterOpacity->setValue(snapshot.underwaterColorAlpha*100/255);
-    s.underwaterOpacity->setToolTip(uiText("0% 使用图层颜色，100% 使用水下颜色。船体透明度由图层设置控制。"));
-    bind("underwater_opacity_percent",s.underwaterOpacity);general->addRow(uiText("水下不透明度"),s.underwaterOpacity);
+    s.minimumGap=new QDoubleSpinBox;
+    s.minimumGap->setDecimals(3);
+    s.minimumGapMm=snapshot.arrangement["minimum_gap_mm"].toDouble();
+    connect(s.minimumGap,&QDoubleSpinBox::valueChanged,this,[this](double shown){
+        auto& s=*state_;
+        if(!s.loading)s.minimumGapMm=shown*s.minimumGap->property("mmPerUnit").toDouble();
+    });
+    bind("minimum_gap_mm",s.minimumGap);general->addRow(uiText("全船最小间距"),s.minimumGap);
     connect(s.unitBox, &QComboBox::currentIndexChanged, this, [this] { switchUnits(state_->unitBox->currentData().toString()); });
     connect(s.defaultSplit, &QCheckBox::toggled, this, &ProjectDialog::updateSplitState);
     s.error = new StudioMessage(StudioMessageRole::Warning);s.error->setObjectName("ProjectWarning");layout->addWidget(s.error);
@@ -248,7 +254,7 @@ ProjectDialog::ProjectDialog(const fs::ModelSnapshot& snapshot, QWidget* parent)
             text->installEventFilter(this);
         }
     }
-    s.underwaterOpacity->setKeyboardTracking(false);
+    s.minimumGap->setKeyboardTracking(false);
     s.loading = false;
     switchUnits(s.unitBox->currentData().toString());
 }
@@ -308,7 +314,7 @@ void ProjectDialog::refreshSnapshot(const fs::ModelSnapshot& snapshot){
     {const QSignalBlocker block(s.unitBox);s.unitBox->setCurrentIndex(s.unitBox->findData(modelingUnitChoice(s.units)));}
     s.precision->setCurrentIndex(snapshot.precision);
     {const QSignalBlocker block(s.coefficientBasis);s.coefficientBasis->setCurrentIndex(snapshot.coefficientBasis);}
-    s.underwaterOpacity->setValue(snapshot.underwaterColorAlpha*100/255);
+    s.minimumGapMm=snapshot.arrangement["minimum_gap_mm"].toDouble();
     s.splitWasDefault=snapshot.useDefaultSplitSectionLocation;s.manualSplitInitialized=!s.splitWasDefault;s.error->hide();
     s.loading=false;switchUnits(s.unitBox->currentData().toString());
 }
@@ -331,6 +337,15 @@ void ProjectDialog::switchUnits(const QString& choice) {
     s.loading = true;
     s.units = units;
     s.displayUnit = displayUnit;
+    {
+        const QSignalBlocker block(s.minimumGap);
+        const double mmPerUnit=units=="imperial"?304.8:1000./displayUnit.scale;
+        s.minimumGap->setProperty("mmPerUnit",mmPerUnit);
+        s.minimumGap->setSuffix(displayUnit.suffix());
+        s.minimumGap->setRange(0,1.e7/mmPerUnit);
+        s.minimumGap->setSingleStep(5./mmPerUnit);
+        s.minimumGap->setValue(s.minimumGapMm/mmPerUnit);
+    }
     for (auto it = s.numbers.begin(); it != s.numbers.end(); ++it) {
         auto& n = it.value();
         double value = n.edited ? n.metricDraft * factor(n.quantity, units) :
@@ -431,10 +446,16 @@ QJsonObject ProjectDialog::changes() const {
     }
     if (s.precision->currentIndex() != s.original["precision"].toInt()) result.insert("precision", s.precision->currentIndex());
     if(s.coefficientBasis->currentIndex()!=s.original["coefficient_basis"].toInt())result["coefficient_basis"]=s.coefficientBasis->currentIndex();
-    // Display uses integer percentages, but an untouched value must retain all
-    // eight bits of the FBM value (e.g. 234 must not become 232).
-    if(s.underwaterOpacity->value()!=s.original["underwater_color_alpha"].toInt()*100/255)
-        result["underwater_color_alpha"]=s.underwaterOpacity->value()*255/100;
+    auto arrangement=s.original["arrangement"].toObject();
+    const double gap=s.minimumGapMm;
+    if(gap!=arrangement["minimum_gap_mm"].toDouble()){
+        if(gap>0){arrangement["version"]=1;arrangement["minimum_gap_mm"]=gap;}
+        else{
+            arrangement.remove("minimum_gap_mm");
+            if(arrangement.size()==1&&arrangement.contains("version"))arrangement={};
+        }
+        result["arrangement"]=arrangement;
+    }
     const auto principal=principalDimensions();if(principal!=s.original["principal_dimensions"].toObject())result["principal_dimensions"]=principal;
     return result;
 }
@@ -467,7 +488,7 @@ void ProjectDialog::applyChanges(bool alignBaseline){
     s.apply->stop();
     if(!onApply||!s.editingEnabled)return;
     for(auto& number:s.numbers)number.widget->interpretText();
-    s.underwaterOpacity->interpretText();
+    s.minimumGap->interpretText();
     s.apply->stop();
     const auto error=validationError();
     s.error->setMessage(error,StudioMessageRole::Warning);

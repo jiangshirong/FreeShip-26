@@ -19,4 +19,9 @@ inline QPointF zoomedViewportOffset(QPointF offset,QPointF anchor,double ratio){
 inline double orbitRadiansPerPixel(double fittedScale,double scale){
     return .008*std::min(1.,fittedScale/scale);
 }
+inline double modelOrbitRadiansPerPixel(double fittedScale,double scale){
+    // Each 16x magnification halves the response. Keep close-ups navigable.
+    const double ratio=std::clamp(fittedScale/scale,1./256.,1.);
+    return .008*std::sqrt(std::sqrt(ratio));
+}
 }

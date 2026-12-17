@@ -23,6 +23,7 @@ struct Layer {
     double thickness=0,materialDensity=0;
     int alphaBlend=255;
     std::optional<int> defaultNameNumber;
+    std::optional<int> fileLayerNumber;
 };
 struct HullTriangle {EntityId layer=0;std::array<Vec3,3> vertices;};
 struct SurfaceCrease {
@@ -78,7 +79,7 @@ public:
     quint64 revision=0;
     Vec3 minimum,maximum;
     double length=0,beam=0,draft=0,waterlineZ=0;
-    QJsonObject principalDimensions;
+    QJsonObject principalDimensions, laminate, arrangement;
     double waterDensity=1.025,appendageCoefficient=1;
     QString textEncoding="cp1252";
     double splitSectionLocation=0;
@@ -126,6 +127,8 @@ public:
     static ModelSnapshot fromBytes(const QByteArray& data,const SnapshotSurface* alreadyDecoded=nullptr);
     QByteArray displayCache(const QByteArray& canonicalModel) const;
     static ModelSnapshot fromDisplayCache(const QByteArray& data,const QString& document);
+    void loadOpeningMesh(const QByteArray& bytes);
+    void loadHydroAnnotations(const QJsonObject& data);
     bool isCachedPreview() const {return cachedPreview_;}
     void inheritPreviewDrawing(const ModelSnapshot& preview) {
         if(documentId==preview.documentId&&revision==preview.revision&&sourceDigest_==preview.sourceDigest_)drawingIdentity_=preview.drawingIdentity_;

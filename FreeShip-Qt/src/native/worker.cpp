@@ -1,5 +1,6 @@
 // FreeShip_26 isolated native lines-plan worker. GPL-2.0-or-later.
 #include "scene_builder.h"
+#include "core/opening_mesh.h"
 #include "core/platform_process.h"
 #include <QGuiApplication>
 #include <QFile>
@@ -21,6 +22,39 @@
 #endif
 
 namespace {
+QByteArray openingMesh(const fs::native_geometry::DocumentInput& input,
+                       const fs::native_geometry::SubdivisionLevel& mesh) {
+    using namespace fs::opening_mesh;
+    if(mesh.points.size()>maxItems||mesh.edges.size()>maxItems)return {};
+    std::size_t triangles=0,creases=0,creaseLayers=0;
+    for(const auto& face:mesh.faces)triangles+=face.points.size()-2;
+    for(const auto& edge:mesh.edges)if(!edge.faces.empty()&&(edge.crease||edge.faces.size()==1)){
+        ++creases;
+        creaseLayers+=edge.faces.size();
+    }
+    if(!triangles||triangles>maxItems||20+12*mesh.points.size()+16*triangles+12*creases+4*creaseLayers>maxBytes)
+        return {};
+    QByteArray bytes;
+    QDataStream stream(&bytes,QIODevice::WriteOnly);
+    configure(stream);
+    stream<<magic<<version<<quint32(mesh.points.size())<<quint32(triangles)<<quint32(creases);
+    for(const auto& p:mesh.points)stream<<p.position.x<<p.position.y<<p.position.z;
+    for(const auto& face:mesh.faces){
+        const auto layer=quint32(input.layerIds.at(face.layer));
+        for(std::size_t i=2;i<face.points.size();++i)
+            stream<<layer<<quint32(face.points[0])<<quint32(face.points[i-1])<<quint32(face.points[i]);
+    }
+    std::vector<quint32> layers;
+    for(const auto& edge:mesh.edges)if(!edge.faces.empty()&&(edge.crease||edge.faces.size()==1)){
+        layers.clear();
+        for(auto face:edge.faces)layers.push_back(quint32(input.layerIds.at(mesh.faces.at(face).layer)));
+        std::sort(layers.begin(),layers.end());
+        layers.erase(std::unique(layers.begin(),layers.end()),layers.end());
+        stream<<quint32(edge.points[0])<<quint32(edge.points[1])<<quint32(layers.size());
+        for(auto layer:layers)stream<<layer;
+    }
+    return stream.status()==QDataStream::Ok?bytes:QByteArray{};
+}
 QByteArray read(const QString &path, qint64 limit = 256 * 1024 * 1024) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly) || f.size() > limit)
@@ -186,8 +220,19 @@ int main(int argc, char **argv) {
             }
         }
         if (!hit) {
+            fs::native_geometry::OpeningMeshReady openingReady;
+            if(firstFrame&&input.surfaceDisplay)openingReady=[&](const auto& mesh){
+                try {
+                    const auto bytes=openingMesh(input,mesh);
+                    if(bytes.isEmpty())return;
+                    write(output.filePath("opening-mesh.bin"),bytes);
+                    write(output.filePath("opening-ready.json"),QJsonDocument(QJsonObject{
+                        {"status","pass"},{"engine","cpp-native"},{"document_id",input.documentId},
+                        {"revision",double(input.revision)},{"opening_mesh_sha256",QString::fromLatin1(hash(bytes))}}).toJson());
+                }catch(const std::exception&){/* The full native display is still authoritative. */}
+            };
             auto result = fs::native_geometry::buildLinesplan(input,
-                cache.isEmpty()?QString{}:QDir(app.arguments()[3]).filePath("sections"),engine,displayReady,displayOnly);
+                cache.isEmpty()?QString{}:QDir(app.arguments()[3]).filePath("sections"),engine,displayReady,displayOnly,openingReady);
             if(displayOnly){
                 if(!firstFrame){write(output.filePath("sections.json"),result.sectionDisplay);write(output.filePath("surface.json"),result.surfaceDisplay);}
                 report=result.diagnostics;report["status"]="pass";report["document_id"]=input.documentId;report["revision"]=double(input.revision);

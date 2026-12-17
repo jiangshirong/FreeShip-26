@@ -742,7 +742,7 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
                     if(changed)loadingBook_=book;
                 }
                 refreshLoadingSummary();refreshState();
-                if(changed&&useLoadingBook_&&!result_.isEmpty())
+                if(useLoadingBook_&&!result_.isEmpty()&&(changed||result_["inputs"].toObject()["loading_book"]!=loadingEditor_->effectiveBook(loadingBook_)))
                     status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
             },
             [this](const std::optional<QJsonArray>& criteria){
@@ -905,6 +905,10 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
         namedLayout->addWidget(loadingNotice_);
         auto* criterionHost=useLoadingBook_?namedCriteria:manualCriteria;
         (useLoadingBook_?namedLayers:manualLayers)->addWidget(layerChoice_);
+        if(auto* include=findChild<QCheckBox*>("include_arrangement"))
+            connect(include,&QCheckBox::toggled,this,[this]{
+                if(useLoadingBook_&&!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
+            });
         criterionHost->insertWidget(0,loadingEditor_->criteriaPanel());
         criterionHost->insertWidget(1,legacyStabilityPanel_);
         loadingEditor_->criteriaPanel()->show();
@@ -937,6 +941,11 @@ HydroDialog::HydroDialog(ModelSession& session,const QString& mode,const QJsonOb
         comparison_->verticalHeader()->hide();
         applyStudioScrollbars(comparison_);configureStudioResultTable(comparison_,true);
         tabs_->addTab(comparison_,uiText("工况对比"));tabs_->setTabVisible(tabs_->indexOf(comparison_),false);
+        impact_=new QTableWidget;impact_->setObjectName("EquipmentImpact");
+        impact_->setProperty("calculation_page","equipment_impact");
+        impact_->setEditTriggers(QAbstractItemView::NoEditTriggers);impact_->verticalHeader()->hide();
+        applyStudioScrollbars(impact_);configureStudioResultTable(impact_,true);
+        tabs_->addTab(impact_,uiText("设备影响"));tabs_->setTabVisible(tabs_->indexOf(impact_),false);
     }
     if(mode=="single"){
         auxiliaryPage_=new QWidget;auxiliaryPage_->setProperty("calculation_page","auxiliary");auto* box=new QVBoxLayout(auxiliaryPage_);
@@ -1159,6 +1168,7 @@ void HydroDialog::changeEvent(QEvent* event){
         tabs_->setTabText(tabs_->indexOf(table_),uiText("结果表"));
         const int plotIndex=tabs_->indexOf(plot_->parentWidget());
         if(plotIndex>=0)tabs_->setTabText(plotIndex,uiText("曲线"));
+        if(impact_)tabs_->setTabText(tabs_->indexOf(impact_),uiText("设备影响"));
         if(comparison_)tabs_->setTabText(tabs_->indexOf(comparison_),uiText("工况对比"));
         if(reportPage_){
             const int reportIndex=tabs_->indexOf(reportPage_);
@@ -1204,7 +1214,7 @@ QJsonObject HydroDialog::inputs()const{
             if(it.key()!="legacy_downflooding_angle"||it.value().toDouble()>=0)out[it.key()]=it.value();
     out["mode"]=mode_;out["model_name"]=name;out["layer_ids"]=layerChoice_->selected();
     if(loadingPage_)out["use_loading_book"]=useLoadingBook_;
-    if(useLoadingBook_)out["loading_book"]=loadingBook_;
+    if(useLoadingBook_)out["loading_book"]=loadingEditor_->effectiveBook(loadingBook_);
     else if(!loadingBook_["criteria"].toArray().isEmpty())out["gz_criteria"]=loadingBook_["criteria"];
     return out;
 }
@@ -1224,7 +1234,12 @@ void HydroDialog::calculate(const QString& report){
     if(report.isEmpty()&&!refreshInputValidity())return;
     try{auto request=report.isEmpty()?inputs():QJsonObject{{"mode","auxiliary"},{"report",report},{"layer_ids",layerChoice_->selected()}};
         if(report.isEmpty()&&mode_=="single")request["include_auxiliary"]=true;
-        if(session_.calculateHydrostatics(request)){setProperty("hydro_finished",false);setProperty("hydro_cancelled",false);setProperty("hydro_error",QString{});status_->setMessage(uiText("正在计算…"),StudioMessageRole::Feedback,true);refreshState();}}
+        if(report.isEmpty()&&useLoadingBook_&&request["loading_book"]!=loadingBook_)
+            request["_editable_loading_book"]=loadingBook_;
+        if(session_.calculateHydrostatics(request)){
+            pendingImpact_=useLoadingBook_&&loadingEditor_&&loadingEditor_->comparing();
+            pendingBaseline_=pendingImpact_&&loadingEditor_->hasBaseline();
+            setProperty("hydro_finished",false);setProperty("hydro_cancelled",false);setProperty("hydro_error",QString{});status_->setMessage(uiText("正在计算…"),StudioMessageRole::Feedback,true);refreshState();}}
     catch(const std::exception& ex){showFailure(QString::fromUtf8(ex.what()));}
 }
 bool HydroDialog::refreshInputValidity(){
@@ -1314,7 +1329,7 @@ bool HydroDialog::refreshInputValidity(){
             }
         }
     }
-    return calculationInput::update(active,errors,hints,pending)&&!editingList&&(!loadingEditor_||loadingEditor_->criteriaValid())&&!layerChoice_->selected().isEmpty();
+    return calculationInput::update(active,errors,hints,pending)&&!editingList&&(!loadingEditor_||(loadingEditor_->structureReady()&&loadingEditor_->criteriaValid()))&&!layerChoice_->selected().isEmpty();
 }
 void HydroDialog::translateLoadingInputs(){
     static_cast<QCheckBox*>(fields_.value("free_trim"))->setText(uiText("求解自由纵倾平衡"));
@@ -1336,7 +1351,7 @@ void HydroDialog::refreshLoadingSummary(){
     if(!loadingEditor_->weightError().isEmpty())loadingError_=uiText(loadingEditor_->weightError());
     else if(loadingBook_.value("cases").toArray().isEmpty())loadingError_=uiText("请先编辑装载工况。");
     else try{
-        const auto cases=fs::loading::parse(loadingBook_);
+        const auto cases=fs::loading::parse(loadingEditor_->effectiveBook(loadingBook_));
         const double lengthUnit=mm?.001:metric?1.:.3048,massUnit=metric?1.:1.0160469088;
         for(const auto& load:cases){
             const auto g=load.gravity({0,0,1});const int row=loadingValues_->rowCount();loadingValues_->insertRow(row);
@@ -1357,11 +1372,25 @@ void HydroDialog::refreshLoadingSummary(){
     loadingValues_->setFixedHeight(header->height()+qMin(4,loadingValues_->rowCount())*loadingValues_->verticalHeader()->defaultSectionSize()+16);
     refreshStudioDataTable(loadingValues_);
 }
+void HydroDialog::syncArrangement(const QJsonObject& arrangement){
+    if(loadingEditor_)loadingEditor_->syncStructure(session_.model(),arrangement);
+    if(!loadingEditor_||!loadingEditor_->setArrangement(arrangement))return;
+    refreshLoadingSummary();
+    run_->setEnabled(!session_.busy()&&refreshInputValidity());
+    if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
+}
 void HydroDialog::refreshState(){
     const bool busy=session_.busy();for(auto* w:fields_)w->setEnabled(!busy);
     layerChoice_->setModel(session_.model());layerChoice_->setEnabled(!busy);
     for(auto* field:loadingFields_)field->setEnabled(!busy);
-    if(loadingEditor_)loadingEditor_->setEnabled(!busy);
+    if(loadingEditor_){
+        loadingEditor_->setEnabled(!busy);
+        if(auto m=session_.model();m&&!session_.isCalculationSession())loadingEditor_->syncStructure(m,m->arrangement);
+        if(auto m=session_.model();m&&!session_.isCalculationSession()&&loadingEditor_->setArrangement(m->arrangement)){
+            refreshLoadingSummary();
+            if(!result_.isEmpty())status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
+        }
+    }
     run_->setEnabled(!busy&&refreshInputValidity());
     cancel_->setEnabled(busy&&!session_.recordingHydroRange()&&(session_.isCalculationSession()||mode_!="cross"||(session_.hydroRunning()&&session_.hydroRunningMode()==mode_)));
     for(auto* b:exports_)b->setEnabled(!busy&&!result_.isEmpty());
@@ -1414,7 +1443,10 @@ void HydroDialog::receive(const QJsonObject& result){
             if(!files.isEmpty())status_->setMessage(uiText("计算完成"),StudioMessageRole::Feedback);
             else status_->setMessage(notice.isEmpty()?hydroMessage(data["message"].toString()):notice,StudioMessageRole::Warning);
         }
-    }else{result_=result;render();}
+    }else{
+        resultImpact_=pendingImpact_;resultBaseline_=pendingBaseline_;
+        result_=result;render();
+    }
     const auto recordError=result["parameter_record_error"].toString();
     if(!recordError.isEmpty()){
         const auto issue=mode_=="single"&&!result_.isEmpty()?singleHydroIssue(result_):QString{};
@@ -1425,7 +1457,7 @@ void HydroDialog::receive(const QJsonObject& result){
     if(!result["cancelled"].toBool()&&!changedMode&&(tabs_->currentWidget()==parameterPage_||tabs_->currentWidget()==loadingPage_)){
         const auto rows=result["rows"].toArray();
         if(std::any_of(rows.begin(),rows.end(),[](const auto& row){return row.toObject()["status"]=="ok";}))
-            tabs_->setCurrentWidget(table_);
+            tabs_->setCurrentWidget(impact_&&resultImpact_&&impact_->rowCount()?impact_:table_);
     }
     if(!result["cancelled"].toBool()&&changedMode&&!result_.isEmpty())
         status_->setMessage(uiText("参数已更改，结果待更新。"),StudioMessageRole::Warning);
@@ -1451,8 +1483,66 @@ void HydroDialog::refreshOutputTabs(){
     const bool chart=mode_=="cross"?stabilityChart_&&stabilityChart_->data&&!stabilityChart_->data->curves.isEmpty()
         :mode_=="table"&&std::any_of(rows.begin(),rows.end(),[](const auto& entry){return entry.toObject()["status"]=="ok";});
     enable(plot_->parentWidget(),chart);
+    if(impact_)enable(impact_,resultImpact_&&impact_->rowCount()>0);
     if(comparison_)enable(comparison_,tabs_->isTabVisible(tabs_->indexOf(comparison_))&&comparison_->rowCount()>0);
     if(auxiliaryPage_)enable(auxiliaryPage_,!auxiliaryResults_.isEmpty()||!aboveWaterGeometry(result_).isEmpty());
+}
+// Use raw solver rows even if the main results have switched display units.
+// Match by condition and heel, never by row number or rounded displacement.
+static void populateImpact(QTableWidget* table,const QJsonObject& result,bool recorded){
+    data_motion::beginTableUpdate(table);
+    table->clear();table->setRowCount(0);table->setColumnCount(5);
+    table->setHorizontalHeaderLabels({uiText("工况名"),uiText("项目"),
+        recorded?uiText("A 已记录"):uiText("A 无设备"),uiText("B 当前"),uiText("变化 B − A")});
+    const bool imperial=result["units"]=="imperial";
+    const double length=imperial?304.8:1000.,mass=imperial?1016.0469088:1000.;
+    const auto inputs=result["inputs"].toObject();
+    const auto cases=inputs["loading_book"].toObject()["cases"].toArray();
+    QMap<QString,QMap<double,QJsonObject>> byCase;
+    for(auto entry:result["rows"].toArray()){
+        const auto row=entry.toObject();
+        if(row["heel"].isDouble())byCase[row["case_name"].toString()][row["heel"].toDouble()]=row;
+    }
+    for(int i=0;i+1<cases.size();i+=2){
+        const auto a=cases.at(i).toArray().at(0).toString().trimmed();
+        const auto b=cases.at(i+1).toArray().at(0).toString().trimmed();
+        auto add=[&](QString label,const char* key,double factor,double heel=0.){
+            const int r=table->rowCount();table->insertRow(r);
+            table->setItem(r,0,new QTableWidgetItem(a.mid(1)));
+            table->setItem(r,1,new QTableWidgetItem(label));
+            auto get=[&](const QString& name)->std::optional<double>{
+                const auto row=byCase.value(name).value(heel);
+                if(row["status"]!="ok"||!row[key].isDouble())return {};
+                return row[key].toDouble()*factor;
+            };
+            const auto before=get(a),after=get(b);
+            auto put=[&](int column,std::optional<double> value){
+                auto* item=new QTableWidgetItem(QStringLiteral("—"));
+                if(value){
+                    const double v=*value;
+                    item->setText((column==4&&v>=.0005?QString("+"):QString{})+
+                        QString::number(std::abs(v)<.0005?0.:v,'f',3));
+                    item->setData(spreadsheet::ValueRole,v);item->setToolTip(full(v));
+                }else item->setToolTip(uiText("缺少数据或未求解成功，请查看结果表和工程主尺度。"));
+                item->setTextAlignment(Qt::AlignRight|Qt::AlignVCenter);
+                table->setItem(r,column,item);
+            };
+            put(2,before);put(3,after);
+            put(4,before&&after?std::optional<double>(*after-*before):std::nullopt);
+        };
+        add(uiText("总重量（kg）"),"target_displacement",mass);
+        add(uiText("纵向重心 LCG (mm)"),"lcg",length);
+        add(uiText("横向重心 TCG (mm)"),"tcg",length);
+        add(uiText("垂向重心 VCG (mm)"),"vcg",length);
+        add(uiText("艉垂线吃水")+QStringLiteral(" (mm)"),"aft_draft",length);
+        add(uiText("艏垂线吃水")+QStringLiteral(" (mm)"),"forward_draft",length);
+        add((inputs["free_trim"].toBool()?uiText("平衡纵倾"):uiText("指定纵倾"))+QStringLiteral(" (mm)"),"trim",length);
+        auto angles=byCase.value(a);
+        for(auto entry:byCase.value(b))angles.insert(entry["heel"].toDouble(),entry);
+        for(auto it=angles.cbegin();it!=angles.cend();++it)
+            if(it.key()!=0)add(QString(uiText("复原力臂 GZ  %1° (mm)")).arg(it.key(),0,'g',10),"gz",length,it.key());
+    }
+    refreshStudioDataTable(table);
 }
 void HydroDialog::render(bool updateStatus){
     data_motion::beginTableUpdate(table_);
@@ -1509,6 +1599,11 @@ void HydroDialog::render(bool updateStatus){
     if(named){columns_.prepend({"case_name",uiText("工况名")});columns_+=details;}
     else if(reported("required_gz"))columns_+=details.mid(details.size()-2);
     if(reported("required_gz"))columns_.append(QPair<QString,QString>{"gz_assessment",uiText("判定")});
+    if(impact_){
+        tabs_->setTabVisible(tabs_->indexOf(impact_),named&&resultImpact_);
+        if(named&&resultImpact_)populateImpact(impact_,result_,resultBaseline_);
+        else impact_->setRowCount(0);
+    }
     if(comparison_){
         tabs_->setTabVisible(tabs_->indexOf(comparison_),named);
         if(named){

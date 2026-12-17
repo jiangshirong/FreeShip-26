@@ -139,7 +139,7 @@ void buttons(QDialog& dialog,QVBoxLayout* layout){
 }
 }
 
-void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu* view,QMenu* checks,QMenu* lightTools){
+void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu*,QMenu* checks,QMenu* lightTools){
     auto add=[this](QMenu* menu,const QString& title,const QString& icon,const QString& op,const QString& kind={},int count=0){
         auto* a=new QAction(studioIcon(icon),title,this);a->setProperty("operation",op);a->setProperty("selection_kind",kind);a->setProperty("minimum_selection",count);
         const QStringList direct{"collapse_points","collapse_edges","connect_points","split_edges","flip_faces","assemble_faces","auto_group_layers","clear_constraints","unlock_all","clear_selection","select_leaks","select_points_without_faces","select_negative_faces"};
@@ -213,8 +213,8 @@ void MainWindow::buildModelingActions(QMenu* point,QMenu* edge,QMenu* face,QMenu
     bindUiText(appendage,"text","龙骨和舵向导…");
     auto* lackenby=add(lightTools,uiText("Lackenby 船型变换…"),"Transform","lackenby");
     bindUiText(lackenby,"text","Lackenby 船型变换…");
-    add(view,uiText("导入参考曲线…"),"OpenFile","add_markers");
-    add(view,uiText("删除全部参考曲线…"),"DeleteSelected","delete_markers");
+    add(lightTools,uiText("导入参考曲线…"),"OpenFile","add_markers");
+    add(lightTools,uiText("删除全部参考曲线…"),"DeleteSelected","delete_markers");
     session_.onAnalysis=[this](const QJsonObject& info){modelingDialog("lackenby",info);
         if(modelingWorkflow_&&!session_.busy())QTimer::singleShot(0,this,[this]{modelingStep("analysis_closed");});};
 }

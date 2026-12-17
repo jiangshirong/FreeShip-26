@@ -44,6 +44,7 @@ class QComboBox;
 class QTableWidget;
 class MoveSectionPreview;
 class LightDialog;
+class OpenFoamDialog;
 
 class DocumentWorkspace;
 class MainWindow final : public QMainWindow {
@@ -70,6 +71,7 @@ public:
     void verifyModeling(const QString& model,const QString& output);
     void verifyHydro(const QString& request,const QString& output);
     void verifyPerformance(const QString& request,const QString& output);
+    void verifyOpenFoam(const QString& request,const QString& output);
     void verifyPlates(const QString& request,const QString& output);
     void verifyExchange(const QString& request,const QString& output);
     void verifyPreferences(const QString& request,const QString& output);
@@ -255,6 +257,9 @@ private:
     void openHydro(const QString& mode);
     void hydroStep(const QString& operation);
     QVector<QAction*> performanceActions_;
+    QAction* openFoamAction_=nullptr;
+    QPointer<OpenFoamDialog> openFoamDialog_;
+    void openOpenFoam();
     PerformanceDialog* performanceDialog_=nullptr;
     bool performanceWorkflow_=false;
     QJsonObject performanceRequest_;
@@ -262,6 +267,12 @@ private:
     void performanceStep(const QString& operation);
     PlatesDialog* platesDialog_=nullptr;
     QAction* platesAction_=nullptr;
+    QAction* laminateAction_=nullptr;
+    QPointer<class LaminateDialog> laminateDialog_;
+    void openLaminate();
+    QAction* moldToolingAction_=nullptr;
+    QPointer<class MoldToolingDialog> moldToolingDialog_;
+    void openMoldTooling();
     bool platesWorkflow_=false;
     QJsonObject platesRequest_;
     void openPlates();
@@ -358,6 +369,11 @@ private:
     std::array<QAction*,5> advancedActions_{};
     QGridLayout* viewGrid_=nullptr;
     QTabWidget* inspector_=nullptr;
+    QStringList selectedDevices_;
+    QSet<fs::EntityId> selectedLayerRoots_;
+    QJsonObject modelClip_;
+    bool copyModelSelection(bool fromLayerList=false);
+    bool pasteModelSelection(HullView*,QPointF);
     HullEntity selectionKind_=HullEntity::Point;
     QSet<fs::EntityId> entitySelection_;
     QVector<fs::EntityId> selectionOrder_;

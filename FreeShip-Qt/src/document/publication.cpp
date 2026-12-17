@@ -2,6 +2,7 @@
 // ModelService.WriteModel, NativeLinesplanInput and OverlaySnapshot.inc.
 // Geometry remains in the existing native worker; no UI object is constructed.
 #include "publication.h"
+#include "core/arrangement.h"
 #include "group_fixes.h"
 #include "core/platform_process.h"
 #include "core/snapshot_surface.h"
@@ -93,11 +94,113 @@ QJsonObject spline(Reader &r) {
     for(int i=0;i<n;++i) {points.append(r.point());knuckles.append(r.flag());}
     return {{"points",points},{"knuckles",knuckles}};
 }
+int publishLayers(const native_geometry::GeometryInput &geometry,const QJsonObject &bindings,
+                  QJsonArray &layers,QJsonArray &gLayers) {
+    const auto layerIds=bindings["layers"].toArray();
+    const auto encoding=bindings["fbm_encoding"].toString();
+    int lastLayerNumber=bindings.value("last_used_layer_id").toInt(-1);
+    for(size_t i=0;i<geometry.layers.size();++i) {
+        lastLayerNumber=std::max(lastLayerNumber,geometry.layers[i].layerId);
+        const auto &l=geometry.layers[i];auto label=decodeFbmText(QByteArray::fromStdString(l.name),encoding);
+        const bool generated=label.isEmpty();
+        if(generated)label=bindings["layer_name_prefix"].toString()+' '+QString::number(l.layerId);
+        layers.append(QJsonObject{{"id",layerIds[qsizetype(i)]},{"file_layer_number",l.layerId},{"name",label},{"color",resolved(l.color,bindings)},
+            {"visible",l.surfaceVisible},{"symmetric",l.symmetric},{"developable",l.developable},{"use_in_hydrostatics",l.useInHydrostatics},
+            {"show_in_linesplan",l.showInLinesplan},{"use_for_intersections",l.useForIntersections},{"thickness",l.thickness},{"material_density",l.materialDensity}});
+        if(generated||l.alphaBlend!=255){auto item=layers.last().toObject();
+            if(generated)item["default_name_number"]=l.layerId;
+            if(l.alphaBlend!=255)item["alpha_blend"]=int(l.alphaBlend);
+            layers[layers.size()-1]=item;}
+        gLayers.append(QJsonObject{{"name",label},{"layer_id",l.layerId},{"color",l.color},{"alpha_blend",int(l.alphaBlend)},
+            {"symmetric",l.symmetric},{"surface_visible",l.surfaceVisible},{"control_net_visible",l.controlNetVisible},
+            {"use_for_intersections",l.useForIntersections},{"use_in_hydrostatics",l.useInHydrostatics},{"show_in_linesplan",l.showInLinesplan},
+            {"developable",l.developable},{"material_density",l.materialDensity},{"thickness",l.thickness}});
+    }
+    return lastLayerNumber;
 }
 
-Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Publication* previous,bool parallelPresentation,bool placement) {
+// Compare the binding payload as well as the FBM bytes. In particular, a face
+// reorder, encoding or presentation-context change must invalidate this path.
+QJsonObject fixedBindings(QJsonObject b,bool layers) {
+    b.remove("revision");
+    if(layers){
+        for(auto key:{"layers","layer_faces","last_used_layer_id"})b.remove(key);
+        auto high=b["high_water"].toObject();high.remove("layers");b["high_water"]=high;
+    }
+    return b;
+}
+bool sameEmptyTail(const Fbm &before,const QJsonObject &old,const Fbm &after,const QJsonObject &now,
+                   const native_geometry::GeometryInput &geometry,const QJsonArray &previousLayers,
+                   const QJsonArray &newLayers) {
+    if(before.version()!=after.version()||fixedBindings(old,true)!=fixedBindings(now,true))return false;
+    const auto ids=now["layers"].toArray(),prior=old["layers"].toArray();
+    const auto orders=now["layer_faces"].toArray(),previous=old["layer_faces"].toArray();
+    if(orders.size()!=ids.size()||previous.size()!=prior.size()||
+       newLayers.size()!=ids.size()||previousLayers.size()!=prior.size())return false;
+    // Only the suffix beyond the last face-bearing layer may change. Check
+    // both the actual control net and the independent face traversal order.
+    qsizetype used=0;
+    for(const auto &face:geometry.faces)used=std::max(used,qsizetype(face.layer)+1);
+    if(!used||used>std::min(ids.size(),prior.size()))return false;
+    for(qsizetype i=0;i<used;++i)
+        if(ids[i]!=prior[i]||orders[i]!=previous[i]||newLayers[i]!=previousLayers[i])return false;
+    for(const auto &list:{orders,previous})
+        for(qsizetype i=used;i<list.size();++i)
+            if(!list[i].isArray()||!list[i].toArray().isEmpty())return false;
+    // Reproduce the exact layer-only edit, including the format's invalidation
+    // of derived caches. A change to any other source field falls back.
+    return before.withBlocks({{"layers",after.blockBytes("layers")}},true).bytes()==after.bytes();
+}
+
+}
+
+Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Publication* previous,bool parallelPresentation,bool placement,
+                         const Fbm *priorSource,const QJsonObject *priorBindings) {
     const auto context=bindings["presentation_context"].toObject();
     if(!context["colors"].isObject() || !context["texts"].isObject())bad("Missing document presentation context");
+    // The service supplies priorSource only for the validated base revision.
+    // A large scene can exceed the byte-cache budget; its validated overlay
+    // and drawing input still describe the hull even without cached files.
+    if(previous&&priorSource&&priorBindings&&
+       source.version()==priorSource->version()&&!parallelPresentation) {
+        const auto parameters=source.calculationParameters();
+        auto original=priorSource->calculationParameters();
+        const auto layout=parameters["arrangement"];
+        if(original.value("arrangement")!=layout){
+            original.insert("arrangement",layout);
+            if(original==parameters&&fixedBindings(bindings,false)==fixedBindings(*priorBindings,false)&&
+               priorSource->withCalculationParameters(parameters).bytes()==source.bytes()){
+                static_cast<PublicationFrame&>(*this)=*previous;
+                model_=previous->model_;generatedSurface_=previous->generatedSurface_;
+                auto settings=model_["settings"].toObject();settings.insert("arrangement",layout);model_["settings"]=settings;
+                hydro_=previous->hydro_;hydroReused_=bool(hydro_);deferred_=previous->deferred_;
+                return;
+            }
+        }else if(priorSource->blockBytes("layers")!=source.blockBytes("layers")){
+            const auto geometry=documentGeometry(source);
+            const auto ids=bindings["layers"].toArray();
+            if(size_t(ids.size())!=geometry.layers.size())bad("Publication layer identity count mismatch");
+            QJsonArray layers,gLayers;
+            const auto last=publishLayers(geometry,bindings,layers,gLayers);
+            auto geom=previous->input_["geometry"].toObject();
+            if(sameEmptyTail(*priorSource,*priorBindings,source,bindings,geometry,geom["layers"].toArray(),gLayers)){
+                input_=previous->input_;model_=previous->model_;deferred_=previous->deferred_;
+                geom["layers"]=gLayers;input_["geometry"]=geom;
+                auto display=input_["surface_display"].toObject();
+                display["layers"]=ids;display["layer_faces"]=bindings["layer_faces"];input_["surface_display"]=display;
+                model_["layers"]=ordered(layers);model_["last_layer_number"]=last;
+                model_.remove("layer_order");
+                for(qsizetype i=1;i<ids.size();++i)if(ids[i-1].toDouble()>ids[i].toDouble()){model_["layer_order"]=ids;break;}
+                // A complete drawing can contain the layer table. Rebuild that
+                // output on demand. Never carry a solver with stale layer rows.
+                if(!previous->hasDrawing()){
+                    artifacts_=previous->artifacts_;generatedSurface_=previous->generatedSurface_;
+                }
+                layerDisplayReused_=true;
+                return;
+            }
+        }
+    }
     const auto encoding=bindings["fbm_encoding"].toString();const auto net=source.controlNet();
     const auto geometry=documentGeometry(source);const auto settings=documentGeometrySettings(source);const int version=source.version();
     if(!net.faces.empty() && settings.length<=0)bad("非空船体的工程船长必须大于零，才能建立有效计算平面。");
@@ -123,7 +226,10 @@ Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Pub
         {"save_preview",source.inspect()["preview"].toObject()["enabled"].toBool()},
         {"coefficient_basis",settings.actualCoefficients?1:0},
         {"particulars_set",particulars},{"text_encoding",encoding}};
-    projectJson["principal_dimensions"]=source.calculationParameters()["principal_dimensions"].toObject();
+    const auto parameters=source.calculationParameters();
+    projectJson["principal_dimensions"]=parameters["principal_dimensions"].toObject();
+    if(parameters.contains("arrangement"))projectJson["arrangement"]=parameters["arrangement"];
+    projectJson["laminate"]=parameters["laminate"].toObject();
     Reader alpha{source.blockBytes("project_settings").right(4)};
     const auto projectBytes=source.blockBytes("project_settings");
     projectJson["generate_auxiliary_reports"]=version>=39&&projectBytes.at(projectBytes.size()-(version>=44?5:1))!=0;
@@ -141,7 +247,7 @@ Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Pub
     QJsonObject overlay{{"show_grid",grid},{"show_hydrostatics",flags["show_hydrostatics"]},{"main_particulars",particulars},
         {"grid_color",context["colors"].toObject()["grid"].toObject()["value"]},{"grid_font_color",context["grid_font_color"]},
         {"hydro_color",context["hydro_color"]},{"point_size",context["point_size"]},{"font_size",context["font_size"]}};
-    if(previous&&previous->hydro_->updateCompatibleSource(source,bindings)){hydro_=previous->hydro_;hydroReused_=true;}
+    if(previous&&previous->hydro_&&previous->hydro_->updateCompatibleSource(source,bindings)){hydro_=previous->hydro_;hydroReused_=true;}
     else hydro_=std::make_shared<Hydrostatics>(source,bindings);
     QJsonObject annotations;
     if(parallelPresentation){
@@ -150,7 +256,10 @@ Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Pub
         // no other caller can use hydro_ until generate() joins this future.
         presentation_=std::async(std::launch::async,[hydro=hydro_,flags,context,split]{return hydro->presentation(flags,context,split);});
     }else annotations=hydro_->presentation(flags,context);
-    overlay["hydro"]=annotations["hydro"];model_["overlay"]=overlay;
+    overlay["hydro"]=parallelPresentation?
+        QJsonObject{{"available",false},{"markers",QJsonArray{}},{"areas",QJsonArray{}},{"path",QJsonArray{}}}:
+        annotations["hydro"].toObject();
+    model_["overlay"]=overlay;
 
     QJsonArray points,edges,faces,layers,curves,gPoints,gEdges,gFaces,gLayers,gCurves;
     std::vector<bool> attached(net.points.size(),false),leak(net.points.size(),false),restricted(net.points.size(),false);
@@ -215,24 +324,7 @@ Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Pub
         faces.append(QJsonObject{{"id",faceIds[qsizetype(i)]},{"layer",layerIds[l]},{"points",controls}});
         gFaces.append(QJsonObject{{"points",indices},{"layer",l}});
     }
-    int lastLayerNumber=bindings.value("last_used_layer_id").toInt(-1);
-    for(size_t i=0;i<geometry.layers.size();++i) {
-        lastLayerNumber=std::max(lastLayerNumber,geometry.layers[i].layerId);
-        const auto &l=geometry.layers[i];auto label=decodeFbmText(QByteArray::fromStdString(l.name),encoding);
-        const bool generated=label.isEmpty();
-        if(generated)label=bindings["layer_name_prefix"].toString()+' '+QString::number(l.layerId);
-        layers.append(QJsonObject{{"id",layerIds[qsizetype(i)]},{"name",label},{"color",resolved(l.color,bindings)},
-            {"visible",l.surfaceVisible},{"symmetric",l.symmetric},{"developable",l.developable},{"use_in_hydrostatics",l.useInHydrostatics},
-            {"show_in_linesplan",l.showInLinesplan},{"use_for_intersections",l.useForIntersections},{"thickness",l.thickness},{"material_density",l.materialDensity}});
-        if(generated||l.alphaBlend!=255){auto item=layers.last().toObject();
-            if(generated)item["default_name_number"]=l.layerId;
-            if(l.alphaBlend!=255)item["alpha_blend"]=int(l.alphaBlend);
-            layers[layers.size()-1]=item;}
-        gLayers.append(QJsonObject{{"name",label},{"layer_id",l.layerId},{"color",l.color},{"alpha_blend",int(l.alphaBlend)},
-            {"symmetric",l.symmetric},{"surface_visible",l.surfaceVisible},{"control_net_visible",l.controlNetVisible},
-            {"use_for_intersections",l.useForIntersections},{"use_in_hydrostatics",l.useInHydrostatics},{"show_in_linesplan",l.showInLinesplan},
-            {"developable",l.developable},{"material_density",l.materialDensity},{"thickness",l.thickness}});
-    }
+    const auto lastLayerNumber=publishLayers(geometry,bindings,layers,gLayers);
     for(size_t i=0;i<net.curves.size();++i) {
         QJsonArray controls,indices;for(int p:net.curves[i].points) {controls.append(pointIds[p]);indices.append(p);}
         curves.append(QJsonObject{{"id",curveIds[qsizetype(i)]},{"name",curveNames[i]},{"controls",controls},{"color",context["control_curve_color"]}});
@@ -329,8 +421,9 @@ Publication::Publication(const Fbm &source,const QJsonObject &bindings,const Pub
     }
 }
 
-QJsonObject Publication::generate(const QString &directory,const QString &cacheDirectory,const QString &documentId,quint64 revision,const std::function<void(const QJsonObject&)>& displayReady,bool displayOnly,QJsonObject* timings,std::unique_ptr<fs::SnapshotSurface>* parsedSurface) const {
-    const auto joinPresentation=qScopeGuard([this]{if(presentation_.valid())presentation_.wait();});
+QJsonObject Publication::generate(const QString &directory,const QString &cacheDirectory,const QString &documentId,quint64 revision,const std::function<void(const QJsonObject&)>& displayReady,bool displayOnly,QJsonObject* timings,std::unique_ptr<fs::SnapshotSurface>* parsedSurface,bool deferAnnotations) const {
+    bool deferCompleted=false;
+    const auto joinPresentation=qScopeGuard([&]{if(!deferCompleted&&presentation_.valid())presentation_.wait();});
     QElapsedTimer clock;clock.start();
     auto input=input_,model=model_;input["document_id"]=model["document_id"]=documentId;input["revision"]=model["revision"]=qint64(revision);
     const bool reuse=canReuseMetadata()&&(displayOnly||hasDrawing());
@@ -338,10 +431,10 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
     // instead of invalidating it on a point placement or metadata-only edit.
     if(reuse)displayOnly=!hasDrawing();
     const QDir dir(directory);if(displayReady)input["first_frame"]=true;if(displayOnly)input["display_only"]=true;save(dir.filePath("native-input.json"),input);
-    bool modelWritten=false;const bool parallelPresentation=presentation_.valid();
+    bool modelWritten=false,previewWritten=false;const bool parallelPresentation=presentation_.valid();
     double modelWriteMs=0;
-    const auto completeDisplay=[&]{
-        if(modelWritten)return;QElapsedTimer part;part.start();
+    const auto completeDisplay=[&](bool preview=false){
+        if(modelWritten||(preview&&previewWritten))return;QElapsedTimer part;part.start();
         double checkpoint=0;
         const auto mark=[&](const char* key){
             if(timings){const double now=part.nsecsElapsed()/1e6;timings->insert(QLatin1String(key),now-checkpoint);checkpoint=now;}
@@ -349,6 +442,11 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
     // Decode the worker's result while the independently computed annotations
     // can still run, and retain these exact bytes only for this transaction.
     const auto surface=[&]{
+        if(previewWritten)return generatedSurface_;
+        if(reuse&&layerDisplayReused_&&parsedSurface){
+            *parsedSurface=std::make_unique<fs::SnapshotSurface>(fs::SnapshotSurface::parse(artifacts_.at("surface.json")));
+            return (*parsedSurface)->object();
+        }
         if(reuse&&!placementGeometryReused_)return generatedSurface_;
         const auto path=dir.filePath("surface.json");
         constexpr auto displayLimit=64*1024*1024;
@@ -358,7 +456,8 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
         return (*parsedSurface)->object();
     }();
     mark("publication_surface_load_ms");
-    if(presentation_.valid()){
+    if(!preview&&presentation_.valid()&&(!deferAnnotations||
+       presentation_.wait_for(std::chrono::seconds(0))==std::future_status::ready)){
         const auto annotations=presentation_.get();auto overlay=model["overlay"].toObject();
         overlay["hydro"]=annotations["hydro"];model["overlay"]=overlay;
         // Retain the same completed metadata for later edit/reuse comparisons.
@@ -383,16 +482,36 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
     mark("publication_model_assemble_ms");
     const auto bytes=parsedSurface&&*parsedSurface?(*parsedSurface)->encodeModel(model):QJsonDocument(model).toJson(QJsonDocument::Compact);
     mark("publication_model_encode_ms");
-    save(dir.filePath("model.json"),bytes);
+    save(dir.filePath(preview?"opening-model.json":"model.json"),bytes);
+    if(preview){previewWritten=true;modelWriteMs+=part.nsecsElapsed()/1e6;return;}
     mark("publication_model_write_ms");
     generatedMetadata_=bytes.size()<=64LL*1024*1024?fs::SnapshotMetadata::capture(bytes,model["settings"].toObject(),model["name"].toString()):fs::SnapshotMetadata{};
     mark("publication_metadata_index_ms");
         modelWriteMs+=part.nsecsElapsed()/1e6;modelWritten=true;
     };
+    bool openingMeshDelivered=false;
     const auto deliverDisplay=[&]{
-        if(!displayReady||modelWritten||!QFileInfo::exists(dir.filePath("display-ready.json")))return;
-        completeDisplay();
-        displayReady(QJsonObject{{"model",dir.filePath("model.json")},{"sections",dir.filePath("sections.json")},
+        if(!displayReady||openingMeshDelivered||modelWritten||previewWritten)return;
+        const auto openingReport=dir.filePath("opening-ready.json");
+        if(QFileInfo::exists(openingReport)){
+            try{
+                auto scaffold=model;
+                scaffold["triangles"]=QJsonArray{};
+                scaffold.remove("control_curves");
+                scaffold.remove("flowlines");
+                const auto path=dir.filePath("opening-scaffold.json");
+                save(path,scaffold);
+                displayReady(QJsonObject{{"model",path},{"opening_mesh",dir.filePath("opening-mesh.bin")},
+                                         {"native_report",openingReport}});
+                openingMeshDelivered=true;
+                return;
+            }catch(const std::exception&){/* An optional preview can fail without losing the full display. */}
+        }
+        if(!QFileInfo::exists(dir.filePath("display-ready.json")))return;
+        const bool omitPendingAnnotations=presentation_.valid()&&
+            presentation_.wait_for(std::chrono::seconds(0))!=std::future_status::ready;
+        completeDisplay(omitPendingAnnotations);
+        displayReady(QJsonObject{{"model",dir.filePath(omitPendingAnnotations?"opening-model.json":"model.json")},{"sections",dir.filePath("sections.json")},
             {"surface",dir.filePath("surface.json")},{"native_report",dir.filePath("display-ready.json")}});
     };
     if(reuse)writeArtifacts(directory,documentId,revision);
@@ -417,10 +536,12 @@ QJsonObject Publication::generate(const QString &directory,const QString &cacheD
     }
     const double workerMs=clock.nsecsElapsed()/1e6-modelWriteMs;
     completeDisplay();
+    deferCompleted=deferAnnotations&&presentation_.valid();
     return {{"document_id",documentId},{"revision",qint64(revision)},{"model",dir.filePath("model.json")},
         {"drawing_deferred",displayOnly},{"scene",displayOnly?QString{}:dir.filePath("scene.fslp")},{"dxf",displayOnly?QString{}:dir.filePath("reference.dxf")},{"native_report",dir.filePath("native-report.json")},
         {"sections",dir.filePath("sections.json")},{"surface",dir.filePath("surface.json")},{"snapshot_engine","cpp-publication"},{"artifacts_reused",reuse},{"worker_ms",reuse?0:workerMs},{"snapshot_write_ms",modelWriteMs},
         {"presentation_parallel",parallelPresentation},{"display_early",bool(displayReady)},
+        {"annotations_pending",deferCompleted},
         {"placement_geometry_reused",placementGeometryReused_}};
 }
 std::optional<QJsonObject> Publication::metadataChanges(const Publication &previous) const {
@@ -428,6 +549,11 @@ std::optional<QJsonObject> Publication::metadataChanges(const Publication &previ
     auto a=model_,b=previous.model_;auto sa=a["settings"].toObject(),sb=b["settings"].toObject();QJsonObject changes;
     for(const char *key:{"name","designer","comment","created_by","save_preview","generate_auxiliary_reports"}) {
         if(sa[key]!=sb[key])changes[key]=sa[key];sa.remove(key);sb.remove(key);
+    }
+    // Placement-only changes leave the surface, drawings and hydrostatic input
+    // unchanged. Removing the last placement still needs a full field removal.
+    if(sa.contains("arrangement")&&sa.value("arrangement")!=sb.value("arrangement")){
+        changes["arrangement"]=sa.take("arrangement");sb.remove("arrangement");
     }
     a.remove("name");b.remove("name");a["settings"]=sa;b["settings"]=sb;
     if(a!=b)return {};
@@ -489,6 +615,7 @@ QJsonObject Publication::generateMetadata(const QString &directory,const QJsonOb
     auto settings=model_["settings"].toObject();
     for(auto i=texts.begin();i!=texts.end();++i) {
         if(i.key()=="save_preview"||i.key()=="generate_auxiliary_reports") {if(!i.value().isBool())bad("Invalid project flag");}
+        else if(i.key()=="arrangement")fs::arr::validate(i.value());
         else {
             if(i.key()!="name"&&i.key()!="designer"&&i.key()!="comment"&&i.key()!="created_by")bad("Non-text metadata edit");
             if(!i.value().isString()||i.value().toString().contains(QChar(0)))bad("Invalid project text");
@@ -499,7 +626,11 @@ QJsonObject Publication::generateMetadata(const QString &directory,const QJsonOb
     auto result=writeFrame(directory,documentId,revision,next);
     generatedMetadata_=std::move(next);
     model_["settings"]=settings;model_["name"]=settings["name"];
-    result["metadata_reused"]=true;result["metadata_base_sha256"]=baseHash;result["metadata_patch"]=texts;
+    result["metadata_reused"]=true;result["metadata_base_sha256"]=baseHash;
+    // The client reads the published model if a patch would overflow the
+    // response channel. Do not send a second copy of large meshes.
+    if(QJsonDocument(texts).toJson(QJsonDocument::Compact).size()<512*1024)
+        result["metadata_patch"]=texts;
     result["snapshot_write_ms"]=clock.nsecsElapsed()/1e6;return result;
 }
 PublicationFrame PublicationFrame::packedForHistory() const {

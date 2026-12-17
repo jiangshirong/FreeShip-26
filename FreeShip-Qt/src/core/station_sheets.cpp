@@ -503,7 +503,8 @@ void writePdf(const QString& path,const QList<Station>& stations,const SheetLabe
     checkCancelled(cancelled);
     if(!file.commit()) throw std::runtime_error(file.errorString().toStdString());
 }
-void writeDxf(const QString& path,const QList<Station>& stations,double thickness,const std::atomic_bool& cancelled) {
+static void writeDxfFile(const QString& path,const QList<Station>& stations,double thickness,
+                         const std::atomic_bool& cancelled,bool moldSupport) {
     ensureSheets(stations);
     QSaveFile file(path);
     openTarget(file);
@@ -534,7 +535,7 @@ void writeDxf(const QString& path,const QList<Station>& stations,double thicknes
         if(!plot)s<<"290\n0\n";
     };
     layer("0",7);layer("DATUM",8);layer("LABEL",7);
-    auto contourLayer=[&](int number){if(number==0)return QStringLiteral("SPINE");return QString(thickness>0?"MOULD_%1":"OUTER_%1").arg(number);};
+    auto contourLayer=[&](int number){if(moldSupport)return QStringLiteral("MOLD_SUPPORT");if(number==0)return QStringLiteral("SPINE");return QString(thickness>0?"MOULD_%1":"OUTER_%1").arg(number);};
     for(const auto& sheet:stations)
         layer(contourLayer(sheet.number),7,sheet.shellReference.isEmpty()?"CONTINUOUS":"TEMPLATE_DASH");
     if(hasReference)layer(refLayer,-8,"CONTINUOUS",false);
@@ -560,7 +561,7 @@ void writeDxf(const QString& path,const QList<Station>& stations,double thicknes
     for(const auto& sheet:stations) {
         checkCancelled(cancelled);
         const QRectF b=plotBounds(sheet);
-        const double dx=cursor-b.left();
+        const double dx=moldSupport?0:cursor-b.left();
         const auto polyline=[&](const QPolygonF& outline,const QString& group) {
             const int count=int(outline.size())-(outline.isClosed()?1:0);
             entity("LWPOLYLINE",group);
@@ -571,14 +572,17 @@ void writeDxf(const QString& path,const QList<Station>& stations,double thicknes
         const auto group=contourLayer(sheet.number);
         for(const auto& outline:sheet.outlines)polyline(outline,group);
         for(const auto& outline:sheet.shellReference)polyline(outline,refLayer);
-        datum(dx,b.top()-4,dx,b.bottom()+4);datum(cursor-4,0,cursor+b.width()+4,0);
+        datum(dx,b.top()-4,dx,b.bottom()+4);datum(b.left()+dx-4,0,b.right()+dx+4,0);
         for(const auto& mark:sheet.slotLabels){
             entity("TEXT","LABEL");s<<"100\nAcDbText\n10\n"<<dx+mark.second.x()<<"\n20\n"<<mark.second.y()
                 <<"\n30\n0\n40\n3\n1\nST "<<mark.first<<"\n100\nAcDbText\n";
         }
-        const auto label=sheet.number==0?QStringLiteral("CENTRE SPINE"):QString("ST %1   X=%2 mm   %3").arg(sheet.number).arg(sheet.x,0,'f',2)
+        const auto supportBounds=moldSupport?sheet.outlines.first().boundingRect():QRectF{};
+        const auto label=moldSupport?QString("MOLD SUPPORT   X=%1 mm   BASE Z=%2 mm   W=%3 mm   H=%4 mm")
+            .arg(sheet.x,0,'f',3).arg(supportBounds.top(),0,'f',3)
+            .arg(supportBounds.width(),0,'f',3).arg(supportBounds.height(),0,'f',3):sheet.number==0?QStringLiteral("CENTRE SPINE"):QString("ST %1   X=%2 mm   %3").arg(sheet.number).arg(sheet.x,0,'f',2)
                 .arg(thickness>0?QString("MOULD  t=%1 mm").arg(thickness):QString("OUTER"));
-        entity("TEXT","LABEL");s<<"100\nAcDbText\n10\n"<<cursor<<"\n20\n"<<b.top()-12
+        entity("TEXT","LABEL");s<<"100\nAcDbText\n10\n"<<b.left()+dx<<"\n20\n"<<b.top()-12
          <<"\n30\n0\n40\n3\n1\n"<<label<<"\n100\nAcDbText\n";
         cursor+=std::max(b.width(),double(label.size())*3)+30;
     }
@@ -586,6 +590,15 @@ void writeDxf(const QString& path,const QList<Station>& stations,double thicknes
     checkCancelled(cancelled);
     if(s.status()!=QTextStream::Ok || !file.commit()) throw std::runtime_error("DXF 写入失败。");
 }
+void writeDxf(const QString& path,const QList<Station>& stations,double thickness,const std::atomic_bool& cancelled) {
+    writeDxfFile(path,stations,thickness,cancelled,false);
+}
+
+void writeMoldSupportDxf(const QString& path,const Station& station) {
+    const std::atomic_bool cancelled{false};
+    writeDxfFile(path,{station},0,cancelled,true);
+}
+
 QString writeSeparateDxf(const QString& folder,const QString& name,const QList<Station>& stations,
                         double thickness,const std::atomic_bool& cancelled) {
     ensureSheets(stations);

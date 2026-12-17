@@ -284,6 +284,9 @@ void MainWindow::preferencesStep(const QString& operation){
             item["language_switch_enabled"]=languageShortcut_->isEnabled();
             QJsonArray captions;for(auto* a:findChildren<QAction*>())if(a->property("operation").isValid())captions.append(actionEvidence(*a));item["actions"]=captions;
             item["appearance"]=preferenceAppearance(preferences_);
+            QJsonArray waterTints;
+            for(auto* view:views_)waterTints.append(view->viewSettingsEvidence().value("underwater_tint"));
+            item["underwater_view_tints"]=waterTints;
             if(preferencesRequest_["observe_theme"].toBool()){
                 const auto inkHash=[](const QIcon& icon){
                     QByteArray png;QBuffer output(&png);output.open(QIODevice::WriteOnly);
@@ -569,7 +572,13 @@ void MainWindow::preferencesStep(const QString& operation){
                         field["color"]=object->property("color").value<QColor>().name();
                         colorGroups[field["field"].toString()]=colorGroup;
                     }
-                    if(auto* spin=qobject_cast<QSpinBox*>(object))field["value"]=spin->value();
+                    if(auto* spin=qobject_cast<QSpinBox*>(object)){
+                        field["value"]=spin->value();
+                        if(field["field"]=="graphic.underwatercoloralpha"){
+                            field["suffix"]=spin->suffix();field["maximum"]=spin->maximum();
+                            field["enabled"]=spin->isEnabled();
+                        }
+                    }
                     if(auto* edit=qobject_cast<QLineEdit*>(object)){
                         field["value"]=edit->text();
                         field["placeholder"]=edit->placeholderText();

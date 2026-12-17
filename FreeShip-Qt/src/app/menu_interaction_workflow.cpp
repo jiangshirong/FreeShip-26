@@ -323,7 +323,7 @@ void MainWindow::auditMenuInteraction(){
         const auto waitForClick=[](int ms){QEventLoop loop;QTimer::singleShot(ms,&loop,&QEventLoop::quit);loop.exec();};
         QJsonArray dialogClicks;
         const QList<QPair<QString,QAction*>> dialogActions{
-            {"project",project_},{"sections",sectionsAction_},{"lines",linesAction_}};
+            {"project",project_},{"layers",layerProperties_},{"sections",sectionsAction_},{"lines",linesAction_}};
         for(const auto& [name,action]:dialogActions){
             QToolButton* target=nullptr;
             for(auto* button:findChildren<QToolButton*>())
@@ -350,6 +350,7 @@ void MainWindow::auditMenuInteraction(){
                 auto connection=connect(action,&QAction::triggered,this,[&]{++triggered;});
                 const auto observe=[&]{
                     QWidget* dialog=name=="project"?static_cast<QWidget*>(activeProject_.data()):
+                        name=="layers"?static_cast<QWidget*>(layerDialog_):
                         name=="sections"?static_cast<QWidget*>(sections_):static_cast<QWidget*>(linesDialog_);
                     if(dialog&&dialog->isVisible()){opened=true;dialog->close();}
                 };
@@ -472,9 +473,10 @@ void MainWindow::auditMenuInteraction(){
         }
         disconnect(binding);for(auto* menu:path)menu->hide();selectPoints(selection);workflowArtifacts_["ctrl_command"]=commands;
 
-        path=pathFor(layerProperties_);popup(path);click(path.last(),layerProperties_,true);
-        workflowArtifacts_["ctrl_dialog"]=QJsonObject{{"marked_as_dialog",studioMenuOpensDialog(layerProperties_)},{"menu_visible",path.last()->isVisible()},{"window_opened",layerDialog_->isVisible()}};
-        layerDialog_->close();for(auto* menu:path)menu->hide();
+        path=pathFor(stationEditorAction_);popup(path);click(path.last(),stationEditorAction_,true);
+        workflowArtifacts_["ctrl_dialog"]=QJsonObject{{"marked_as_dialog",studioMenuOpensDialog(stationEditorAction_)},{"menu_visible",path.last()->isVisible()},{"window_opened",stationEditor_&&stationEditor_->isVisible()}};
+        if(stationEditor_)stationEditor_->close();
+        for(auto* menu:path)menu->hide();
 
         QJsonArray guides;auto* tutorial=findAction("tutorial");
         for(const auto& language:QStringList{"zh","en"}){
@@ -592,7 +594,7 @@ void MainWindow::auditMenuInteraction(){
                         const auto copy=explanation(actionDemo);
                         auto* sample=windowExample(actionDemo);
                         const bool openedSchematic=staysInPreview(sample)&&
-                            sample->widget()->objectName()=="TutorialWindowSchematic"&&!layerDialog_->isVisible();
+                            sample->widget()->objectName()=="TutorialWindowSchematic"&&(!stationEditor_||!stationEditor_->isVisible());
                         replay->click();
                         examples.append(QJsonObject{{"kind",demoTabs->tabData(i).toString()},{"result",result},
                             {"menu_open",menuOpen},{"changed",before!=after},{"visible",visible},

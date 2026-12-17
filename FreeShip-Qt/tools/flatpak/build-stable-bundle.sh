@@ -26,8 +26,8 @@ cp -a "$qt/src/app/languages" "$payload/languages"
 install -m644 "$qt/COPYING" "$qt/NOTICE.md" "$payload"
 install -Dm644 "$qt/src/app/assets/brand/freeship26.png" \
     "$out/stage/files/share/icons/hicolor/256x256/apps/$id.png"
-# The matching .flatpak base supplies its Qt/Wine runtime, bridge resources,
-# examples, calculator dependencies, and desktop metadata.
+python3 "$qt/tools/linux/desktop_metadata.py" "$out/stage/files/share" "$id"
+# The base supplies the Qt/Wine runtime, bridge resources, examples and calculator dependencies.
 python3 - "$payload/build-manifest.json" "$qt" "$version" "$revision" <<'PY'
 from pathlib import Path
 import json, subprocess, sys

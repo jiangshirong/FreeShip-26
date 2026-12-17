@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<MainWindow> probe;
     std::unique_ptr<DocumentWorkspace> workspace;
     if(!verification || arguments.value(1)=="--verify-document-windows"||arguments.value(1)=="--verify-exchange-tabs"||
-       arguments.value(1)=="--verify-startup-tabs"){
+       arguments.value(1)=="--verify-startup-tabs"||arguments.value(1)=="--verify-openfoam"){
         app.setQuitOnLastWindowClosed(false);workspace=std::make_unique<DocumentWorkspace>(!verification);
     }else probe=std::make_unique<MainWindow>(nullptr,false);
     MainWindow& window=workspace ? *workspace->addDocument() : *probe;
@@ -151,11 +151,9 @@ int main(int argc, char** argv) {
     if(verification&&!workspace&&arguments[1]!="--verify-window-startup")window.setWindowState(Qt::WindowMaximized);
     const auto enableExternalOpen=[&]{
         launches.ready([&](const QStringList& paths){
-            auto* doc=workspace->active();
-            if(!doc)return;
             if(workspace->isMinimized())workspace->setWindowState(workspace->windowState() & ~Qt::WindowMinimized);
             workspace->raise();workspace->activateWindow();
-            for(const auto& path:paths)doc->openDocument(path);
+            workspace->openDocuments(paths);
         });
     };
     if(arguments.size()==4 && arguments[1]=="--verify-document-windows"){
@@ -163,6 +161,10 @@ int main(int argc, char** argv) {
         QTimer::singleShot(0,&window,[&]{window.verifyDocumentWindows(arguments[2],arguments[3]);});
     } else if (windowStartup) {
         verifyStudioWindowStartup(&window,arguments.last());
+    } else if (arguments.size() == 4 && arguments[1] == "--verify-openfoam") {
+        workspace->resize(1280,820);
+        workspace->show();
+        QTimer::singleShot(0, &window, [&] { window.verifyOpenFoam(arguments[2], arguments[3]); });
     } else if (arguments.size() == 4 && arguments[1] == "--verify-workflow") {
         QTimer::singleShot(0, &window, [&] { window.verifyWorkflow(arguments[2], arguments[3]); });
     } else if (arguments.size() == 4 && (arguments[1] == "--verify-editing" || arguments[1] == "--verify-point-transform")) {

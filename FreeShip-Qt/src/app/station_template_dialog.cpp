@@ -848,7 +848,7 @@ void StationTemplateDialog::configurePdf() {
     scale.numerator.setValue(pdfScale_.numerator);
     scale.denominator.setValue(pdfScale_.denominator);
     options.addScale(&scale);
-    options.fit.setChecked(pdfScale_.fit);
+    scale.setFitSinglePage(pdfScale_.fit);
 
     QLabel pages;
     pages.setObjectName("StationPdfPageCount");
@@ -856,21 +856,17 @@ void StationTemplateDialog::configurePdf() {
     const auto sheets=sheets_;
     const auto selectedLayout=[&]{return PdfLayout(layout.currentData().toInt());};
     const auto selectedScale=[&]{return frames::PdfScale{scale.numerator.value(),scale.denominator.value(),
-        options.fit.isChecked()};};
+        scale.fitsSinglePage()};};
     QList<frames::PdfPage> previewPages;
     double divisor=1;
     const auto showPage=[&]{
         if(previewPages.isEmpty())return;
-        const auto page=previewPages.at(options.pageNumber.value()-1);
+        const auto page=previewPages.at(options.previewPage());
         const auto mode=selectedLayout();
         const auto ratio=selectedScale();
         const auto labels=sheetLabels(mode);
         const auto paper=frames::firstPdfPaper(sheets.at(page.station),mode,divisor,ratio.fit);
         const auto caption=ratio.fit?labels.fitScale:QStringLiteral("%1:%2").arg(ratio.numerator,0,'g',15).arg(ratio.denominator,0,'g',15);
-        {
-            const QSignalBlocker quiet(&options.station);
-            options.station.setCurrentIndex(page.station);
-        }
         options.setPageDimensions(paper);
         options.preview.showPage(paper,1./divisor,2*int(mode)+int(page.guide),[&sheets,labels,mode,caption,page](QPainter& p,QSizeF size,double k){
             frames::paintPdfPage(p,sheets.at(page.station),labels,mode,1./k,size,caption,page);
@@ -878,43 +874,36 @@ void StationTemplateDialog::configurePdf() {
     };
     const auto refreshPages=[&]{
         const auto mode=selectedLayout();const auto ratio=selectedScale();
-        const int previousStation=options.station.currentIndex();
-        const int pageWithinStation=std::max(0,options.pageNumber.value()-options.station.currentData().toInt());
+        const int previousPage=options.previewPage();
+        const int previousStation=previewPages.isEmpty()?-1:previewPages.at(previousPage).station;
+        int pageWithinStation=0;
+        for(int i=previousPage;i>0 && previewPages.at(i-1).station==previousStation;--i)++pageWithinStation;
         divisor=frames::pdfDivisor(sheets,ratio,mode);
-        scale.showFitRatio(ratio.fit,divisor);
+        scale.showFitRatio(divisor);
         previewPages=frames::pdfPages(sheets,mode,divisor);
         const bool fits=!previewPages.isEmpty();
         pages.setText(fits?options.locale().toString(previewPages.size()):uiText("超过 500 页"));
         options.confirm()->setEnabled(fits);
-        options.setPageCount(int(previewPages.size()));
-        if(!fits){options.station.hide();options.stationSummary.hide();options.setPageDimensions({});options.preview.clearPage();return;}
-        const QSignalBlocker stationGuard(&options.station),pageGuard(&options.pageNumber);
-        options.station.clear();options.station.setAccessibleName(uiText("横剖站"));
+        QStringList stations;
+        int selected=0;
         for(int index=0;index<previewPages.size();++index){
             const auto& page=previewPages.at(index);
-            if(index&&previewPages.at(index-1).station==page.station)continue;
             const auto& sheet=sheets.at(page.station);
             const auto name=sheet.number==0?QString(uiText("中心纵板")):
                 QStringLiteral("%1 %2").arg(uiText("站")).arg(sheet.number);
-            options.station.addItem(QString(uiText("%1 · %2 张")).arg(name).arg(page.sheets),index+1);
+            stations.append(QString(uiText("%1 · %2 张")).arg(name).arg(page.sheets));
+            if(page.station==previousStation && pageWithinStation>=0){
+                selected=index;
+                --pageWithinStation;
+            }
         }
-        options.station.setVisible(options.station.count()>1);
-        options.stationSummary.setVisible(options.station.count()==1);
-        options.stationSummary.setText(options.station.itemText(0));
-        const int stationIndex=std::max(0,previousStation);
-        options.station.setCurrentIndex(stationIndex);
-        const int first=options.station.currentData().toInt();
-        const int next=stationIndex+1<options.station.count()?
-            options.station.itemData(stationIndex+1).toInt():options.pageNumber.maximum()+1;
-        options.pageNumber.setValue(std::min(first+pageWithinStation,next-1));
+        options.setPageCount(int(previewPages.size()),stations,selected);
+        if(!fits){options.setPageDimensions({});options.preview.clearPage();return;}
         showPage();
     };
-    connect(&options.pageNumber,&QSpinBox::valueChanged,&options,showPage);
-    connect(&options.station,&QComboBox::currentIndexChanged,&options,[&]{
-        options.pageNumber.setValue(options.station.currentData().toInt());showPage();
-    });
+    connect(&options.pageList,&QTableWidget::currentCellChanged,&options,showPage);
     connect(&layout,&QComboBox::currentIndexChanged,&options,refreshPages);
-    connect(&options.fit,&QCheckBox::toggled,&options,refreshPages);
+    scale.onFitChanged=refreshPages;
     connect(&scale.numerator,&QDoubleSpinBox::valueChanged,&options,refreshPages);
     connect(&scale.denominator,&QDoubleSpinBox::valueChanged,&options,refreshPages);
     refreshPages();

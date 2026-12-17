@@ -788,7 +788,9 @@ class Builder {
                         }
                 }
     }
-    LinesplanOutput run(const QString& cacheDirectory,const QByteArray& engine,const DisplayReady& displayReady,bool displayOnly) {
+    LinesplanOutput run(const QString& cacheDirectory,const QByteArray& engine,const DisplayReady& displayReady,
+                        bool displayOnly,const OpeningMeshReady& openingReady={}) {
+        if(openingReady&&mesh.faces.size()>=16000)openingReady(mesh);
         // The display envelope only reads the immutable refined mesh. Its
         // serialization can overlap section indexing and spline sampling.
         const auto buildDisplay=[&]{
@@ -921,10 +923,11 @@ QByteArray previewSectionDisplay(const DocumentInput& input,LocalGeometry& geome
     geometry.updatePreviewPoints(input.geometry);Builder builder(input,geometry);
     return builder.run({},{},{},true).sectionDisplay;
 }
-LinesplanOutput buildLinesplan(const DocumentInput &document,const QString& sectionCache,const QByteArray& engine,const DisplayReady& displayReady,bool displayOnly) {
+LinesplanOutput buildLinesplan(const DocumentInput &document,const QString& sectionCache,const QByteArray& engine,
+                               const DisplayReady& displayReady,bool displayOnly,const OpeningMeshReady& openingReady) {
     QElapsedTimer timer;timer.start();LocalGeometry geometry(document.geometry,sectionCache,engine);Builder builder(document,geometry);
     const auto subdivisionMs=timer.nsecsElapsed()/1e6;
-    auto result=builder.run(sectionCache,engine,displayReady,displayOnly);geometry.save();
+    auto result=builder.run(sectionCache,engine,displayReady,displayOnly,openingReady);geometry.save();
     const auto local=geometry.diagnostics();for(auto it=local.begin();it!=local.end();++it)result.diagnostics[it.key()]=it.value();
     result.diagnostics["subdivision_ms"]=subdivisionMs;return result;
 }

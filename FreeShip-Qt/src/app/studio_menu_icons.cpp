@@ -8,10 +8,10 @@
 #include <cmath>
 
 QStringList studioSupplementIconKeys(){return {"History","LightTools","HeavyTools","Undo","Redo","Wireframe","InspectControlFaces","InspectLineTypes","GaussianCurvature","Developability","Zebra",
-    "BackgroundImage","CropFrame","PickColor","Blend","Tolerance","Coordinates","CoordinateX","CoordinateY","CoordinateZ","CoordinateOff","Resistance","Propeller","Person","Copy",
+    "BackgroundImage","CropFrame","PickColor","Blend","Tolerance","Coordinates","CoordinateX","CoordinateY","CoordinateZ","CoordinateOff","Resistance","OpenFoamCase","Propeller","Person","Copy",
     "MessageQuestion","MessageInformation","MessageWarning","MessageCritical","MessageSuccess",
-    "LayerVisible","LayerHidden","PlatePiece","ResultsTable","AdjacentFaces","EdgeCrease","FaceVertices","PointType",
-    "HydroDisplacement","HydroSectionalAreas","HydroMetacentre","HydroFlotation","HydroLateralArea",
+    "LayerVisible","LayerHidden","PlatePiece","FiberglassLaminate","MoldRelease","ResultsTable","AdjacentFaces","EdgeCrease","FaceVertices","PointType",
+    "Legend","HydroDisplacement","HydroSectionalAreas","HydroMetacentre","HydroFlotation","HydroLateralArea",
     "PrintPreviewFitWidth","PrintPreviewFitPage","PrintPreviewZoomIn","PrintPreviewZoomOut",
     "PrintPreviewPrevious","PrintPreviewNext","PrintPreviewOverview","PrintPreviewSetup","PrintPreviewPrint"};}
 namespace {
@@ -29,7 +29,13 @@ public:
         p->translate(QRectF(rect).center()-QPointF(side/2,side/2));p->scale(side/24,side/24);
         const auto ink=studioColor(mode==QIcon::Disabled?0x91a29b:0x315f56);p->setPen(QPen(ink,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));p->setBrush(Qt::NoBrush);
         auto line=[&](qreal x,qreal y,qreal xx,qreal yy){p->drawLine(QPointF(x,y),QPointF(xx,yy));};
-        if(key_=="HydroDisplacement"){
+        if(key_=="Legend"){
+            p->setBrush(ink);
+            p->drawEllipse(QPointF(5,5),2,2);
+            p->drawRect(QRectF(3,10,4,4));
+            line(2,19,8,19);
+            for(int y:{5,12,19})line(11,y,22,y);
+        }else if(key_=="HydroDisplacement"){
             QPainterPath section;section.moveTo(3,5);section.cubicTo(4,11,6,20,12,20);
             section.cubicTo(18,20,20,11,21,5);
             p->drawPath(section);line(2,10,22,10);
@@ -119,6 +125,27 @@ public:
             plate.closeSubpath();
             p->setBrush(studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
             p->drawPath(plate);
+        }else if(key_=="FiberglassLaminate"){
+            p->drawPolyline(QPolygonF{{2.5,13.3},{12,17.9},{21.5,13.3}});
+            p->drawPolyline(QPolygonF{{2.5,17.4},{12,22},{21.5,17.4}});
+            p->setBrush(studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
+            p->drawPolygon(QPolygonF{{2.5,9},{12,4},{21.5,9},{12,13.6}});
+            line(7.9,9.1,11.3,7.4);
+            line(11.7,10.8,15.7,8.8);
+        }else if(key_=="MoldRelease"){
+            QPainterPath mold;
+            mold.moveTo(2.5,12.5);
+            mold.lineTo(6,12.5);
+            mold.cubicTo(6.7,16,8.7,17.8,12,17.8);
+            mold.cubicTo(15.3,17.8,17.3,16,18,12.5);
+            mold.lineTo(21.5,12.5);
+            mold.lineTo(21.5,21.5);
+            mold.lineTo(2.5,21.5);
+            mold.closeSubpath();
+            p->setBrush(studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
+            p->drawPath(mold);
+            line(12,13,12,3);
+            p->drawPolyline(QPolygonF{{8.5,6.5},{12,3},{15.5,6.5}});
         }else if(key_=="ResultsTable"){
             p->fillRect(QRectF(3.5,5,17,4.5),studioColor(mode==QIcon::Disabled?0xedf1ee:0xe4f0e9));
             p->drawRoundedRect(QRectF(3,4.5,18,15),1.2,1.2);
@@ -236,6 +263,16 @@ public:
             p->drawEllipse(QRectF(4,4,16,16));line(6.5,17.5,17.5,6.5);
         }else if(key_=="Resistance"){
             for(int y:{7,13,19}){QPainterPath path;path.moveTo(3,y);path.cubicTo(7,y-3,9,y+3,13,y);path.cubicTo(16,y-2,18,y+1,21,y);p->drawPath(path);}
+        }else if(key_=="OpenFoamCase"){
+            p->setBrush(studioColor(0xe4f0e9));
+            p->drawPolygon(QPolygonF{{2.5,5},{9,5},{11.5,8},{21.5,8},{21.5,20},{2.5,20}});
+            for(qreal y:{12.,16.5}){
+                QPainterPath wave;
+                wave.moveTo(6,y);
+                wave.cubicTo(8,y-2,10,y-2,12,y);
+                wave.cubicTo(14,y+2,16,y+2,18,y);
+                p->drawPath(wave);
+            }
         }else if(key_=="Propeller"){
             p->translate(12,12);p->setBrush(QColor(mode==QIcon::Disabled?"#d8e1dc":"#dcece4"));
             for(int i=0;i<3;++i){QPainterPath blade;blade.moveTo(0,-2);blade.cubicTo(-4,-4,-6,-10,-1,-10);blade.cubicTo(4,-10,4,-4,1,-2);p->drawPath(blade);p->rotate(120);}

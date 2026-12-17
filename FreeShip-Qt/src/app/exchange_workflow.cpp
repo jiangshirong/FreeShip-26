@@ -94,6 +94,10 @@ QJsonArray observeCurveNavigation(CurveImportPanel& panel,bool dense){
     return evidence;
 }
 
+bool manualMarkVisible(QLineEdit* value) {
+    const auto* mark=value->findChild<QWidget*>("studio_numeric_pencil");
+    return mark&&mark->isVisibleTo(value)&&value->textMargins().left()>=mark->width();
+}
 void clickNumberInput(QLineEdit* value) {
     const auto point = value->rect().center();
     for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
@@ -317,7 +321,9 @@ void MainWindow::exchangeStep(const QString& method){
                     clickNumberInput(field);
                     field->setText("0");
                     workflowCase(key+".wave-zero-is-manual", !field->isReadOnly() && field->text()=="0");
+                    workflowCase(key+".wave-pencil-manual",manualMarkVisible(field));
                     input->automatic->click();
+                    workflowCase(key+".wave-pencil-auto",!manualMarkVisible(field)&&!field->textMargins().left());
                     workflowCase(key+".wave-default-restored", input->isAutomatic() && field->text().toDouble()==expected);
                     clickNumberInput(field);
                     workflowCase(key+".wave-manual-retained", field->text()=="0");
@@ -462,9 +468,11 @@ void MainWindow::exchangeStep(const QString& method){
                     workflowCase(key+".manual-enables-input",!relative->isChecked()&&value->isVisible()&&value->isEnabled()&&
                                  !value->isReadOnly()&&value->text()==displayed);
                     value->setText("2.5");
+                    workflowCase(key+".obj-pencil-manual",manualMarkVisible(value));
                     QEventLoop loop;QTimer::singleShot(210,&loop,&QEventLoop::quit);loop.exec(QEventLoop::ExcludeUserInputEvents);
                     d->grab().save(workflowOutput_+"/views/"+key+"-manual.png");
                     relative->click();
+                    workflowCase(key+".obj-pencil-auto",!manualMarkVisible(value)&&!value->textMargins().left());
                     workflowCase(key+".relative-restores-automatic-value",relative->isChecked()&&value->isVisible()&&
                                  value->isReadOnly()&&value->text()==displayed);
                 }
@@ -501,7 +509,9 @@ void MainWindow::exchangeStep(const QString& method){
                                  !value->isReadOnly() && value->text() == computed);
                     value->setText("5");
                     workflowCase(key+".manual-column-valid", value->hasAcceptableInput());
+                    workflowCase(key+".surface-pencil-manual",manualMarkVisible(value));
                     automatic->click();
+                    workflowCase(key+".surface-pencil-auto",!manualMarkVisible(value)&&!value->textMargins().left());
                     workflowCase(key+".back-to-curve-count", value->isReadOnly() && value->text() == computed);
                     clickNumberInput(value);
                     workflowCase(key+".manual-column-retained", value->text() == "5");

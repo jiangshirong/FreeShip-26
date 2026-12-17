@@ -28,3 +28,10 @@ inline ModelingLengthUnit modelingLengthUnit(const QString& modelUnits) {
     if (metricModelingInMillimetres()) return {QStringLiteral("mm"), 1000.};
     return {QStringLiteral("m"), 1.};
 }
+
+// Equipment and arrangement dimensions are stored in metres, even in an
+// imperial FBM whose editable hull coordinates are stored in feet.
+inline ModelingLengthUnit arrangementLengthUnit(const QString& modelUnits) {
+    if(modelUnits=="imperial")return {QStringLiteral("ft"),1./.3048};
+    return modelingLengthUnit(modelUnits);
+}

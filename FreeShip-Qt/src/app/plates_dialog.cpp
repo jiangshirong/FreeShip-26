@@ -6,14 +6,20 @@
 #include "spreadsheet_transfer.h"
 #include "pdf_scale_inputs.h"
 #include "pdf_export_dialog.h"
+#include "paper_model_pdf.h"
 #include "core/paper_tiles.h"
 #include "plate_assembly.h"
 #include "table_number.h"
 #include "text_style.h"
 #include "model_session.h"
 #include "studio_ui.h"
+#include "studio_motion.h"
+#include <QToolButton>
+#include <QAction>
 #include "studio_automatic_number.h"
 #include "studio_read_ui.h"
+#include "studio_reserved_space.h"
+#include "studio_sliding_choice.h"
 #include "rotation_spotlight.h"
 #include "render/winding_contours.h"
 #include <QCheckBox>
@@ -364,6 +370,9 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         const auto refreshFormat=[control,pair]{setStudioFormatButton(control,pair.second,uiText("导出 ")+uiText(pair.first)+" ("+pair.second.toUpper()+")");};
         refreshFormat();bindUiRefresh(control,refreshFormat);
     }
+    auto* paperModel=button(uiText("纸模纸样"),"paper_model",[this]{choosePaperModel();});
+    paperModel->setIcon(studioFormatWindowIcon("PDF"));
+    bindUiText(paperModel,"text","纸模纸样");
     tools->addStretch();
     rotationPresets_=new QWidget(this);
     auto* presetLayout=new QHBoxLayout(rotationPresets_);presetLayout->setContentsMargins(0,0,0,0);
@@ -410,11 +419,6 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
     sidebarSplit->addWidget(layerPanel);
     auto* sidebar=new QWidget;auto* side=new QVBoxLayout(sidebar);
     side->setSizeConstraint(QLayout::SetMinimumSize);
-    auto toggle=[&](QString text,QString field,bool checked){auto*c=new QCheckBox(text);c->setChecked(checked);c->setProperty("plate_display",field);side->addWidget(c);connect(c,&QCheckBox::toggled,this,[this]{updateItems();});return c;};
-    fill_=toggle(uiText("填色"),"fill",true);submerged_=toggle(uiText("水下着色"),"submerged",true);interior_=toggle(uiText("内部边"),"interior",false);errors_=toggle({},"errors",false);
-    bindUiText(errors_,"text","边长误差");
-    names_=toggle(uiText("板片名称"),"names",true);dimensions_=toggle(uiText("角点坐标（当前布局）"),"dimensions",false);boxes_=toggle(uiText("包围框"),"boxes",false);
-    const QStringList labels{uiText("横剖线"),uiText("纵剖线"),uiText("水线"),uiText("斜剖线")};for(int i=0;i<4;++i)sections_[i]=toggle(labels[i],"section"+QString::number(i+1),true);
     auto* gridForm=new QFormLayout;side->addLayout(gridForm);
     for (int axis = 0; axis < 2; ++axis) {
         const QString caption = axis ? "网格间距 Y" : "网格间距 X";
@@ -477,7 +481,47 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
             if(plate->cacheMode()!=mode)plate->setCacheMode(mode);
         }
     };
+    auto* overlayLayout=new QVBoxLayout(view_->viewport());
+    overlayLayout->setContentsMargins(10,10,10,10);
+    auto* viewRow=new QHBoxLayout;
+    viewRow->setSpacing(8);
+    overlayLayout->addLayout(viewRow);
+    overlayLayout->setSizeConstraint(QLayout::SetNoConstraint);
+    viewButton_=new QToolButton(view_->viewport());
+    viewButton_->setObjectName("PlateViewButton");
+    viewButton_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    viewButton_->setIcon(studioIcon("Observe"));
+    viewButton_->setMinimumHeight(32);
+    setStudioStyle(viewButton_,"QToolButton#PlateViewButton::menu-indicator { image:none; width:0; height:0; }");
+    bindUiText(viewButton_,"text","视图");
+    auto* menu=new QMenu(viewButton_);
+    menu->setObjectName("PlateViewMenu");
+    auto toggle=[this,menu](const char* label,const char* icon,const char* field,bool checked){
+        auto* action=menu->addAction(studioIcon(icon),QString{});
+        bindUiText(action,"text",label);
+        action->setProperty("plate_display",QString::fromLatin1(field));
+        action->setCheckable(true);
+        action->setChecked(checked);
+        connect(action,&QAction::toggled,this,[this]{updateItems();});
+        return action;
+    };
+    fill_=toggle("填色","FillColor","fill",true);
+    submerged_=toggle("水下着色","Waterlines","submerged",true);
+    interior_=toggle("内部边","InteriorEdges","interior",false);
+    errors_=toggle("边长误差","CheckEdges","errors",false);
+    names_=toggle("板片名称","PartName","names",true);
+    dimensions_=toggle("角点坐标（当前布局）","Dimensions","dimensions",false);
+    boxes_=toggle("包围框","CropFrame","boxes",false);
+    sections_[0]=toggle("横剖线","Stations","section1",true);
+    sections_[1]=toggle("纵剖线","Buttocks","section2",true);
+    sections_[2]=toggle("水线","Waterlines","section3",true);
+    sections_[3]=toggle("斜剖线","Diagonals","section4",true);
+    studio_motion::installMenu(menu);
+    viewButton_->setMenu(menu);
+    viewButton_->setPopupMode(QToolButton::InstantPopup);
+    viewRow->addWidget(viewButton_,0,Qt::AlignVCenter);
     auto* errorLegend=new QFrame(view_->viewport());
+    errorLegend_=errorLegend;
     errorLegend->setObjectName("PlateEdgeErrorLegend");
     errorLegend->setAttribute(Qt::WA_TransparentForMouseEvents);
     setStudioStyle(errorLegend,"QFrame#PlateEdgeErrorLegend { background:#ffffff; border:1px solid #d8e2dc; border-radius:5px; }");
@@ -497,9 +541,11 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
         bindUiText(label,"text",caption);
         legendRow->addWidget(label);
     }
-    errorLegend->move(10,10);
+    viewRow->addWidget(errorLegend,0,Qt::AlignVCenter);
+    viewRow->addStretch();
+    overlayLayout->addStretch();
     errorLegend->setVisible(errors_->isChecked());
-    connect(errors_,&QCheckBox::toggled,errorLegend,&QWidget::setVisible);
+    connect(errors_,&QAction::toggled,errorLegend,&QWidget::setVisible);
     const auto openPlateMenu=[this](int row,QPoint global){
         if(!data_||session_.busy())return;
         if(row<0)row=currentPlate();
@@ -601,7 +647,8 @@ PlatesDialog::PlatesDialog(ModelSession& session,bool hidden,QWidget* parent):QD
             const auto sceneToView=painter->worldTransform();
             painter->resetTransform();
             const QRectF viewport=view_->viewport()->rect();
-            QVector<QRectF> occupied;
+            QVector<QRectF> occupied{viewButton_->geometry()};
+            if(!errorLegend_->isHidden())occupied.append(errorLegend_->geometry());
             for(const auto& name:namePlacements_)occupied.append(name.rect);
             for(int plate:{seam.left,seam.right}){
                 if(!items_[plate]->isVisible())continue;
@@ -808,13 +855,14 @@ void PlatesDialog::refreshState(){
     else if(!idle&&property("calculation_was_queued").toBool())status_->setMessage(uiText("正在生成展开图…"),StudioMessageRole::Feedback,true);
     setProperty("calculation_was_queued",session_.calculationQueued());
     for(auto* button:findChildren<QPushButton*>()){
-        if(button->property("plates_action").isValid())button->setEnabled(idle&&visible);
+        if(const auto action=button->property("plates_action");action.isValid())
+            button->setEnabled(idle&&visible&&(action!="paper_model"||session_.calculationSnapshotCurrent()));
     }
     for(auto* widget:findChildren<QWidget*>()){
         const auto field=widget->property("plate_field").toString();
         if(!field.isEmpty())widget->setEnabled(idle&&result);
-        if(widget->property("plate_display").isValid())widget->setEnabled(idle&&result);
     }
+    viewButton_->setEnabled(idle&&result);
     fontSize_->setEnabled(idle&&result);
     refreshRotationGuide(idle&&visible);
 }
@@ -1082,7 +1130,8 @@ void PlatesDialog::drawPlateNames(QPainter& painter){
         namePlacements_.clear();
         QVector<int> visible;
         QRectF visibleArea(QPointF{},size);
-        QVector<QRectF> occupied;
+        QVector<QRectF> occupied{viewButton_->geometry()};
+        if(!errorLegend_->isHidden())occupied.append(errorLegend_->geometry());
         PlateNameSpace space(size);
         {
             QPainter mask(&space.mask());
@@ -1217,7 +1266,16 @@ void PlatesDialog::updateItems(){if(!data_||updating_)return;hovered_={};updatin
     view_->viewport()->update();
 }
 void PlatesDialog::fit(){if(!data_)return;hovered_={};QRectF rect;for(auto*i:items_)if(i->isVisible())rect=rect.united(i->sceneBoundingRect());if(rect.isEmpty())return;
-    const auto d=qMax(rect.width(),rect.height())*.04;scene_->setSceneRect(rect.adjusted(-d,-d,d,d));view_->fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);}
+    const auto d=qMax(rect.width(),rect.height())*.04;
+    // Reserve the overlay row even when the error key is off. Toggling
+    // it then leaves the camera unchanged and the upper edge accessible.
+    const auto size=view_->viewport()->size();
+    const int top=qMin(size.height()/3,18+qMax(viewButton_->sizeHint().height(),errorLegend_->sizeHint().height()));
+    const auto unitsPerPixel=qMax((rect.width()+2*d)/qMax(1,size.width()-4),
+                                  (rect.height()+2*d)/qMax(1,size.height()-top-4));
+    scene_->setSceneRect(rect.adjusted(-d,-d-top*unitsPerPixel,d,d));
+    view_->fitInView(scene_->sceneRect(),Qt::KeepAspectRatio);
+}
 QJsonObject PlatesDialog::result()const{return data_?data_->json():QJsonObject{};}
 QJsonObject PlatesDialog::measureDrag(){
     // Only called by the private --verify-plates workflow on an isolated desktop.
@@ -1518,6 +1576,149 @@ std::shared_ptr<PlatesDialog::PdfSheet> PlatesDialog::pdfSheet(bool prepare) {
     return sheet;
 }
 
+void PlatesDialog::choosePaperModel() {
+    using namespace fs::paper_model;
+    if(!data_||!resultModel_||!session_.calculationSnapshotCurrent()||hasPendingStudioDialog(this))return;
+    PdfExportDialog options(this);
+    options.setObjectName("PaperModelPdfSettings");
+    options.setWindowTitle(uiText("纸模纸样"));
+    setStudioFormatButton(options.confirm(),"PDF",uiText("导出 PDF"));
+    bindUiText(options.confirm(),"toolTip","导出 PDF");
+    bindUiText(options.confirm(),"accessibleName","导出 PDF");
+    const auto revision=resultModel_->revision;
+    const auto document=resultModel_->documentId;
+    const auto source=std::make_shared<const fs::DevelopedPlates>(*data_);
+    const auto path=QFileInfo(session_.modelPath()).dir().filePath("native-input.json");
+    auto current=[&]{
+        return session_.calculationSnapshotCurrent()&&resultModel_&&resultModel_->documentId==document&&resultModel_->revision==revision;
+    };
+
+    QLabel paperSize(QStringLiteral("A4 · 297 × 210 mm"));
+    QLabel paperLabel(uiText("纸张"));
+    options.pageOptions.addRow(&paperLabel,&paperSize);
+    StudioOptionButtons joint(&options);
+    joint.setObjectName("PaperModelJoint");
+    joint.addItem(uiText("折舌"),0);
+    joint.addItem(uiText("内贴纸条"),1);
+    QLabel jointLabel(uiText("接缝"));
+    options.pageOptions.addRow(&jointLabel,&joint);
+    QDoubleSpinBox width,stock;
+    width.setObjectName("PaperModelJointWidth");
+    stock.setObjectName("PaperModelStock");
+    width.setRange(1,30);width.setDecimals(1);width.setValue(5);
+    stock.setRange(.05,5);stock.setDecimals(2);stock.setValue(.25);
+    for(auto* field:{&width,&stock})field->setKeyboardTracking(false);
+    QLabel widthLabel(uiText("折舌宽度 (mm)"));
+    options.pageOptions.addRow(&widthLabel,&width);
+    QCheckBox supports(uiText("横向撑板"));
+    supports.setObjectName("PaperModelSupports");
+    supports.setChecked(true);
+    options.pageOptions.addRow(&supports);
+    QLabel stockLabel(uiText("纸板厚度 (mm)"));
+    options.pageOptions.addRow(&stockLabel,&stock);
+    PdfScaleInputs ratio(QStringLiteral("PaperModel"));
+    ratio.denominator.setValue(20);
+    options.addScale(&ratio);
+    QLabel pages;
+    options.scaleOptions.addRow(uiText("页数"),&pages);
+    auto* status=new StudioMessage(StudioMessageRole::Feedback);
+    options.addPreviewFooter(new StudioMessageSlot(status,4,10));
+    std::shared_ptr<Sheets> sheet;
+    std::shared_ptr<std::atomic_bool> token;
+    QTimer debounce;
+    debounce.setSingleShot(true);
+    debounce.setInterval(180);
+    const auto refreshPage=[&]{
+        if(!sheet||!sheet->count())return;
+        options.preview.showPage(QSizeF(Sheets::width,Sheets::height),1.,0,
+            [result=sheet,page=options.previewPage()](QPainter& painter,QSizeF,double){result->paint(painter,page);});
+    };
+    const auto queue=[&]{
+        if(token)token->store(true);
+        ratio.showFitRatio(sheet?sheet->scaleDivisor():0.);
+        options.confirm()->setEnabled(false);
+        status->setMessage(uiText("正在生成预览…"),StudioMessageRole::Feedback,true);
+        debounce.start();
+    };
+    using Result=std::pair<std::shared_ptr<Sheets>,QString>;
+    connect(&debounce,&QTimer::timeout,&options,[&]{
+        const Settings settings{ratio.numerator.value(),ratio.denominator.value(),width.value(),stock.value(),
+                                joint.currentIndex()==1?Joint::Strips:Joint::Tabs,supports.isChecked(),
+                                ratio.fitsSinglePage()};
+        token=std::make_shared<std::atomic_bool>(false);
+        auto cancel=token;
+        auto* watcher=new QFutureWatcher<Result>(&options);
+        connect(watcher,&QFutureWatcher<Result>::finished,&options,[&,watcher,cancel]{
+            watcher->deleteLater();
+            if(cancel->load())return;
+            const auto [result,error]=watcher->result();
+            if(!error.isEmpty()||!current()){
+                const auto message=error.isEmpty()?uiText("船模版本已更改，请重新展开板片。"):uiText(error);
+                status->setMessage(message,StudioMessageRole::Warning);
+                sheet.reset();pages.clear();options.setPageCount(0);options.preview.clearPage();
+                ratio.showFitRatio(0.);
+                return;
+            }
+            sheet=result;
+            ratio.showFitRatio(sheet->scaleDivisor());
+            options.setPageCount(sheet->count());
+            pages.setText(options.locale().toString(sheet->count()));
+            options.confirm()->setEnabled(sheet->count()>0);
+            if(sheet->warning().isEmpty())status->hide();
+            else status->setMessage(sheet->warning(),StudioMessageRole::Warning);
+            refreshPage();
+        });
+        auto promise=std::make_shared<QPromise<Result>>();
+        watcher->setFuture(promise->future());
+        QThreadPool::globalInstance()->start([source,path,document,revision,settings,cancel,promise]{
+            promise->start();
+            Result result;
+            try{result.first=prepare(*source,path,document,revision,settings,*cancel);}
+            catch(const std::exception& e){result.second=QString::fromUtf8(e.what());}
+            promise->addResult(std::move(result));
+            promise->finish();
+        });
+    });
+    double tabWidth=5,stripWidth=10;
+    int previous=0;
+    connect(&joint,&StudioOptionButtons::currentIndexChanged,&options,[&](int index){
+        if(previous==0)tabWidth=width.value();
+        else stripWidth=width.value();
+        previous=index;
+        const QSignalBlocker block(&width);
+        width.setValue(index?stripWidth:tabWidth);
+        widthLabel.setText(index?uiText("纸条总宽 (mm)"):uiText("折舌宽度 (mm)"));
+        queue();
+    });
+    connect(&supports,&QCheckBox::toggled,&options,[&](bool value){stock.setEnabled(value);queue();});
+    for(auto* field:std::array<QDoubleSpinBox*,4>{&width,&stock,&ratio.numerator,&ratio.denominator})
+        connect(field,&QDoubleSpinBox::valueChanged,&options,queue);
+    ratio.onFitChanged=queue;
+    connect(&options.pageList,&QTableWidget::currentCellChanged,&options,refreshPage);
+    bindUiRefresh(&options,[&]{
+        options.setWindowTitle(uiText("纸模纸样"));
+        paperLabel.setText(uiText("纸张"));
+        jointLabel.setText(uiText("接缝"));
+        joint.setItemText(0,uiText("折舌"));
+        joint.setItemText(1,uiText("内贴纸条"));
+        widthLabel.setText(joint.currentIndex()==1?uiText("纸条总宽 (mm)"):uiText("折舌宽度 (mm)"));
+        supports.setText(uiText("横向撑板"));
+        stockLabel.setText(uiText("纸板厚度 (mm)"));
+        options.setPageCount(sheet?sheet->count():0);
+        refreshPage();
+    });
+    queue();
+    const bool accepted=runStudioDialog(options)==QDialog::Accepted;
+    if(token)token->store(true);
+    if(!accepted||!sheet)return;
+    auto target=studioSaveFile(this,uiText("保存纸模纸样"),preferenceFileLocation("export",uiText("纸模纸样.pdf")),"PDF (*.pdf)");
+    if(target.isEmpty())return;
+    if(QFileInfo(target).suffix().isEmpty())target+=".pdf";
+    const auto error=current()?sheet->write(target):uiText("船模版本已更改，请重新展开板片。");
+    status_->setMessage(error.isEmpty()?uiText("已保存到：")+target:error,
+                        error.isEmpty()?StudioMessageRole::Feedback:StudioMessageRole::Warning);
+}
+
 void PlatesDialog::chooseExport(const QString& format){
     if(!data_)return;
     std::shared_ptr<PdfSheet> sheet;
@@ -1538,7 +1739,7 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     PdfScaleInputs fields(QStringLiteral("PlatePdf"),100000);
     fields.numerator.setValue(pdfNumerator_);
     fields.denominator.setValue(pdfDenominator_==0?pdfFixedDenominator_:pdfDenominator_);
-    options.fit.setChecked(pdfDenominator_==0);
+    fields.setFitSinglePage(pdfDenominator_==0);
     options.setPageDimensions(QSizeF(297,210));
     options.addScale(&fields);
     StudioMessage warning(StudioMessageRole::Warning,uiText("展开图不包含材料成形余量；请检查边长和面积误差。"));
@@ -1551,23 +1752,23 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     options.scaleOptions.addRow(uiText("页数"),&pages);
     auto refresh=[&]{
         options.setWindowTitle(QString(uiText("板材展开"))+" · PDF");
-        const bool fit=options.fit.isChecked();
+        const bool fit=fields.fitsSinglePage();
         const double numerator=fields.numerator.value(),denominator=fit?0:fields.denominator.value();
         const double k=sheet->scale(numerator,denominator);const auto grid=sheet->tiles(k);
-        fields.showFitRatio(fit,sheet->unitsToPixels/k);
+        fields.showFitRatio(sheet->unitsToPixels/k);
         options.confirm()->setEnabled(ready&&grid.first>0);
         pages.setText(grid.first?options.locale().toString(grid.first*grid.second):uiText("超过 500 页"));
         options.setPageCount(grid.first*grid.second);
         if(!ready||!grid.first){options.preview.clearPage();return;}
         const auto caption=sheet->caption(numerator,denominator);
-        const int page=options.pageNumber.value()-1;
+        const int page=options.previewPage();
         options.preview.showPage(sheet->physicalPaper.size(),k,0,[sheet,grid,caption,page](QPainter& p,QSizeF,double factor){
             p.translate(sheet->page.topLeft()-sheet->physicalPaper.topLeft());
             sheet->paint(p,page%grid.first,page/grid.first,factor,grid,caption);
         });
     };
-    connect(&options.fit,&QCheckBox::toggled,&options,refresh);
-    connect(&options.pageNumber,&QSpinBox::valueChanged,&options,refresh);
+    fields.onFitChanged=refresh;
+    connect(&options.pageList,&QTableWidget::currentCellChanged,&options,refresh);
     connect(&fields.numerator,&QDoubleSpinBox::valueChanged,&options,refresh);
     connect(&fields.denominator,&QDoubleSpinBox::valueChanged,&options,refresh);
     bindUiRefresh(&options,refresh);
@@ -1592,7 +1793,7 @@ bool PlatesDialog::selectPdfSettings(std::shared_ptr<PdfSheet>& sheet) {
     });
     if(runStudioDialog(options)!=QDialog::Accepted||!ready)return false;
     pdfNumerator_=fields.numerator.value();pdfFixedDenominator_=fields.denominator.value();
-    pdfDenominator_=options.fit.isChecked()?0:pdfFixedDenominator_;
+    pdfDenominator_=fields.fitsSinglePage()?0:pdfFixedDenominator_;
     return true;
 }
 QString PlatesDialog::exportFile(const QString& path,const QString& format){

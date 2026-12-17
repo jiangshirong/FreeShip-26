@@ -224,8 +224,8 @@ public:
         area_->addSubWindow(window_,Qt::SubWindow|Qt::CustomizeWindowHint|Qt::WindowTitleHint|
                                    Qt::WindowSystemMenuHint|Qt::WindowCloseButtonHint);
         window_->setObjectName("TutorialExampleSubWindow");
-        bindUiText(window_,"windowTitle",QStringLiteral("图层"),QStringLiteral("collection"));
-        window_->setWindowIcon(studioIcon("Layers"));
+        bindUiText(window_,"windowTitle",QStringLiteral("横剖站编辑"));
+        window_->setWindowIcon(studioIcon("ViewBody"));
         pointer_=new PopupCursor(area_->viewport());
         window_->hide();
     }
@@ -272,7 +272,7 @@ public:
         windowExample_->reset();
         for(auto& menu:menus_)menu=new tutorial::DemoPopup(this);
         entries_[0]=menus_[0]->addAction(studioIcon("SelectAll"),uiText("全选点"));
-        entries_[1]=menus_[1]->addAction(studioIcon("Layers"),uiText("图层","collection"));
+        entries_[1]=menus_[1]->addAction(studioIcon("ViewBody"),uiText("横剖站编辑…"));
         entries_[1]->setProperty("studio_opens_dialog",true);
         entries_[2]=menus_[2]->addAction(studioIcon("Sections"),uiText("水线"));
         entries_[2]->setCheckable(true);
@@ -342,8 +342,8 @@ protected:
     }
 private:
     static constexpr int Open=280,Activate=1050,Finish=2280;
-    static constexpr const char* groups_[]{"点","图层","视图","计算"};
-    static constexpr const char* groupIcons_[]{"Point","Layers","Observe","Calculate"};
+    static constexpr const char* groups_[]{"点","重工具","视图","计算"};
+    static constexpr const char* groupIcons_[]{"Point","HeavyTools","Observe","Calculate"};
     static constexpr const char* results_[]{"points-selected","window-open","waterline-off","submenu-open"};
     QRect toolbarRect()const{
         const int left=qMax(14,(width()-524)/2);

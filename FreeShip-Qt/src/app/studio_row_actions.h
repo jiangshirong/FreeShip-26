@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "studio_table.h"
+#include "studio_numeric_pencil.h"
 #include "studio_ui.h"
 #include "ui_language.h"
 #include <QApplication>
@@ -33,6 +34,7 @@ public:
     }
 
     void useCanvas(QScrollArea* canvas){canvas_=canvas;}
+    void markNumericEditorsFrom(int column){firstNumericColumn_=column;}
     void clearRowButtons(){
         for(auto* button:buttons_){button->hide();button->deleteLater();}
         buttons_.clear();
@@ -114,6 +116,13 @@ private:
     class CellDelegate final : public QStyledItemDelegate {
     public:
         CellDelegate(RowActionsTable* table,bool rowActions):QStyledItemDelegate(table),table_(table),rowActions_(rowActions){}
+        QWidget* createEditor(QWidget* parent,const QStyleOptionViewItem& option,const QModelIndex& index)const override{
+            auto* editor=QStyledItemDelegate::createEditor(parent,option,index);
+            if(table_->firstNumericColumn_>=0&&index.column()>=table_->firstNumericColumn_){
+                if(auto* field=qobject_cast<QLineEdit*>(editor))StudioNumericPencil::installCell(field);
+            }
+            return editor;
+        }
         void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index)const override{
             auto text=option;
             text.state&=~(QStyle::State_Selected|QStyle::State_HasFocus);
@@ -154,5 +163,6 @@ private:
         bool rowActions_;
     };
     QList<QToolButton*> buttons_;
+    int firstNumericColumn_=-1;
     QScrollArea* canvas_=nullptr;
 };

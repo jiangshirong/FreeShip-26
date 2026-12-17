@@ -134,11 +134,13 @@ def compile_msi(output,wix):
         if result.returncode:raise RuntimeError('Installer '+name+' failed; see '+str(output/(name+'.log')))
     return output/'FreeShip_26-Qt-x64.msi'
 
-def compile_setup(output,info,fault=''):
+def compile_setup(output,info,fault='',catalog_directory=None):
     """Compile an asInvoker WinForms shell using the Windows .NET Framework.
 
     The maintenance EXE is small and MSI-free. Only the download EXE embeds
     the MSI; the cache retains at most the current and previous verified MSI.
+    Public binaries use the catalogs recorded in the MSI file inventory.
+    Private installer fixtures can use the source catalogs without a real MSI.
     """
     if fault and (not info.get('test_id') or fault!='after-msi'):raise ValueError('Fault injection requires a private test identity')
     output=Path(output);source=Path(__file__).parent/'installer/Setup.cs'
@@ -154,21 +156,23 @@ def compile_setup(output,info,fault=''):
     for text in (path.read_text('utf8') for path in (source,language_source,view_source,picker_source)):
         literals.extend(json.loads(m[1]) for m in re.finditer(r'\b(?:T|Text)\(\s*("(?:\\.|[^"\\])*")\s*\)',text))
     required=sorted(set(literals))
-    catalogs=[dict(id='zh',name='简体中文',messages={})]
-    seen_catalog_ids={'zh'}
-    for path in sorted((source.parents[2]/'src/app/languages').glob('*.json')):
-        catalog=json.loads(path.read_text('utf8'));messages=catalog['messages']
-        # Chinese is the source language already embedded above. Its complete
-        # catalog must not add a second dictionary entry during initialization.
-        if catalog['id']=='zh':continue
-        if catalog['id'] in seen_catalog_ids:raise ValueError('Duplicate installer language: '+catalog['id'])
-        seen_catalog_ids.add(catalog['id'])
-        selected={key:messages.get('installer\x04'+key,'') for key in required}
+    frozen_catalogs=catalog_directory is not None or not info.get('test_id')
+    if catalog_directory is None:
+        catalog_directory=(Path(info['source_runtime'])/'languages' if frozen_catalogs
+                           else source.parents[2]/'src/app/languages')
+    catalog_directory=Path(catalog_directory)
+    catalogs=[]
+    for language in package.SUPPORTED_LANGUAGES:
+        path=catalog_directory/(language+'.json')
+        raw=path.read_bytes()
+        if frozen_catalogs and hashlib.sha256(raw).hexdigest()!=info['payload_sha256'].get('languages/'+path.name):
+            raise ValueError('Installer language differs from the MSI payload: '+language)
+        catalog=json.loads(raw);messages=catalog['messages']
+        if catalog['id']!=language:raise ValueError('Incorrect installer language ID in '+str(path))
+        selected={key:messages.get('installer\x04'+key,key if language=='zh' else '') for key in required}
         missing=sorted(key for key,value in selected.items() if not isinstance(value,str) or not value.strip())
         if missing:raise ValueError(f"Incomplete installer captions for {catalog['id']}: {', '.join(missing)}")
         catalogs.append(dict(id=catalog['id'],name=catalog['name'],messages=selected))
-    missing_languages={'zh','en','ru','ja','de','fr','es'}-{c['id'] for c in catalogs}
-    if missing_languages:raise ValueError('Missing installer languages: '+', '.join(sorted(missing_languages)))
     language_resource=output/'installer-languages.json'
     language_resource.write_text(json.dumps(dict(version=1,languages=catalogs),ensure_ascii=False),'utf8')
     csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
@@ -199,15 +203,20 @@ def compile_setup(output,info,fault=''):
         boundary='Setup EXE automatically restores verified prior MSI after failure. Raw MSI is internal. Unsigned; desktop and public release acceptance remain separate.')
     return info
 
-def build(runtime,output,wix,version=DEFAULT_VERSION,test_id=None):
-    identity(version,test_id) # validate before creating anything
+def build(runtime,output,wix,version=None,test_id=None):
     runtime=Path(runtime).absolute();output=Path(output).absolute();wix=Path(wix).absolute()
     if output.exists():raise ValueError('Use a new installer output directory')
     manifest,files=package.verify(runtime)
+    for language in package.SUPPORTED_LANGUAGES:
+        if f'languages/{language}.json' not in files:
+            raise ValueError(f'Missing runtime language for installer: {language}')
+    if version is None:
+        version=manifest.get('release_version') or DEFAULT_VERSION
+    identity(version,test_id) # validate before creating anything
     if manifest.get('runtime_profile') not in ('native-local','native-portable'):raise ValueError('Use a native runtime, not a development package')
     executables={n for n in files if n.lower().endswith('.exe')}
     from calculation_tools_delivery import validate_public_payload
-    approved=validate_public_payload(files)
+    approved=validate_public_payload(files)|{'openfoam/fs26BlockMesh.exe'}
     if not package.PROGRAMS<=executables<=package.PROGRAMS|package.OPTIONAL_PROGRAMS|approved:raise ValueError('Unexpected executable in native runtime')
     # The portable payload excludes calculation-tools.json even when the source
     # is a local runtime. Preferences already use QStandardPaths outside it.
@@ -231,14 +240,14 @@ def build(runtime,output,wix,version=DEFAULT_VERSION,test_id=None):
         author_sha256=package.digest(Path(__file__)),package_author_sha256=package.digest(Path(package.__file__)),
         wix_sha256={n:package.digest(wix/n) for n in ('candle.exe','light.exe','WixUIExtension.dll')},
         delivery_status='internal-msi')
-    compile_setup(output,info)
+    compile_setup(output,info,catalog_directory=output/'payload/languages')
     (output/'installer-manifest.json').write_text(json.dumps(info,ensure_ascii=False,indent=2)+'\n','utf8')
     return info
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--wix',type=Path,default=Path(os.environ['LOCALAPPDATA'])/'FreeShip26QtTools/wix314')
-    p.add_argument('--version',default=DEFAULT_VERSION);p.add_argument('--test-id')
+    p.add_argument('--version',help='MSI version (defaults to the runtime release version)');p.add_argument('--test-id')
     a=p.parse_args();info=build(a.runtime,a.output,a.wix,a.version,a.test_id)
     print(json.dumps(dict(setup=info['setup'],sha256=info['setup_sha256'],product_code=info['product_code']),ensure_ascii=False))
 

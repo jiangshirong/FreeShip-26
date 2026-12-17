@@ -16,6 +16,7 @@
 #include <QToolButton>
 #include <QWindow>
 #include <QScreen>
+#include <QTabBar>
 #include <QTimer>
 #ifdef Q_OS_WIN
 #include <QtCore/qt_windows.h>
@@ -98,7 +99,7 @@ public:
         icon_=new QLabel(this);icon_->setFixedSize(18,18);icon_->setAttribute(Qt::WA_TransparentForMouseEvents);row->addWidget(icon_);
         title_=new QLabel(this);title_->setMinimumWidth(0);title_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         title_->setObjectName("StudioCaptionTitle");title_->setProperty("ui_user_text",true);
-        title_->setAttribute(Qt::WA_TransparentForMouseEvents);if(tabs){title_->hide();row->addWidget(tabs);row->addStretch(1);row->addSpacing(32);}
+        title_->setAttribute(Qt::WA_TransparentForMouseEvents);if(tabs){title_->hide();row->addWidget(tabs,1);row->addSpacing(32);}
         else row->addWidget(title_,1);
         auto* minimize=new CaptionButton(false,this);auto* close=new CaptionButton(true,this);row->addWidget(minimize);row->addWidget(close);
         connect(minimize,&QToolButton::clicked,window,&QWidget::showMinimized);
@@ -131,7 +132,7 @@ protected:
         if(event->button()==Qt::LeftButton)toggleWindow(window_);
     }
 private:
-    void refresh(){title_->setText(title_->fontMetrics().elidedText(window_->windowTitle(),Qt::ElideMiddle,title_->width()));setToolTip(window_->windowTitle());icon_->setPixmap(window_->windowIcon().pixmap(QSize(18,18),devicePixelRatioF()));}
+    void refresh(){title_->setText(title_->fontMetrics().elidedText(window_->windowTitle(),Qt::ElideMiddle,title_->width()));setToolTip(!title_->isHidden()&&title_->text()!=window_->windowTitle()?window_->windowTitle():QString{});icon_->setPixmap(window_->windowIcon().pixmap(QSize(18,18),devicePixelRatioF()));}
     QWidget* window_;QLabel* title_;QLabel* icon_;
 };
 
@@ -204,7 +205,13 @@ private:
                 const auto local=caption->mapFrom(window,QPoint(qRound(client.x/ratio),qRound(client.y/ratio)));
                 if(caption->rect().contains(local)){
                     auto* child=caption->childAt(local);
-                    for(auto* w=child;w&&w!=caption;w=w->parentWidget())if(w->property("studio_caption_control").isValid()||w->objectName()=="DocumentTabs"){*result=HTCLIENT;return true;}
+                    for(auto* w=child;w&&w!=caption;w=w->parentWidget()){
+                        if(w->property("studio_caption_control").isValid()){*result=HTCLIENT;return true;}
+                        if(auto* bar=qobject_cast<QTabBar*>(w);bar&&bar->objectName()=="DocumentTabs"){
+                            *result=child!=bar||bar->tabAt(bar->mapFrom(caption,local))>=0?HTCLIENT:HTCAPTION;
+                            return true;
+                        }
+                    }
                     *result=HTCAPTION;return true;
                 }
             }

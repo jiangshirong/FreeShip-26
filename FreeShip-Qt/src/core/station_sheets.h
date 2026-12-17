@@ -29,6 +29,7 @@ void paintPdfPage(QPainter& p,const Station& station,const SheetLabels& labels,P
 void writePdf(const QString& path,const QList<Station>& stations,const SheetLabels& labels,
               PdfLayout layout,PdfScale scale,const std::atomic_bool& cancelled);
 void writeDxf(const QString& path,const QList<Station>& stations,double thickness,const std::atomic_bool& cancelled);
+void writeMoldSupportDxf(const QString& path,const Station& station);
 QString writeSeparateDxf(const QString& folder,const QString& name,const QList<Station>& stations,
                         double thickness,const std::atomic_bool& cancelled);
 }

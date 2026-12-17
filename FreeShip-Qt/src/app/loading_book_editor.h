@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "core/loading_cases.h"
+#include "core/arrangement_model.h"
+#include "core/general_design.h"
+#include <QThreadPool>
+#include <QTimer>
+#include <QCheckBox>
+#include <QMouseEvent>
 #include "app/studio_theme.h"
 #include "developer_loading_template.h"
 #include "developer_mode.h"
@@ -272,6 +278,39 @@ public:
         fitCanvasTable(grid_[Items]);
         fitCanvasTable(grid_[Fixed]);
 
+        panels_=new QCheckBox;panels_->setObjectName("include_structures");
+        rightColumn->addWidget(panels_);panels_->hide();
+        duplicates_=new QLabel;duplicates_->setObjectName("structure_duplicates");duplicates_->setWordWrap(true);
+        rightColumn->addWidget(duplicates_);duplicates_->hide();
+        bindUiText(panels_,"toolTip","按实际裁切面积、板厚、密度计算。已在图层或重量表中计入相同构件时请勿重复勾选。");
+        connect(panels_,&QCheckBox::toggled,this,[this]{refreshSummary();syncWeights();});
+        include_=new QCheckBox;
+        include_->setObjectName("include_arrangement");
+        bindUiText(include_,"toolTip","计入所有工况。请勿在重量表中重复填写这些设备和指定重量。");
+        rightColumn->addWidget(include_);
+        include_->hide();
+        impactControls_=new QWidget;
+        auto* tools=new QHBoxLayout(impactControls_);
+        tools->setContentsMargins(0,0,0,0);
+        compare_=new QCheckBox;compare_->setObjectName("compare_arrangement");
+        bindUiText(compare_,"toolTip","A、B 使用同一船体、图层指定重量和装载工况。选择自由纵倾可观察设备移动对艏艉吃水的影响。");
+        remember_=new QPushButton;remember_->setObjectName("remember_arrangement");
+        bindUiText(remember_,"text","记录当前布置为 A");
+        bindUiText(remember_,"toolTip","只记录设备总重量和重心，关闭此计算任务后清除。");
+        reset_=new QPushButton;reset_->setObjectName("clear_arrangement_baseline");
+        bindUiText(reset_,"text","清除基准");
+        tools->addWidget(compare_);tools->addStretch();tools->addWidget(remember_);tools->addWidget(reset_);
+        rightColumn->addWidget(impactControls_);impactControls_->hide();
+        connect(include_,&QCheckBox::toggled,this,[this]{updateImpactControls();refreshSummary();syncWeights();});
+        connect(compare_,&QCheckBox::toggled,this,[this]{refreshSummary();syncWeights();});
+        connect(remember_,&QPushButton::clicked,this,[this]{
+            baseline_=equipment_;updateImpactControls();
+            QSignalBlocker guard(compare_);compare_->setChecked(true);
+            refreshSummary();syncWeights();
+        });
+        connect(reset_,&QPushButton::clicked,this,[this]{
+            baseline_.reset();updateImpactControls();refreshSummary();syncWeights();
+        });
         summary_=new LoadSummary;
         rightColumn->addWidget(summary_);
         errors_[0]=new StudioMessage(StudioMessageRole::Warning);
@@ -319,9 +358,104 @@ public:
         bindUiRefresh(this,[this]{
             QScopedValueRollback guard(painting_,true);
             paintRows(Fixed,rows("shared_items"));
-            paintCase();
+            updateImpactControls();paintCase();
         });
-        load(book);render();
+        load(book);render();setArrangement(model->arrangement);syncStructure(model,model->arrangement);
+    }
+    struct StructureJob{
+        QList<QPair<QString,double>> items;
+        std::atomic_bool stop=false,ready=false;
+        fs::arr::Load load;
+        QString error;
+    };
+    ~Workspace()override{if(structureJob_)structureJob_->stop=true;}
+    void syncStructure(std::shared_ptr<const fs::ModelSnapshot> model,const QJsonObject& arrangement){
+        const auto g=arrangement.value("general").toObject();
+        if(!model||(model==geometry_&&g==layout_))return;
+        geometry_=model;layout_=g;
+        if(structureJob_)structureJob_->stop=true;
+        structurePoll_.stop();structure_={};
+        const bool any=!g["decks"].toArray().isEmpty()||!g["transverse"].toArray().isEmpty()||!g["longitudinal"].toArray().isEmpty();
+        panels_->setVisible(any);panels_->setEnabled(false);
+        if(!any){panels_->setChecked(false);return;}
+        panels_->setText(uiText("正在计算平台与舱壁重量…"));
+        auto job=structureJob_=std::make_shared<StructureJob>();
+        QThreadPool::globalInstance()->start([model,job,g]{
+            try{
+                auto d=fs::ga::build(*model,g,job->stop,g["origin"].toDouble());
+                if(d)for(auto* rows:{&d->decks,&d->transverse,&d->longitudinal})
+                    for(auto& p:*rows){
+                        const double kg=p.kilograms();
+                        job->load.add(kg,p.gravity());
+                        if(kg>0)job->items.append({p.name,kg});
+                    }
+            }catch(const std::exception& e){job->error=QString::fromUtf8(e.what());}
+            job->ready=true;
+        });
+        structurePoll_.disconnect();
+        connect(&structurePoll_,&QTimer::timeout,this,[this,job]{
+            if(!job->ready||job!=structureJob_)return;
+            structurePoll_.stop();structure_=job->load;
+            if(!job->error.isEmpty())panels_->setText(uiText(job->error));
+            else panels_->setText(QString(uiText("所有工况计入平台与舱壁（%1 kg）")).arg(structure_.kg,0,'f',3));
+            panels_->setEnabled(structure_.kg>0);
+            if(structure_.kg<=0)panels_->setChecked(false);
+            refreshSummary();syncWeights();
+        });
+        structurePoll_.start(80);
+    }
+    bool setArrangement(const QJsonObject& a){
+        if(a==arrangement_)return false;
+        arrangement_=a;added_=fs::arr::totals(a);
+        equipment_=fs::arr::totals({{"parts",a["parts"]},{"types",a["types"]}});
+        updateImpactControls();refreshSummary();return true;
+    }
+    void updateImpactControls(){
+        include_->setVisible(added_.kg>0||baseline_.has_value());
+        include_->setText(QString(uiText("所有工况计入设备与图层指定重量（%1 kg）")).arg(added_.kg,0,'f',3));
+        impactControls_->setVisible(include_->isChecked()&&(equipment_.kg>0||baseline_));
+        compare_->setText(baseline_?uiText("对比设备影响（A 已记录 / B 当前）"):uiText("对比设备影响（A 无设备 / B 当前）"));
+        remember_->setEnabled(equipment_.kg>0);
+        reset_->setVisible(baseline_.has_value());
+    }
+    bool comparing()const{return include_->isChecked()&&compare_->isChecked()&&(equipment_.kg>0||baseline_);}
+    bool structureReady()const{return !panels_->isChecked()||structure_.kg>0;}
+    bool hasBaseline()const{return baseline_.has_value();}
+    // A and B are temporary solver inputs. Persist only the editable workbook.
+    QJsonObject effectiveBook(QJsonObject book)const{
+        const bool plates=panels_->isChecked()&&structure_.kg>0;
+        if(!plates&&(!include_->isChecked()||(!comparing()&&added_.kg<=0)))return book;
+        auto effective=fs::loading::unifiedBook(book,uiText("货物"));
+        auto append=[](QJsonArray rows,const fs::arr::Load& load,QString label){
+            if(load.kg<=0)return rows;
+            QSet<QString> used;
+            for(auto row:rows)used.insert(row.toObject()["name"].toString().trimmed());
+            auto name=label;
+            for(int i=2;used.contains(name);++i)name=label+" "+QString::number(i);
+            auto g=load.center;
+            rows.append(fs::loading::solidItem({name,load.kg/1000.,g.x,g.y,g.z}));
+            return rows;
+        };
+        auto shared=effective["shared_items"].toArray();
+        if(plates)shared=append(shared,structure_,uiText("平台与舱壁"));
+        if(!include_->isChecked()){effective["shared_items"]=shared;return effective;}
+        if(!comparing()){
+            effective["shared_items"]=append(shared,added_,uiText("设备与图层指定重量"));
+            return effective;
+        }
+        const auto layers=fs::arr::totals({{"weights",arrangement_["weights"]}});
+        effective["shared_items"]=append(shared,layers,uiText("图层指定重量"));
+        QJsonArray paired;
+        int n=0;
+        for(auto entry:effective["cases"].toArray()){
+            const auto row=entry.toArray();
+            const auto suffix=QString("%1 · %2").arg(++n,2,10,QChar('0')).arg(row.at(0).toString().left(72));
+            const auto items=row.at(1).toArray();
+            paired.append(QJsonArray{"A"+suffix,baseline_?append(items,*baseline_,uiText("设备基准")):items});
+            paired.append(QJsonArray{"B"+suffix,append(items,equipment_,uiText("当前设备"))});
+        }
+        effective["cases"]=paired;
+        return effective;
     }
     QWidget* casesPage()const{return pages_[0];}
     QWidget* criteriaPanel()const{return pages_[1];}
@@ -329,6 +463,16 @@ public:
     bool criteriaValid()const{return criteriaError_.isEmpty();}
     const QString& weightError()const{return weightError_;}
 private:
+    bool eventFilter(QObject* target,QEvent* event)override{
+        // Read the modifiers of this click. The application-wide key state
+        // can still belong to the preceding undo or a different window.
+        if(event->type()==QEvent::MouseButtonRelease||event->type()==QEvent::MouseButtonPress){
+            const auto* mouse=static_cast<QMouseEvent*>(event);
+            if(mouse->button()==Qt::LeftButton)clickModifiers_=mouse->modifiers();
+        }
+        return QObject::eventFilter(target,event);
+    }
+    Qt::KeyboardModifiers clickModifiers_=Qt::NoModifier;
     void showMessage(const QString& source){message_=source;translateMessage();}
     void translateMessage(){
         for(int i=0;i<int(errors_.size());++i){
@@ -348,6 +492,20 @@ private:
     std::array<QToolButton*,Count> add_{};
     CaseList* cases_=nullptr;
     LoadSummary* summary_=nullptr;
+    QCheckBox* include_=nullptr;
+    QCheckBox* panels_=nullptr;
+    QLabel* duplicates_=nullptr;
+    QTimer structurePoll_;
+    std::shared_ptr<StructureJob> structureJob_;
+    std::shared_ptr<const fs::ModelSnapshot> geometry_;
+    QJsonObject layout_;
+    fs::arr::Load structure_;
+    QJsonObject arrangement_;
+    fs::arr::Load added_,equipment_;
+    std::optional<fs::arr::Load> baseline_;
+    QWidget* impactControls_=nullptr;
+    QCheckBox* compare_=nullptr;
+    QPushButton *remember_=nullptr,*reset_=nullptr;
     QScrollArea* caseCanvas_=nullptr;
     QScrollArea* weightCanvas_=nullptr;
     QString message_,liveError_,weightError_,criteriaError_;
@@ -442,14 +600,16 @@ private:
         g->setEditTriggers(QAbstractItemView::EditKeyPressed|QAbstractItemView::AnyKeyPressed);
         g->verticalHeader()->setHighlightSections(false);
         g->horizontalHeader()->setHighlightSections(false);
-        connect(g,&QTableWidget::cellClicked,g,[g](int row,int column){
-            if(QApplication::keyboardModifiers()&(Qt::ControlModifier|Qt::ShiftModifier))return;
+        g->viewport()->installEventFilter(this);
+        connect(g,&QTableWidget::cellClicked,this,[this,g](int row,int column){
+            if(clickModifiers_&(Qt::ControlModifier|Qt::ShiftModifier))return;
             auto* item=g->item(row,column);
             if(item&&g->selectionModel()->selectedIndexes().size()==1&&item->flags().testFlag(Qt::ItemIsEditable))g->editItem(item);
         });
         auto* header=g->horizontalHeader();
         if(t!=Criteria){
             using namespace fs::loading;
+            g->markNumericEditorsFrom(Mass);
             for(int axis=0;axis<3;++axis)header->moveSection(header->visualIndex(ColumnCount+axis),Z+1+axis);
             const auto groups=[g]{
                 const QStringList axes{QStringLiteral("X"),QStringLiteral("Y"),QStringLiteral("Z")};
@@ -594,10 +754,33 @@ private:
     }
     void refreshSummary(){
         liveError_.clear();
+        if(duplicates_){
+            QStringList possible;
+            if(panels_->isChecked()&&structureJob_&&structureJob_->ready&&structure_.kg>0){
+                auto items=state_.book.value("shared_items").toArray();
+                for(auto c:state_.book.value("cases").toArray()){
+                    auto entry=c.toArray();if(entry.size()>1)items+=entry.at(1).toArray();
+                }
+                for(const auto& [name,kg]:structureJob_->items){
+                    for(auto row:items){
+                        auto item=row.toObject();
+                        if(item["name"].toString().trimmed()==name||std::abs(item["mass"].toDouble()*1000-kg)<.001){
+                            possible<<name;break;
+                        }
+                    }
+                    if(include_->isChecked())for(auto w:arrangement_.value("weights").toObject())
+                        if(std::abs(w.toObject()["kg"].toDouble()-kg)<.001){possible<<name;break;}
+                }
+            }
+            possible.removeDuplicates();
+            duplicates_->setVisible(!possible.isEmpty());
+            duplicates_->setTextFormat(Qt::PlainText);
+            duplicates_->setText(QString(uiText("以下构件与重量表或图层重量同名或等重，请核对是否重复计重。%1")).arg(possible.join("、")));
+        }
         bool valid=false;
         if(state_.selected>=0)try{
             auto book=state_.book;book["cases"]=QJsonArray{caseRow()};book["criteria"]=QJsonArray{};
-            const auto load=fs::loading::parse(book).front();const auto g=load.gravity({0,0,1});
+            const auto load=fs::loading::parse(effectiveBook(book)).back();const auto g=load.gravity({0,0,1});
             summary_->setValues(load.mass,g);
             valid=true;
         }catch(const std::exception& e){liveError_=QString::fromUtf8(e.what());}

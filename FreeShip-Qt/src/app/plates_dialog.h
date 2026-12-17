@@ -9,7 +9,7 @@
 #include <functional>
 #include <memory>
 class ModelSession;class QTreeWidget;class QTreeWidgetItem;class StudioMessage;class QTableWidget;class QDoubleSpinBox;
-class QCheckBox;class QGraphicsScene;class QGraphicsView;class QGraphicsItem;class QPagedPaintDevice;
+class QAction;class QToolButton;class QGraphicsScene;class QGraphicsView;class QGraphicsItem;class QPagedPaintDevice;
 class QSpinBox;
 class QLabel;
 class QPainter;
@@ -54,6 +54,7 @@ private:
     struct PdfSheet;
     std::shared_ptr<PdfSheet> pdfSheet(bool prepare=true);
     bool selectPdfSettings(std::shared_ptr<PdfSheet>& sheet);
+    void choosePaperModel();
     void fit();void chooseExport(const QString& format);
     ModelSession& session_;bool hidden_,updating_=false;QString failure_,completionMessage_;
     std::unique_ptr<fs::DevelopedPlates> data_;
@@ -72,8 +73,10 @@ private:
     std::array<QLabel*, 2> gridUnits_{};
     std::array<double, 2> gridSpacing_{1., 1.};
     QSpinBox* fontSize_;
-    QCheckBox *fill_,*interior_,*errors_,*dimensions_,*names_,*submerged_,*boxes_;
-    std::array<QCheckBox*,4> sections_{};
+    QToolButton* viewButton_;
+    QWidget* errorLegend_;
+    QAction *fill_,*interior_,*errors_,*dimensions_,*names_,*submerged_,*boxes_;
+    std::array<QAction*,4> sections_{};
     QGraphicsScene* scene_=nullptr;QGraphicsView* view_;QVector<QGraphicsItem*> items_;
     struct NamePlacement { QRectF rect; QPointF anchor, leader; bool backed=false; };
     QHash<int,NamePlacement> namePlacements_;

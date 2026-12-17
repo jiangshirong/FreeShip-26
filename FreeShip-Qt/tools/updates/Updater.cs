@@ -50,16 +50,25 @@ static class Updater {
         Uri uri;if(!Uri.TryCreate(text,UriKind.Absolute,out uri)||uri.UserInfo!=""||uri.Fragment!=""||
             !(uri.Scheme=="https"||(Channel.Test&&uri.Scheme=="http"&&uri.IsLoopback)))throw new IOException("更新地址必须使用 HTTPS");return uri;
     }
-    static byte[] Fetch(string url,int limit,Action<int> read=null,CancellationToken cancel=default(CancellationToken)) {
+    static byte[] Fetch(string url,int limit,Action<int> read=null,CancellationToken cancel=default(CancellationToken),bool acceptGzip=false) {
         var request=(HttpWebRequest)WebRequest.Create(Address(url));request.AllowAutoRedirect=false;
         request.Timeout=20000;request.ReadWriteTimeout=20000;request.UserAgent="FreeShip26-Updater/1";
         request.AutomaticDecompression=DecompressionMethods.None;
+        if(acceptGzip)request.Headers[HttpRequestHeader.AcceptEncoding]="gzip";
         using(cancel.Register(request.Abort))
         using(var response=(HttpWebResponse)request.GetResponse()) {
             if(response.StatusCode!=HttpStatusCode.OK||response.ContentLength>limit)throw new IOException("更新服务器返回无效响应");
-            using(var stream=response.GetResponseStream())return Limited(stream,limit,n=>{
-                Interlocked.Add(ref Downloaded,n);if(read!=null)read(n);
-            });
+            using(var stream=response.GetResponseStream()) {
+                var bytes=Limited(stream,limit,n=>{Interlocked.Add(ref Downloaded,n);if(read!=null)read(n);});
+                // Only the manifest can be HTTP-compressed. Chunk hashes cover the original gzip objects.
+                if(!acceptGzip||!String.Equals(response.ContentEncoding,"gzip",StringComparison.OrdinalIgnoreCase))return bytes;
+                using(var input=new MemoryStream(bytes,false))
+                using(var gzip=new GZipStream(input,CompressionMode.Decompress)) {
+                    var decoded=Limited(gzip,limit);
+                    cancel.ThrowIfCancellationRequested();
+                    return decoded;
+                }
+            }
         }
     }
     sealed class DownloadProgress : IDisposable {
@@ -172,7 +181,7 @@ static class Updater {
         byte[] bytes;
         using(var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancel)){
             deadline.CancelAfter(8000);
-            try { bytes=Fetch(Endpoint,16*1024*1024,null,deadline.Token); }
+            try { bytes=Fetch(Endpoint,16*1024*1024,null,deadline.Token,acceptGzip:true); }
             catch(Exception) {
                 if(!deadline.IsCancellationRequested||cancel.IsCancellationRequested)throw;
                 Report["error_code"]="check_timeout";
