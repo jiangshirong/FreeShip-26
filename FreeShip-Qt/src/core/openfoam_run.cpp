@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #ifdef Q_OS_WIN
 #include <winioctl.h>
 #include <cstddef>
@@ -681,13 +682,42 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
                              const std::function<void()>& poll) {
     checkCancelled();
 #if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
-    const auto bin = runtimePath + '/' + foam14::platform() + "/bin";
+    auto runtimeRoot = runtimePath;
+    auto caseRoot = casePath;
+    auto workingDirectory = casePath;
+    auto toolArguments = arguments;
+#ifdef Q_OS_LINUX
+    // OpenFOAM filters whitespace and non-ASCII characters out of fileName.
+    // chdir resolves symlinks, so use a safe working directory and an explicit
+    // -case alias. surfaceCheck accepts only the surface path, without -case.
+    std::unique_ptr<QTemporaryDir> aliases;
+    const auto alias = [&](const QString& target, const QString& name) {
+        static const QRegularExpression unsupported(QStringLiteral("[^!-~]|[;\"']"));
+        if (!target.contains(unsupported)) return target;
+        if (!aliases) aliases = std::make_unique<QTemporaryDir>("/tmp/fs26-foam-XXXXXX");
+        if (!aliases->isValid() || !QFile::link(target, aliases->filePath(name)))
+            fail("Cannot create an OpenFOAM path alias for " + target);
+        return aliases->filePath(name);
+    };
+    runtimeRoot = alias(runtimePath, "runtime");
+    caseRoot = alias(casePath, "case");
+    if (caseRoot != casePath) {
+        workingDirectory = aliases->path();
+        if (command == "surfaceCheck") {
+            toolArguments.last() = QDir(caseRoot).filePath(toolArguments.last());
+        } else {
+            toolArguments.prepend(caseRoot);
+            toolArguments.prepend("-case");
+        }
+    }
+#endif
+    const auto bin = runtimeRoot + '/' + foam14::platform() + "/bin";
     const bool liveBlockMesh = command == "fs26BlockMesh";
     const auto executable = liveBlockMesh ? QCoreApplication::applicationDirPath() + "/openfoam/fs26BlockMesh" + foam14::suffix
                                           : bin + '/' + command + foam14::suffix;
     if (!QFileInfo(executable).isExecutable()) fail("Missing OpenFOAM tool: " + executable);
     const auto logPath = caseDirectory_.filePath("logs/" + (logName.isEmpty() ? stage : logName) + ".log");
-    auto env = foam14::environment(runtimePath,casePath);
+    auto env = foam14::environment(runtimeRoot,caseRoot);
     if (liveBlockMesh) env.insert("FS26_BLOCK_MESH_PREVIEW", "1");
 
 #ifdef Q_OS_WIN
@@ -708,8 +738,8 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
         else status_.remove("worker_pid");
     });
     process.setProgram(executable);
-    process.setArguments(arguments);
-    process.setWorkingDirectory(casePath);
+    process.setArguments(toolArguments);
+    process.setWorkingDirectory(workingDirectory);
     process.setProcessEnvironment(env);
     process.setStandardInputFile(QProcess::nullDevice());
     process.setProcessChannelMode(QProcess::MergedChannels);

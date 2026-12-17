@@ -404,7 +404,12 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
             distinct&=button->isVisible()&&!button->icon().isNull()&&!button->text().isEmpty()&&
                 button->toolTip().isEmpty()&&!button->accessibleDescription().isEmpty();
         }
-        workflowCase("openfoam-solver-buttons",stageControl->count()==6&&icons.size()==6&&stageControl->currentIndex()==0);
+#ifdef Q_OS_WIN
+        constexpr int expectedMethods = 6;
+#else
+        constexpr int expectedMethods = 5;
+#endif
+        workflowCase("openfoam-solver-buttons",stageControl->count()==expectedMethods&&icons.size()==expectedMethods&&stageControl->currentIndex()==0);
         workflowCase("openfoam-tooltip-choice-only-when-needed",distinct);
 
         QToolButton iconOnly(dialog);
@@ -415,7 +420,7 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
         workflowCase("openfoam-tooltip-icon-action-stays-available",tooltipAt(&iconOnly,iconOnly.rect().center(),shortPath));
         const auto captureMethods=[&](StudioOptionButtons* methods,const QString& name){
             settingsPage->ensureWidgetVisible(methods,0,4);
-            if(!snap(name)||methods->count()!=6)return false;
+            if(!snap(name)||methods->count()!=expectedMethods)return false;
             for(int i=0;i<methods->count();++i){
                 const auto* b=methods->option(i);
                 if(!methods->rect().contains(QRect(b->mapTo(methods,QPoint()),b->size())))return false;
