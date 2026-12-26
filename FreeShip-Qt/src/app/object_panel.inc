@@ -751,8 +751,47 @@
         if(row.kind=="decks")return uiText("平台");
         return row.kind=="transverse"?uiText("横舱壁"):uiText("纵舱壁");
     }
+    // A local edit and its committed snapshot arrive separately. Keep the
+    // published rooms and shared surface buffers through both notifications.
+    bool syncEquipmentMass(){
+        if(!catalogSource||!displayOptions.scene||!job||poll.isActive()||!job->ready||!job->plan)return false;
+        const auto& old=*catalogSource;
+        const auto& next=*snapshot;
+        if(old.documentId!=next.documentId||old.units!=next.units||
+           old.triangles.constData()!=next.triangles.constData()||old.layers.size()!=next.layers.size()||
+           old.principalDimensions!=next.principalDimensions||old.waterlineZ!=next.waterlineZ||
+           old.length!=next.length||old.beam!=next.beam||old.draft!=next.draft||old.name!=next.name)return false;
+        for(int i=0;i<old.layers.size();++i){
+            const auto& l=old.layers[i];const auto& r=next.layers[i];
+            if(l.id!=r.id||l.fileLayerNumber!=r.fileLayerNumber||l.symmetric!=r.symmetric||
+               l.visible!=r.visible||l.name!=r.name||l.defaultNameNumber!=r.defaultNameNumber)return false;
+        }
+        auto a=old.arrangement,b=next.arrangement;
+        const auto before=a.take("types").toObject(),after=b.take("types").toObject();
+        if(a!=b||before.size()!=after.size())return false;
+        for(auto it=before.begin();it!=before.end();++it){
+            if(!after.contains(it.key()))return false;
+            if(it.value()==after[it.key()])continue;
+            auto l=it.value().toObject(),r=after[it.key()].toObject();
+            for(auto key:{"kg","gx","gy","gz","densityKgM3"}){l.remove(key);r.remove(key);}
+            if(l!=r)return false;
+        }
+        const auto parts=b.value("parts").toObject();
+        if(job->plan->equipment.size()!=parts.size())return false;
+        // Match ga::assign's part order, including reflected instances.
+        auto plan=std::make_shared<fs::ga::Design>(*job->plan);
+        int index=0;
+        for(auto it=parts.begin();it!=parts.end();++it)
+            plan->equipment[index++].mass=after[it.value().toObject()["type"].toString()].toObject()["kg"].toDouble();
+        auto scene=std::make_shared<fs::ga::Interior>(*displayOptions.scene);
+        scene->revision=next.revision;scene->design=plan;
+        job->plan=plan;job->scene=scene;displayOptions.scene=scene;
+        catalogSource=snapshot;
+        catalog=std::make_unique<Catalog>(next,plan.get());
+        return true;
+    }
     void prepareObjects(){
-        if(catalogSource==snapshot)return;
+        if(catalogSource==snapshot||syncEquipmentMass())return;
         if(job)job->stop=true;
         poll.stop();job.reset();warning->clear();clearance->setLayoutIssue({});
         catalogSource=snapshot;displayOptions.scene.reset();

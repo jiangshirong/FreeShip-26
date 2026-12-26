@@ -5,6 +5,7 @@
 #include "layer_panel.h"
 #include "studio_ui.h"
 #include "ui_language.h"
+#include "modeling_length_unit.h"
 #include "project_dialog.h"
 #include "section_dialog.h"
 #include <QDialogButtonBox>
@@ -22,6 +23,7 @@
 #include <QGraphicsScene>
 #include <QGraphicsView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMdiArea>
 #include <QMdiSubWindow>
@@ -644,6 +646,95 @@ void MainWindow::auditMenuInteraction(){
         const auto completed=session_.onCompleted;
         session_.onCompleted=[](const QString&){};
         try{
+            auto* canvas=views_.front();
+            const auto selectionMenu=[&]()->QMenu*{
+                for(auto* menu:canvas->findChildren<QMenu*>(QString{},Qt::FindDirectChildrenOnly))
+                    menu->hide();
+                const QPoint at(16,canvas->height()-16);
+                QContextMenuEvent event(QContextMenuEvent::Mouse,at,canvas->mapToGlobal(at));
+                QApplication::sendEvent(canvas,&event);
+                for(auto* menu:canvas->findChildren<QMenu*>(QString{},Qt::FindDirectChildrenOnly))
+                    if(menu->isVisible())return menu;
+                throw std::runtime_error("Main canvas context menu did not open");
+            };
+            const auto hasCanvasCommands=[](QMenu* menu){
+                const auto actions=menu->actions();
+                return std::any_of(actions.cbegin(),actions.cend(),[](auto* action){
+                    return action->property("view_operation")=="save_image";
+                });
+            };
+            const auto waitForEdit=[&]{
+                QEventLoop loop;
+                QTimer poll;
+                poll.setInterval(5);
+                connect(&poll,&QTimer::timeout,&loop,[&]{if(!session_.busy())loop.quit();});
+                QTimer::singleShot(15000,&loop,&QEventLoop::quit);
+                poll.start();
+                if(session_.busy())loop.exec();
+                if(session_.busy())throw std::runtime_error("Timed out waiting for point edit");
+            };
+            const auto beforeCoordinates=session_.model();
+            setSelectionKind(HullEntity::Point);
+            selectPoints({});
+            auto* emptyMenu=selectionMenu();
+            workflowCase("empty-selection-has-canvas-context-menu",hasCanvasCommands(emptyMenu));
+            emptyMenu->hide();
+            QSet<fs::EntityId> batch;
+            for(const auto& point:beforeCoordinates->points){
+                if(!point.locked&&point.batchMovable)batch.insert(point.id);
+                if(batch.size()==2)break;
+            }
+            selectPoints(batch,canvas);
+            auto openUniform=[&]{
+                auto* menu=selectionMenu();
+                auto* command=menu->findChild<QAction*>("UniformPointCoordinatesAction");
+                if(!command||!command->isEnabled())throw std::runtime_error("Uniform Coordinates unavailable");
+                if(hasCanvasCommands(menu)||selection_!=batch)
+                    throw std::runtime_error("Batch context menu did not retain the selection");
+                click(menu,command,false);
+                QApplication::processEvents();
+                auto* dialog=findChild<QDialog*>("UniformPointCoordinates");
+                if(!dialog||!dialog->isVisible())throw std::runtime_error("Uniform Coordinates dialog did not open");
+                return dialog;
+            };
+            auto* dialog=openUniform();
+            workflowCase("batch-selection-context-omits-canvas-commands",true);
+            auto* z=dialog->findChild<QLineEdit*>("UniformCoordinateZ");
+            auto* apply=dialog->findChild<QPushButton*>("ApplyUniformCoordinates");
+            if(!z||!apply)throw std::runtime_error("Coordinate editor has incomplete controls");
+            const double targetZ=.375;
+            const auto unit=modelingLengthUnit(beforeCoordinates->units);
+            workflowCase("empty-coordinate-draft-cannot-apply",!apply->isEnabled());
+            z->setText(z->locale().toString(unit.display(targetZ),'f',3));
+            workflowCase("coordinate-draft-does-not-edit",apply->isEnabled()&&session_.model()==beforeCoordinates);
+            dialog->reject();
+            QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            workflowCase("cancel-coordinate-draft",session_.model()==beforeCoordinates);
+            dialog=openUniform();
+            z=dialog->findChild<QLineEdit*>("UniformCoordinateZ");
+            z->setText(z->locale().toString(unit.display(targetZ),'f',3));
+            dialog->findChild<QPushButton*>("ApplyUniformCoordinates")->click();
+            waitForEdit();
+            auto matchesCoordinates=[&](bool updated){
+                const auto model=session_.model();
+                return std::all_of(beforeCoordinates->points.cbegin(),beforeCoordinates->points.cend(),[&](const auto& old){
+                    const auto* point=model->point(old.id);
+                    return point&&point->position.x==old.position.x&&point->position.y==old.position.y&&
+                           point->position.z==(updated&&batch.contains(old.id)?targetZ:old.position.z);
+                });
+            };
+            workflowCase("apply-one-axis-to-all-selected-points",matchesCoordinates(true)&&
+                         session_.model()->revision==beforeCoordinates->revision+1&&selection_==batch);
+            const bool undoStarted=session_.undo();
+            waitForEdit();
+            workflowCase("one-undo-restores-uniform-coordinate-edit",undoStarted&&matchesCoordinates(false));
+            selectPoints({*batch.begin()},canvas);
+            auto* pointMenu=selectionMenu();
+            workflowCase("single-point-context-has-only-selection-commands",
+                         !hasCanvasCommands(pointMenu)&&!pointMenu->findChild<QAction*>("UniformPointCoordinatesAction"));
+            pointMenu->hide();
+            selectPoints({});
+
             const QString fresh=original->comment+"\nPrivate busy navigation probe";
             if(!session_.updateProject({{"comment",fresh},{"draft",original->draft*.99}}))throw std::runtime_error("Private project update rejected");
             QJsonObject navigation{{"request_busy",session_.busy()},{"project_enabled",project_->isEnabled()},{"sections_enabled",sectionsAction_->isEnabled()}};

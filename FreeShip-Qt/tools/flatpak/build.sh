@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 在 Ubuntu 24.04 x86_64 构建本地测试包。用法见同目录 README.md。
 set -euo pipefail
+desktop_metadata=$(realpath "$(dirname "${BASH_SOURCE[0]}")/../linux/desktop_metadata.py")
 work=$(realpath -m "${1:?请指定构建目录}")
 mkdir -p "$work"
 cd "$work"
@@ -70,45 +71,7 @@ SH
 chmod 755 "$app/bin/freeship26"
 cp "$qt/src/app/assets/brand/freeship26.svg" "$app/share/icons/hicolor/scalable/apps/$id.svg"
 install -Dm644 "$qt/src/app/assets/brand/freeship26.png" "$app/share/icons/hicolor/256x256/apps/$id.png"
-cat > "$app/share/applications/$id.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=FreeShip 26
-GenericName=Ship hull design
-GenericName[zh_CN]=船体设计
-GenericName[ru]=Проектирование корпуса судна
-GenericName[ja]=船体設計
-GenericName[de]=Schiffsrumpfentwurf
-GenericName[fr]=Conception de coques
-GenericName[es]=Diseño de cascos
-Comment=Hull modelling, lines plans and naval architecture calculations
-Comment[zh_CN]=船体建模、型线图绘制和船舶设计计算
-Comment[ru]=Моделирование корпуса, теоретические чертежи и судостроительные расчёты
-Comment[ja]=船体モデリング、線図作成、船舶設計計算
-Comment[de]=Rumpfmodellierung, Linienrisse und schiffbauliche Berechnungen
-Comment[fr]=Modélisation de coques, plans de formes et calculs d’architecture navale
-Comment[es]=Modelado de cascos, planos de formas y cálculos de arquitectura naval
-Exec=freeship26 %f
-Icon=$id
-Categories=Science;Engineering;
-MimeType=application/x-freeship-fbm;
-Terminal=false
-EOF
-cat > "$app/share/mime/packages/$id.xml" <<'EOF'
-<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-freeship-fbm">
-    <comment>FreeShip model</comment>
-    <comment xml:lang="zh_CN">FreeShip 船模</comment>
-    <comment xml:lang="ru">Модель судна FreeShip</comment>
-    <comment xml:lang="ja">FreeShip 船体モデル</comment>
-    <comment xml:lang="de">FreeShip-Schiffsmodell</comment>
-    <comment xml:lang="fr">Modèle de navire FreeShip</comment>
-    <comment xml:lang="es">Modelo de buque de FreeShip</comment>
-    <glob pattern="*.fbm"/>
-    <glob pattern="*.FBM"/>
-  </mime-type>
-</mime-info>
-EOF
+python3 "$desktop_metadata" "$app/share" "$id"
 cat > "$stage/metadata" <<EOF
 [Application]
 name=$id

@@ -7,6 +7,7 @@
 #include "app/studio_theme.h"
 #include "app/math_notation.h"
 #include "hull_view.h"
+#include "view_rotation_ring.h"
 #include <QPointer>
 #include "core/arrangement_model.h"
 #include "hull_line_palette.h"
@@ -43,6 +44,8 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScreen>
+#include <QPaintEvent>
 #include <QApplication>
 #include <QResizeEvent>
 #include <QSet>
@@ -242,6 +245,12 @@ QPolygonF screenStroke(const QPolygonF& points,double tolerance){
     return result;
 }
 struct Projected { QPointF pixel;double depth,reciprocalW; };
+void paintControlHover(QPainter& painter,const QPainterPath& shape,bool point,bool face){
+    painter.setPen(QPen(QColor("#008f80"),point?2.2:3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    painter.setBrush(face?QBrush(QColor(0,143,128,30)):QBrush(Qt::NoBrush));
+    painter.drawPath(shape);
+}
+
 
 struct FillDepth {
     std::vector<float> pixels;
@@ -1163,6 +1172,21 @@ struct HullView::State {
     mutable std::array<DotStamp,5> styledNetStamps;
     QSet<fs::EntityId> hiddenControlLayers,visibilityChanges;
     #include "equipment_view.inc"
+    auto pointProjector() const {
+        fs::Vec3 right,up,depth;
+        basis(right,up,depth);
+        const double perspective=projection==HullProjection::Perspective?1/cameraDistanceFactor():0;
+        return [=,center=cameraCenter,extent=cameraExtent,at=offset,magnification=scale](fs::Vec3 point){
+            const auto relative=subtract(point,center);
+            const double z=dot(relative,depth)/extent;
+            const double inverse=1/qMax(1-z*perspective,1e-6);
+            return Projected{{at.x()+magnification*dot(relative,right)*inverse,
+                              at.y()-magnification*dot(relative,up)*inverse},-z*inverse/2,inverse};
+        };
+    }
+    Projected projectPoint(fs::Vec3 point) const {
+        return pointProjector()(point);
+    }
     #include "mount_view.inc"
     std::shared_ptr<const DisplayData> previousVisibilityDisplay;
     QJsonObject preferenceColors;
@@ -1235,6 +1259,12 @@ struct HullView::State {
         bool grid=false,fill=false;
     };
     mutable SectionLayer entranceSections;
+    struct MovingSections {
+        quint64 fillBuild=0;
+        QImage pixels;
+        QImage panScene;
+        QPointF panOrigin;
+    } movingSections;
     struct EntranceNet {
         std::weak_ptr<const DisplayData> source;
         DragRasterKey key;
@@ -1356,9 +1386,15 @@ struct HullView::State {
         std::weak_ptr<const fs::ModelSnapshot> source;
         std::weak_ptr<const DisplayData> display;
         QImage pixels;
+        QImage hull;
+        QSize viewport;
         QPointF offset,phase;
         double scale=1;
         quint64 revision=0;
+        quint64 zoomRevision=0;
+        quint64 light=0;
+        std::array<bool,4> sections{};
+        bool fill=false,grid=false;
     } viewFrame;
     bool dividerDragging=false,shadedDividerDragging=false;
     bool denseSurface()const{return display&&display->mesh.triangles.size()>=32000;}
@@ -2806,32 +2842,7 @@ struct HullView::State {
         dir/=n;const auto o=projectPoint(handlePosition(base)).pixel;
         h={o+dir*start,o+dir*46,o+dir*59,o+dir*72,QPointF(-dir.y(),dir.x())};return true;
     }
-    struct RotationRing {
-        QPointF center,u,v;
-        QPointF at(double angle)const{return center+u*std::cos(angle)+v*std::sin(angle);}
-        double angleAt(QPointF pos)const{
-            const auto d=pos-center;
-            const double sign=u.x()*v.y()-u.y()*v.x()<0?-1.:1.;
-            return std::atan2(sign*(u.x()*d.y()-u.y()*d.x()),sign*(d.x()*v.y()-d.y()*v.x()));
-        }
-        QPointF label(int axis)const{
-            const double angle=(axis-1)*2.*Pi/3.+.52;
-            return at(angle);
-        }
-        QVector<QPolygonF> paths(bool midship)const{
-            const int pieces=midship?3:1;
-            const double step=2.*Pi/pieces,gap=midship?.16:0.;
-            QVector<QPolygonF> result;
-            for(int piece=0;piece<pieces;++piece){
-                auto& line=result.emplaceBack();
-                const int samples=64/pieces;
-                line.reserve(samples+1);
-                for(int n=0;n<=samples;++n)
-                    line.append(at(piece*step+gap+n*(step-2.*gap)/samples));
-            }
-            return result;
-        }
-    };
+    using RotationRing=ViewRotationRing;
     bool rotationRing(int a,fs::Vec3 base,RotationRing& ring)const{
         auto u=axisVector(a%3+1,base),v=axisVector((a+1)%3+1,base);
         const auto uu=QPointF::dotProduct(u,u),vv=QPointF::dotProduct(v,v),uv=QPointF::dotProduct(u,v);
@@ -2866,16 +2877,6 @@ struct HullView::State {
             if(dist<best){best=dist;hit=a;}
         }
         return hit;
-    }
-    Projected projectPoint(fs::Vec3 point) const {
-        fs::Vec3 right,up,depth;
-        basis(right,up,depth);
-        const fs::Vec3 relative=subtract(point,cameraCenter);
-        const double z=dot(relative,depth)/cameraExtent;
-        const double w=projection==HullProjection::Perspective?1-z/cameraDistanceFactor():1;
-        const double inverse=1/qMax(w,1e-6);
-        return {{offset.x()+scale*dot(relative,right)*inverse,
-                 offset.y()-scale*dot(relative,up)*inverse},-z*inverse/2,inverse};
     }
     // The ship camera supplies the perspective, but the pivot belongs to the
     // geometry in the current object view. Freeze it for the entire drag.
@@ -3476,6 +3477,9 @@ HullView::HullView(QWidget* parent) : QWidget(parent),state_(std::make_unique<St
     state_->passiveDragPaint.setSingleShot(true);
     state_->passiveDragPaint.setInterval(64);
     connect(&state_->passiveDragPaint,&QTimer::timeout,this,[this]{if(isVisible())update();});
+    state_->mountZoomFinish.setSingleShot(true);
+    state_->mountZoomFinish.setInterval(120);
+    connect(&state_->mountZoomFinish,&QTimer::timeout,this,[this]{if(isVisible())update();});
     state_->nudge.pulse.setSingleShot(true);
     state_->nudge.pulse.setTimerType(Qt::PreciseTimer);
     state_->nudge.settle.setSingleShot(true);
@@ -4227,6 +4231,22 @@ void HullView::contextMenuEvent(QContextMenuEvent* event){
     finishPresentation();
     auto* menu=new QMenu(this);menu->setAttribute(Qt::WA_DeleteOnClose);
     menu->setAttribute(Qt::WA_DontShowOnScreen,testAttribute(Qt::WA_DontShowOnScreen));
+    const auto showSelectionMenu=[&](bool equipment){
+        menu->setProperty("selection_context",true);
+        menu->setProperty("object_context",equipment);
+        onPopulateContextMenu(*menu);
+        if(menu->isEmpty())menu->deleteLater();
+        else menu->popup(event->globalPos());
+        event->accept();
+    };
+    // Modeling selections can have their own menu anywhere in the view.
+    // Equipment actions still require a hit for a mouse context menu.
+    if(onPopulateContextMenu&&property("selection_context_menu").toBool()&&
+       selectionKind()!=HullEntity::Equipment&&state_->equipmentIds.isEmpty()&&
+       (!state_->selection.isEmpty()||!state_->entities.isEmpty())){
+        showSelectionMenu(false);
+        return;
+    }
     if(onPopulateContextMenu&&onPickEquipment&&state_->snapshot&&
        (selectionKind()==HullEntity::Equipment||!state_->equipmentIds.isEmpty())){
         bool target=!state_->equipmentIds.isEmpty();
@@ -4240,11 +4260,8 @@ void HullView::contextMenuEvent(QContextMenuEvent* event){
             }
         }
         if(target){
-            menu->setProperty("object_context",true);
-            onPopulateContextMenu(*menu);
-            if(menu->isEmpty())menu->deleteLater();
-            else menu->popup(event->globalPos());
-            event->accept();return;
+            showSelectionMenu(true);
+            return;
         }
     }
     auto add=[&](QMenu* owner,const QString& text,const QString& operation,auto callback){
@@ -4654,6 +4671,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         }painter.restore();
     }
     const auto& data=state_->display;
+    bool paintedPanScene=false;
     state_->shadeLegendEvidence={};
     if (data) {
         const auto snapshot=state_->snapshot;
@@ -4675,6 +4693,16 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         const auto liveSections=final?nullptr:state_->previewSections;
         const auto* editMotion=!liveSections&&!final&&state_->curveEditMotion&&state_->curveEditMotion->active()?state_->curveEditMotion.get():nullptr;
         const bool preview=!final&&state_->entrance.preview();
+        // The whole ship needs more detail than the faded surroundings.
+        // Equipment, the preview and snap features stay at native resolution.
+        const bool mountScene=!final&&state_->mountScene(property("objectOrbitScope").toInt());
+        const bool faded=mountScene&&state_->inside.mode==1;
+        const bool movingBackdrop=mountScene&&
+            (state_->mountCameraDragging()||state_->cameraMotion.active||state_->mountZoomFinish.isActive());
+        const bool movingHull=movingBackdrop&&state_->fillVisible&&!state_->gridVisible&&!preview&&!editMotion&&!liveSections&&
+            !state_->compareShell&&state_->shadeMode==HullShade::Flat&&property("objectOrbitScope").isValid();
+        const bool movingPan=movingHull&&state_->gesture==State::Gesture::Pan;
+        const qreal motionDpr=faded?qMin(dpr*.5,.45):dpr*.75;
         const auto& sections=liveSections?*liveSections:snapshot->sections;
         const bool needsDepth=state_->fillVisible&&!preview&&!data->mesh.triangles.isEmpty()&&
             (editMotion||std::any_of(sections.cbegin(),sections.cend(),[&](const fs::Section& section){
@@ -4695,15 +4723,15 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         }
         // Panning translates the same shaded triangles without changing depth
         // or illumination. Include a margin so small moves can reveal new pixels.
-        const QSize panMargin(160,96);
+        const QSize panMargin=movingPan?QSize(width()*2/5,height()/4):QSize(160,96);
         const QSize paddedSize=size()+2*panMargin;
         const bool paddedInteraction=state_->shadedDividerDragging||
             state_->denseSurface()||
             (state_->entityKind==HullEntity::Face&&!state_->entities.isEmpty());
-        const bool canPad=!final&&paddedInteraction&&
+        const bool canPad=movingPan||(!final&&!movingBackdrop&&paddedInteraction&&
             !state_->cameraMotion.active&&(state_->gesture==State::Gesture::None||state_->gesture==State::Gesture::Pan||
                                           state_->gesture==State::Gesture::Move)&&
-            double(paddedSize.width())*paddedSize.height()*dpr*dpr<=16e6;
+            double(paddedSize.width())*paddedSize.height()*dpr*dpr<=16e6);
         const QSize padding=canPad?panMargin:QSize(0,0);
         const QPointF margin(qRound(padding.width()*dpr)/dpr,qRound(padding.height()*dpr)/dpr);
         QPointF shift=canPad?state_->offset-state_->fillOrigin:QPointF{};
@@ -4715,7 +4743,8 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         const double physicalPixels=double(rasterSize.width())*rasterSize.height()*dpr*dpr;
         const double oversampling=settled&&data->mesh.triangles.size()<=160000&&physicalPixels>0?
             std::clamp(std::sqrt(2080000./physicalPixels),1.,2.):1.;
-        const qreal sampleDpr=oversampling*dpr;
+        // Avoid a second full-image resampling pass for the dimmed hull.
+        const qreal sampleDpr=movingHull?motionDpr:movingBackdrop?dpr*.75:faded?dpr:oversampling*dpr;
         if (state_->fillImage.isNull() || state_->fillRevision!=state_->cameraRevision || state_->fillMargin!=padding ||
             (canPad&&(std::abs(shift.x())>padding.width()-1||std::abs(shift.y())>padding.height()-1)) ||
             state_->fillSize!=size() || state_->fillDpr!=dpr || state_->fillSampleDpr!=sampleDpr ||
@@ -4737,7 +4766,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 depth.size=fill.size();depth.flipped=state_->usedGpu;
                 depth.scale=state_->usedGpu?gpuDepthScale:1.;depth.offset=state_->usedGpu?.5:0.;
             }
-            if(sampleDpr!=dpr&&!fill.isNull()){
+            if(sampleDpr>dpr&&!fill.isNull()){
                 const QSize pixels(qRound(rasterSize.width()*dpr),qRound(rasterSize.height()*dpr));
                 fill=fill.scaled(pixels,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
                 fill.setDevicePixelRatio(dpr);
@@ -4752,16 +4781,27 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             state_->fillOrigin=state_->offset;shift={};
         }
         const QPointF origin=QPointF((shift*dpr).toPoint())/dpr-margin;
-        painter.drawImage(origin,state_->fillImage);
-        filled={origin,state_->fillImage.deviceIndependentSize()};
+        if(movingBackdrop){
+            filled=QRectF(origin,rasterSize);
+            if(!movingHull||!needsDepth||!state_->fillDepth.available()){
+                painter.save();
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.drawImage(filled,state_->fillImage);
+                painter.restore();
+            }
+        }else{
+            painter.drawImage(origin,state_->fillImage);
+            filled={origin,state_->fillImage.deviceIndependentSize()};
+        }
         if(!state_->fillImage.isNull()&&!data->mesh.triangles.isEmpty())state_->paintedHull=true;
         }
 
         markDraw("filled_surface_ms");
         const bool occludeSections=needsDepth&&!filled.isEmpty()&&state_->fillDepth.available();
-        const bool orbitSections=!final&&occludeSections&&state_->denseSurface()&&state_->gesture==State::Gesture::Rotate;
+        const bool orbitSections=!final&&occludeSections&&(movingBackdrop||
+            (state_->denseSurface()&&state_->gesture==State::Gesture::Rotate));
         if(orbitSections)++state_->orbitSectionPreviews;
-        const SectionOcclusion occlusion{state_->fillDepth,filled,QRectF(rect()).adjusted(-2,-2,2,2)};
+        const SectionOcclusion occlusion{state_->fillDepth,filled,(movingPan?filled:QRectF(rect())).adjusted(-2,-2,2,2)};
         painter.setRenderHint(QPainter::Antialiasing,true);
         using namespace fs::presentation;
         const bool shellFocus=!final&&!preview&&state_->compareShell&&
@@ -4801,6 +4841,13 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
             if(state_->stationX)return QPen(color.darker(130),1.6,Qt::DashLine);
             const bool selected=state_->highlightedKind==kind&&state_->highlightedSections.contains(int(index));
             const auto base=state_->wireSectionColor(dotted&&!palette?QColor(150,160,157):color,palette);
+            if(movingHull&&needsDepth&&!dotted&&!selected){
+                // Use the rasterizer's one-pixel stroke, preserving the
+                // coverage of a logical-pixel line at preview resolution.
+                auto ink=base;
+                ink.setAlphaF(ink.alphaF()*motionDpr);
+                return QPen(ink,0);
+            }
             return QPen(selected?highlightedInk:base,selected?2:1,dotted?Qt::DotLine:Qt::SolidLine);
         };
         const auto sectionTarget=dragRasterKey(state_->cameraRevision,size(),dpr,painter.deviceTransform().map(QPointF{}));
@@ -4832,7 +4879,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
                 projected.clear();projected.reserve(path.size());
                 // During orbit, combine section samples within a screen pixel
                 // before testing visibility against the full-resolution hull.
-                const double pixel=1.25/dpr;
+                const double pixel=(movingBackdrop&&faded?2.5:1.25)/dpr;
                 for(qsizetype i=0;i<path.size();++i){
                     const auto& point=path[i];
                     const auto sample=camera.projected(mirror?mirrored(point):point);
@@ -5052,9 +5099,66 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         auto& layer=state_->entranceSections;
         const QSize pixels(qCeil(width()*dpr),qCeil(height()*dpr));
         if(sectionStage.isValid())dragPaintTimings.insert("reference_and_grid_ms",sectionStage.nsecsElapsed()/1e6);
+        if(occludeSections&&movingHull){
+            // The grid is off in the object context. Composite the clipped
+            // sections with the hull before upscaling the surroundings once.
+            auto& moving=state_->movingSections;
+            if(moving.fillBuild!=state_->fillBuilds||moving.pixels.isNull()){
+                moving.fillBuild=state_->fillBuilds;
+                moving.panScene={};
+                const QSize size=state_->fillDepth.size;
+                moving.pixels=state_->fillImage.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+                if(!moving.pixels.isNull()){
+                    moving.pixels.setDevicePixelRatio(1);
+                    QPainter lines(&moving.pixels);
+                    lines.scale(size.width()/filled.width(),size.height()/filled.height());
+                    lines.translate(-filled.topLeft());
+                    lines.setRenderHint(QPainter::Antialiasing);
+                    drawSections(lines);
+                }
+            }
+            // During a pure translation the scene fits in one retained
+            // layer. Preserve the regular path for other overlays.
+            if(movingPan&&!moving.pixels.isNull()&&!state_->controlNetVisible&&
+               (!backgroundData||!backgroundData->visible)&&state_->equipmentPreview.isEmpty()&&
+               !state_->placementPanels&&filled.width()*filled.height()*dpr*dpr<=8e6&&
+               std::none_of(data->curves.cbegin(),data->curves.cend(),[&](const auto& c){return state_->curveVisible(c);})){
+                if(moving.panScene.isNull()){
+                    const QSize extent(qCeil(filled.width()*dpr),qCeil(filled.height()*dpr));
+                    moving.panScene=QImage(extent,QImage::Format_RGB32);
+                    if(!moving.panScene.isNull()){
+                        moving.panScene.setDevicePixelRatio(dpr);
+                        moving.panScene.fill(state_->canvasColor(palette));
+                        QPainter objects(&moving.panScene);
+                        objects.setRenderHint(QPainter::SmoothPixmapTransform);
+                        if(faded)objects.setOpacity(65./255.);
+                        objects.drawImage(QRectF(QPointF(),filled.size()),moving.pixels);
+                        objects.setOpacity(1.);
+                        objects.translate(-filled.topLeft());
+                        state_->equipmentAt(&objects);
+                        moving.panOrigin=state_->offset-filled.topLeft();
+                    }
+                }
+                if(!moving.panScene.isNull()){
+                    const auto shift=state_->offset-moving.panOrigin;
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform,false);
+                    painter.drawImage(QPointF((shift*dpr).toPoint())/dpr,moving.panScene);
+                    paintedPanScene=true;
+                }
+                if(paintedPanScene&&state_->fillOrigin!=state_->offset)++state_->panFrameReuses;
+            }
+            if(!paintedPanScene){
+                if(moving.pixels.isNull()){
+                    painter.drawImage(filled,state_->fillImage);
+                    drawSections(painter);
+                }else{
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                    painter.drawImage(filled,moving.pixels);
+                }
+            }
+        }else if(occludeSections)drawSections(painter);
         // The wave advances underneath the stationary section lines. Rasterize
         // just those lines at the actual display resolution during the reveal.
-        if(occludeSections)drawSections(painter);
         else if(!liveSections&&!editMotion&&!final&&!preview&&state_->entrance.active()&&snapshot&&!snapshot->sections.isEmpty()&&
            !pixels.isEmpty()&&qint64(pixels.width())*pixels.height()<=4*1024*1024){
             if(layer.pixels.isNull()||layer.source.lock()!=snapshot||layer.camera!=state_->cameraRevision||
@@ -5574,22 +5678,27 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
         state_->evidence.insert("show_markers",snapshot->showMarkers);
         state_->evidence.insert("auxiliary_path_builds",state_->curvePathBuilds);state_->evidence.insert("auxiliary_curves",data->curves.size());
     }
-    if(!final&&state_->inside.mode&&state_->snapshot&&!state_->stationX){
+    if(!paintedPanScene&&!final&&state_->inside.mode&&state_->snapshot&&!state_->stationX){
         auto shade=state_->canvasColor(palette);
         shade.setAlpha(state_->inside.mode==1?190:255);painter.fillRect(rect(),shade);
     }
-    if(!state_->deviceDetail)state_->equipmentAt(&painter,{},final);
+    // Keep the surroundings before compositing equipment. A placement
+    // changes depth ordering among devices but leaves this background intact.
+    if(!final&&painter.device()==&state_->viewFrame.pixels&&!state_->mountProbe.id.isEmpty()&&
+       !state_->mountZoomFinish.isActive()&&property("objectOrbitScope").isValid())
+        state_->viewFrame.hull=state_->viewFrame.pixels.copy();
+    if(!paintedPanScene&&!state_->deviceDetail)state_->equipmentAt(&painter,{},final);
     if(!final&&!state_->objectBox.isEmpty()){
         painter.save();painter.setPen(QPen(QColor("#167966"),1,Qt::DashLine));
         painter.setBrush(QColor(40,160,123,36));painter.drawRect(state_->objectBox);painter.restore();
     }
-    if(!final)state_->drawMount(painter);
     if(!final){
         painter.save();painter.setClipRect(rect());painter.setRenderHint(QPainter::Antialiasing,true);
         for(const auto& hover:state_->hoverMotion)if(hover.alpha>.001){
             if(hover.kind==state_->entityKind&&usesControlSelectionInk(hover.kind)&&state_->entities.contains(hover.id))continue;
-            painter.setOpacity(hover.alpha);painter.setPen(QPen(QColor("#008f80"),hover.kind==HullEntity::Point?2.2:3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-            if(hover.kind==HullEntity::Face)painter.setBrush(QColor(0,143,128,30));else painter.setBrush(Qt::NoBrush);painter.drawPath(state_->interactionShape(hover.kind,hover.id));
+            painter.setOpacity(hover.alpha);
+            paintControlHover(painter,state_->interactionShape(hover.kind,hover.id),
+                              hover.kind==HullEntity::Point,hover.kind==HullEntity::Face);
         }
         const double pulse=std::clamp(1-double(interactionTime()-state_->emphasizedAt)/240.,0.,1.);
         if(pulse>0){
@@ -5628,7 +5737,7 @@ void HullView::draw(QPainter& painter,qreal dpr,bool final,bool forceSoftware,in
     }
 }
 
-void HullView::paintEvent(QPaintEvent*) {
+void HullView::paintEvent(QPaintEvent* event) {
     state_->passiveDragPaint.stop();
     QElapsedTimer timer;timer.start();state_->frameTime=state_->clock.elapsed();state_->entrance.beginFrame(state_->frameTime,width());
     state_->paintedHull=false;
@@ -5638,7 +5747,22 @@ void HullView::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     const auto dpr=devicePixelRatioF();
     auto& frame=state_->viewFrame;
-    const bool panning=state_->gesture==State::Gesture::Pan&&state_->fillVisible&&state_->denseSurface();
+    const bool mounting=state_->mountActive();
+    if(mounting&&(frame.light!=state_->lightRevision||frame.sections!=state_->sectionVisible||
+                  frame.fill!=state_->fillVisible||frame.grid!=state_->gridVisible))frame={};
+    if(!mounting||(!state_->mountCameraDragging()&&!state_->mountZoomFinish.isActive()&&!state_->cameraMotion.active))
+        state_->movingSections={};
+    const bool paired=mounting&&!state_->mountProbe.preview.isEmpty()&&property("objectOrbitScope").isValid();
+    const bool placement=paired&&state_->mountStepChanged&&!frame.hull.isNull();
+    const bool panning=state_->gesture==State::Gesture::Pan&&state_->fillVisible&&
+                       (state_->denseSurface()||mounting);
+    const bool overlayOnly=mounting&&(state_->gesture==State::Gesture::PendingRotate||
+        state_->mountStepChanged||(paired&&state_->gesture==State::Gesture::None&&!frame.hull.isNull())||
+        (!state_->mountHoverDirty.isEmpty()&&
+        event->region().subtracted(state_->mountHoverDirty).isEmpty()));
+    state_->mountStepChanged=false;
+    state_->mountHoverDirty={};
+    const auto key=dragRasterKey(state_->cameraRevision,size(),dpr,painter.deviceTransform().map(QPointF{}));
     const auto drawFrameChrome=[&]{
         if(state_->inspection==State::Inspection::Faces)state_->legendBounds=state_->drawInspection(painter,rect(),false);
         else {
@@ -5648,7 +5772,13 @@ void HullView::paintEvent(QPaintEvent*) {
         painter.setPen(QColor(215,222,228));painter.setBrush(Qt::NoBrush);
         painter.drawRect(rect().adjusted(0,0,-1,-1));
     };
-    if((state_->dividerDragging||panning)&&state_->display&&frame.source.lock()==state_->snapshot&&
+    // Hover repaints only the old and new highlights. The retained frame
+    // excludes the mount overlay, including its transient hover highlight.
+    const bool reuseOverlay=overlayOnly&&frame.revision==state_->cameraRevision&&frame.viewport==size()&&
+        frame.pixels.size()==key.pixels&&frame.phase==key.phase;
+    const bool zooming=mounting&&state_->mountZoomFinish.isActive()&&frame.zoomRevision==state_->cameraRevision&&
+        state_->scale<=frame.scale*1.6&&frame.pixels.size()==key.pixels;
+    if((state_->dividerDragging||panning||reuseOverlay||zooming)&&state_->display&&frame.source.lock()==state_->snapshot&&
        frame.display.lock()==state_->display&&!frame.pixels.isNull()&&
        frame.pixels.devicePixelRatio()==dpr){
         const double ratio=state_->scale/frame.scale;
@@ -5657,22 +5787,52 @@ void HullView::paintEvent(QPaintEvent*) {
         // If a panned or zoomed view exposes hull outside the retained frame,
         // paint the new viewport instead of showing a clipped mesh.
         const auto visibleHull=state_->projectedMeshBounds().adjusted(-8,-8,8,8).intersected(QRectF(rect()));
-        if(visibleHull.isEmpty() || target.contains(visibleHull)){
-            painter.fillRect(rect(),state_->canvasColor(state_->reviewPalette()));
-            painter.setRenderHint(QPainter::SmoothPixmapTransform);
-            painter.drawImage(target,frame.pixels);
+        // A camera zoom can reuse the scene only when the entire new view
+        // was already covered. Draw the markers at the new projection below.
+        const bool covered=zooming?target.contains(QRectF(rect())):visibleHull.isEmpty()||target.contains(visibleHull);
+        if(reuseOverlay||covered){
+            if(reuseOverlay&&placement){
+                // Keep the untouched hull across successive drafts. Recompose
+                // equipment in depth order so the previous ghost cannot remain
+                // in the frame used by a subsequent pan or zoom.
+                QPainter scene(&frame.pixels);
+                scene.setFont(painter.font());
+                scene.setCompositionMode(QPainter::CompositionMode_Source);
+                scene.drawImage(QPointF(),frame.hull);
+                scene.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                scene.translate(frame.phase/dpr);
+                state_->equipmentAt(&scene);
+            }
+            if(reuseOverlay)painter.drawImage(-key.phase/dpr,frame.pixels);
+            else if(panning&&ratio==1.){
+                // Pan by a whole physical pixel to use a direct blit. The
+                // selection overlay is projected independently at full precision.
+                const auto origin=QPointF((start*dpr).toPoint())/dpr;
+                const auto uncovered=QRegion(rect()).subtracted(QRegion(QRectF(origin,frame.pixels.deviceIndependentSize()).toAlignedRect().adjusted(1,1,-1,-1)));
+                for(const auto& patch:uncovered)painter.fillRect(patch,state_->canvasColor(state_->reviewPalette()));
+                painter.drawImage(origin,frame.pixels);
+            }else{
+                painter.fillRect(rect(),state_->canvasColor(state_->reviewPalette()));
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.drawImage(target,frame.pixels);
+            }
+            state_->drawMount(painter,rect());
             drawFrameChrome();
             state_->placeEdgeLegendButtons();
             if(panning)++state_->panFrameReuses;
             if(state_->dividerDragging)++state_->dividerFrameReuses;
             state_->entrance.endFrame();
             lastPaintMs=timer.nsecsElapsed()/1e6;++paintCount;
+            if(zooming&&onHullFrame)onHullFrame();
             return;
         }
     }
     if(measureDragPaint)dragPaintTimings={{"paint_raster_key",dragRasterKey(state_->cameraRevision,size(),dpr,
         painter.deviceTransform().map(QPointF{})).evidence()}};
-    const bool capture=property("studio_view_divider_preview").toBool()&&state_->wantsDividerPreview()&&!measureDragPaint&&
+    const bool awaitingPick=!state_->mountProbe.id.isEmpty()&&state_->mountProbe.preview.isEmpty()&&
+        property("objectOrbitScope").isValid();
+    const bool capture=(state_->mountPicking()||paired||awaitingPick||
+                       (!measureDragPaint&&property("studio_view_divider_preview").toBool()&&state_->wantsDividerPreview()))&&
                        state_->gesture==State::Gesture::None&&
                        !state_->entrance.active()&&!state_->cameraMotion.active&&!state_->precise&&
                        !state_->previewSections&&state_->pendingPointPositions.isEmpty();
@@ -5685,15 +5845,17 @@ void HullView::paintEvent(QPaintEvent*) {
             target.setBrush(QColor(27,126,106));target.drawEllipse(at,4.5,4.5);target.restore();
         }
     };
-    const auto key=dragRasterKey(state_->cameraRevision,size(),dpr,painter.deviceTransform().map(QPointF{}));
     if(capture&&key.usable()){
+        frame.hull={};frame.viewport=size();
         if(frame.pixels.size()!=key.pixels)frame.pixels=QImage(key.pixels,QImage::Format_ARGB32_Premultiplied);
         if(!frame.pixels.isNull()){
             frame.pixels.setDevicePixelRatio(dpr);frame.pixels.fill(Qt::transparent);
             QPainter target(&frame.pixels);target.setFont(painter.font());target.translate(key.phase/dpr);
             drawFrame(target,true);target.end();
             frame.source=state_->snapshot;frame.display=state_->display;frame.offset=state_->offset;frame.phase=key.phase;
-            frame.scale=state_->scale;frame.revision=state_->cameraRevision;
+            frame.scale=state_->scale;frame.revision=state_->cameraRevision;frame.zoomRevision=frame.revision;
+            frame.light=state_->lightRevision;frame.sections=state_->sectionVisible;
+            frame.fill=state_->fillVisible;frame.grid=state_->gridVisible;
             painter.drawImage(-key.phase/dpr,frame.pixels);
             drawFrameChrome();
         }else drawFrame(painter,false);
@@ -5701,6 +5863,7 @@ void HullView::paintEvent(QPaintEvent*) {
         if(!state_->dividerDragging&&!panning)frame={};
         drawFrame(painter,false);
     }
+    state_->drawMount(painter,rect());
     state_->entrance.endFrame();
     state_->placeEdgeLegendButtons();
     if(!state_->entrance.active()){state_->entranceSections.pixels={};state_->entranceNet={};}
@@ -5777,10 +5940,39 @@ void HullView::resizeEvent(QResizeEvent* event) {
 void HullView::setMountProbe(const fs::mount::Probe& probe){
     if(state_->mountProbe.id.isEmpty()&&probe.id.isEmpty())return;
     const auto& old=state_->mountProbe;
-    if(old.id!=probe.id||old.pick!=probe.pick||old.feature!=probe.feature){
+    // Retain the stationary background only for the same device and camera.
+    // A changed placement invalidates padded pan images that contain the ghost.
+    const auto& frame=state_->viewFrame;
+    const bool poseChanged=old.preview!=probe.preview;
+    state_->mountStepChanged=old.id==probe.id&&
+        ((old.preview.isEmpty()&&probe.preview.isEmpty()&&probe.pick!=fs::mount::Pick::None)||
+         (!probe.preview.isEmpty()&&!frame.hull.isNull()&&frame.revision==state_->cameraRevision));
+    if(poseChanged)state_->movingSections.panScene={};
+    if(poseChanged||old.id!=probe.id||old.pick!=probe.pick||old.feature!=probe.feature){
+        state_->mountZoomFinish.stop();
         state_->mountCache={};state_->mountHover.reset();
     }
-    state_->mountProbe=probe;state_->viewFrame={};update();
+    if(!state_->mountStepChanged)state_->viewFrame={};
+    state_->mountProbe=probe;
+    // All linked views receive the new pick immediately. A full-screen
+    // object window can cover all four underlying hull canvases; avoid
+    // rebuilding their grids for each click until they can be seen.
+    const auto* front=QApplication::activeWindow();
+    state_->mountPaintPending=false;
+    if(!probe.id.isEmpty()&&front&&front!=window()&&front->isFullScreen()&&
+       front->objectName()=="device_preview_large"){
+        // A maximized window can extend beyond the desktop by a few pixels.
+        // Only count exposed pixels on a physical screen. A linked view on
+        // another monitor must still receive every preview.
+        const auto bounds=QRect(mapToGlobal(QPoint{}),size()).intersected(window()->geometry());
+        const auto covered=front->geometry();
+        const auto screens=QGuiApplication::screens();
+        state_->mountPaintPending=!screens.isEmpty()&&std::all_of(screens.cbegin(),screens.cend(),[&](QScreen* screen){
+            const auto visible=bounds.intersected(screen->geometry());
+            return visible.isEmpty()||covered.contains(visible);
+        });
+    }
+    if(!state_->mountPaintPending)update();
 }
 void HullView::inheritObjectPerspective(const HullView& source){
     const auto& camera=*source.state_;
@@ -5809,7 +6001,7 @@ void HullView::setEquipmentSelection(const QStringList& ids){
     if(state_->equipmentIds==ids&&opts.scene==prior.scene&&opts.ids==prior.ids&&opts.cut==prior.cut&&opts.mode==prior.mode&&opts.snap==prior.snap)return;
     state_->inside=opts;
     if(state_->deviceDetail)state_->inside.mode=0;
-    state_->mountCache.grid.clear();state_->mountCache={};
+    state_->mountCache={};state_->mountHover.reset();
     if(state_->precise)cancelGesture();
     state_->equipmentIds=ids;state_->transformEditor.lastDrag.reset();
     state_->viewFrame={};refreshTransformEditor();update();
@@ -5888,8 +6080,10 @@ void HullView::mousePressEvent(QMouseEvent* event) {
     }
     state_->deferredHandle.reset();
     if(state_->mountPicking()&&onMountPick&&event->button()==Qt::LeftButton){
-        setFocus(Qt::MouseFocusReason);state_->mountPressed=true;
-        const auto hit=state_->mountAt(event->position());
+        state_->mountPressed=true;
+        if(state_->mountCameraDragging()){event->accept();return;}
+        setFocus(Qt::MouseFocusReason);
+        const auto hit=state_->mountAt(event->position(),rect());
         if(hit)onMountPick(hit->hit);
         event->accept();return;
     }
@@ -6086,12 +6280,23 @@ void HullView::mouseMoveEvent(QMouseEvent* event) {
         state_->viewFrame={};update();event->accept();return;
     }
     if(state_->mountPicking()&&event->buttons()==Qt::NoButton&&state_->gesture==State::Gesture::None){
-        const auto hit=state_->mountAt(event->position());
-        const auto next=hit?std::optional<QPointF>(hit->pixel.pixel):std::nullopt;
-        if(next!=state_->mountHover){
-            if(state_->mountHover)update(QRect(state_->mountHover->toPoint()-QPoint(12,12),QSize(25,25)));
-            if(next)update(QRect(next->toPoint()-QPoint(12,12),QSize(25,25)));
-            state_->mountHover=next;
+        if(state_->cameraMotion.active){event->accept();return;}
+        const auto hit=state_->mountAt(event->position(),rect());
+        auto& hover=state_->mountHover;
+        if(bool(hit)!=bool(hover)||(hit&&(hit->pixel.pixel!=hover->pixel.pixel||
+           hit->shape!=hover->shape||hit->axis!=hover->axis))){
+            auto invalidate=[this](const auto& item){
+                if(!item)return;
+                const auto c=item->pixel.pixel;
+                const int radius=state_->mountProbe.feature==fs::mount::Feature::Axis?50:10;
+                QRectF dirty(c-QPointF(radius,radius),QSizeF(2*radius,2*radius));
+                if(!item->shape.isEmpty())dirty|=item->shape.boundingRect().adjusted(-5,-5,5,5);
+                const QRect region=dirty.toAlignedRect().intersected(rect());
+                // Fractional device scaling can expand Qt's update region by a pixel.
+                state_->mountHoverDirty+=region.adjusted(-2,-2,2,2);
+                update(region);
+            };
+            invalidate(hover);invalidate(hit);hover=hit;
         }
         event->accept();return;
     }
@@ -6322,10 +6527,24 @@ void HullView::wheelEvent(QWheelEvent* event) {
     const double delta=fs::presentation::wheelDelta(*event);
     if(state_->precise){if(state_->soft&&delta!=0){const double extent=std::max(state_->display->mesh.extent,1e-6);
             state_->radius=std::clamp(state_->radius*std::pow(1.25,delta/120.),extent*.00001,extent*10.);rebuildInfluence();publishTransformPreview();}event->accept();return;}
-    if (delta!=0) {cancelGesture();zoomAt(event->position(),fs::presentation::wheelZoomFactor(delta));}
+    if (delta!=0) {
+        if(state_->mountActive()){
+            state_->mountHover.reset();
+            if(state_->mountScene(property("objectOrbitScope").toInt()))state_->mountZoomFinish.start();
+        }
+        const auto previous=state_->cameraRevision;
+        cancelGesture();zoomAt(event->position(),fs::presentation::wheelZoomFactor(delta));
+        if(state_->mountZoomFinish.isActive()&&!state_->cameraMotion.active&&state_->viewFrame.zoomRevision==previous)
+            state_->viewFrame.zoomRevision=state_->cameraRevision;
+    }
     event->accept();
 }
 bool HullView::event(QEvent* event) {
+    if(state_&&state_->mountPaintPending&&
+       (event->type()==QEvent::WindowActivate||event->type()==QEvent::Show||event->type()==QEvent::Enter)){
+        state_->mountPaintPending=false;
+        update();
+    }
     if(event->type()==QEvent::ShortcutOverride&&!samePosition(state_->nudge.delta,{})&&
        static_cast<QKeyEvent*>(event)->matches(QKeySequence::Undo)){
         event->accept();

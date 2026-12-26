@@ -380,6 +380,9 @@ QString equipmentAt(QPainter* painter,const QPointF& hit={},bool final=false,boo
     std::stable_sort(faces.begin(),faces.end(),[](const Side& a,const Side& b){return a.depth>b.depth;});
     if(!painter)return faces.isEmpty()?QString{}:faces.last().id;
     painter->save();painter->setRenderHint(QPainter::Antialiasing);
+    const bool moving=!final&&mountActive()&&(mountCameraDragging()||mountZoomFinish.isActive()||cameraMotion.active);
+    const QPen outline(QColor("#284759"),moving?0.:1.);
+    const QPen selectedOutline(QColor("#053f99"),2.);
     for(auto& face:faces){
         if(face.id==ghost){
             painter->setBrush(QColor(17,171,143,66));painter->setPen(QPen(QColor(12,118,104,122),0));
@@ -393,7 +396,7 @@ QString equipmentAt(QPainter* painter,const QPointF& hit={},bool final=false,boo
             painter->setPen(Qt::NoPen);painter->setBrush(face.color);painter->drawPolygon(face.polygon);
             painter->setRenderHint(QPainter::Antialiasing,true);
             const int n=face.polygon.size();
-            painter->setPen(QPen(active?QColor("#053f99"):QColor("#284759"),active?2.:1.));
+            painter->setPen(active?selectedOutline:outline);
             painter->drawLine(face.polygon[0],face.polygon[n-1]);painter->drawLine(face.polygon[n/2-1],face.polygon[n/2]);
             continue;
         }
@@ -405,7 +408,7 @@ QString equipmentAt(QPainter* painter,const QPointF& hit={},bool final=false,boo
         }
         face.color.setAlpha(active?208:156);
         painter->setBrush(face.color);
-        painter->setPen(QPen(active?QColor("#053f99"):QColor("#284759"),active?2.:1.));
+        painter->setPen(active?selectedOutline:outline);
         painter->drawPolygon(face.polygon);
     }
     painter->restore();return {};

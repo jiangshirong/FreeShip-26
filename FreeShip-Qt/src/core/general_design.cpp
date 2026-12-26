@@ -2,6 +2,7 @@
 #include "interior.h"
 #include "arrangement_model.h"
 #include "equipment_clearance.h"
+#include "equipment_section.h"
 #include <QRegularExpression>
 #include <QCryptographicHash>
 #include <algorithm>
@@ -411,7 +412,7 @@ void divide(Design& d,const QJsonObject& labels,const std::atomic_bool& stop){
     for(auto& r:d.rooms){r.center.x/=r.volume;r.center.y/=r.volume;r.center.z/=r.volume;}
 }
 // Project the actual meshes. Keep only the silhouette in each drawing view.
-void assign(Design& d,const ModelSnapshot& m,const std::atomic_bool& stop){
+void assign(Design& d,const ModelSnapshot& m,const std::atomic_bool& stop,DrawingSections* cuts){
     auto shapes=clearance::drawingGeometry(m,stop,&d.invalidEquipment);
     const auto parts=m.arrangement["parts"].toObject(),types=m.arrangement["types"].toObject();
     for(auto it=parts.begin();it!=parts.end();++it){
@@ -431,6 +432,18 @@ void assign(Design& d,const ModelSnapshot& m,const std::atomic_bool& stop){
             }
         }
         const auto mesh=shapes.take(it.key());
+        if(cuts&&device.visible){
+            auto section=[&](DeviceSections& out,CutAxis axis,double at,QPointF mount){
+                auto contours=deviceContours(mesh.solid,at,type["shape"]!="mesh",stop,axis);
+                if(!contours)out.unreliable<<device.number;
+                else if(!contours->isEmpty())
+                    out.items.append({it.key(),device.number,mount,std::move(*contours)});
+            };
+            if(!d.section.hull.isEmpty())section(cuts->transverse,CutAxis::X,d.section.x(),{pos.y,pos.z});
+            if(cuts->horizontal&&!stop)
+                section(cuts->horizontal->equipment,CutAxis::Z,cuts->horizontal->z,{pos.x,pos.y});
+            if(stop)return;
+        }
         for(int view=0;view<2;++view){
             QPainterPath path;path.setFillRule(Qt::WindingFill);
             QVector<QPointF> points;
@@ -666,7 +679,34 @@ QVector<Frame> frameList(const QJsonObject& g){
     }
     return frames;
 }
-std::shared_ptr<Design> build(const ModelSnapshot& m,const QJsonObject& g,const std::atomic_bool& stop,double sectionX){
+// Cut the selected tessellated shell, including symmetric half-hulls. Never
+// infer XY from the extrema of the longitudinal integration strips.
+static void horizontalHull(const ModelSnapshot& m,const QMap<EntityId,bool>& layers,
+                           HorizontalCut& cut,const std::atomic_bool& stop){
+    const double unit=arr::metres(m);
+    QVector<Facet> candidates;
+    for(const auto& face:m.triangles){
+        if(stop)return;
+        auto layer=layers.constFind(face.layer);
+        if(layer==layers.cend())continue;
+        auto tri=face.vertices;
+        const auto [lo,hi]=std::minmax({tri[0].z,tri[1].z,tri[2].z});
+        if(cut.z<lo*unit-sectionTolerance||cut.z>hi*unit+sectionTolerance)continue;
+        if(layer.value()&&tri[0].y==0&&tri[1].y==0&&tri[2].y==0)continue;
+        for(auto& p:tri)p={p.x*unit,p.y*unit,p.z*unit};
+        candidates<<tri;
+        if(layer.value()){
+            for(auto& p:tri)p.y=-p.y;
+            candidates<<tri;
+        }
+        check(candidates.size()<=400000,"船壳剖切数据过多，请减少所选图层或降低细分精度。");
+    }
+    if(candidates.isEmpty())return;
+    if(!section_detail::rings(candidates.constData(),candidates.constData()+candidates.size(),
+                              cut.z,stop,cut.hull,CutAxis::Z))cut.hull.clear();
+}
+static std::shared_ptr<Design> buildImpl(const ModelSnapshot& m,const QJsonObject& g,
+                                         const std::atomic_bool& stop,double sectionX,DrawingSections* deviceCuts){
     validate(g);
     auto model=std::make_shared<Design>();auto& d=*model;
     d.title=g["title"].toString().trimmed();if(d.title.isEmpty())d.title=m.name;
@@ -760,7 +800,20 @@ std::shared_ptr<Design> build(const ModelSnapshot& m,const QJsonObject& g,const 
     if(stop)return {};
     for(auto& plate:d.decks)check(plate.area>eps,"平台未切入船壳，请调整标高或起止位置。");
     for(auto& plate:d.longitudinal)check(plate.area>eps,"纵舱壁与船壳无有效交线。");
-    assign(d,m,stop);
-    return model;
+    if(deviceCuts&&deviceCuts->horizontal){
+        horizontalHull(m,layers,*deviceCuts->horizontal,stop);
+        if(stop)return {};
+    }
+    assign(d,m,stop,deviceCuts);
+    return stop?nullptr:model;
+}
+std::shared_ptr<Design> build(const ModelSnapshot& m,const QJsonObject& g,const std::atomic_bool& stop,double x){
+    return buildImpl(m,g,stop,x,nullptr);
+}
+std::shared_ptr<Design> buildDrawing(const ModelSnapshot& m,const QJsonObject& g,const std::atomic_bool& stop,
+                                     double x,std::optional<double> z,DrawingSections& cuts){
+    cuts={};
+    if(z)cuts.horizontal.emplace().z=*z;
+    return buildImpl(m,g,stop,x,&cuts);
 }
 }

@@ -5,7 +5,7 @@
 
 namespace fs::mount {
 enum class Pick {None, Origin, AxisX, PlaneXY, Target};
-enum class Feature {Vertex, Midpoint, Face};
+enum class Feature {Vertex, Midpoint, Face, Axis};
 struct Hit {
     Vec3 point;                 // equipment-local or vessel coordinates, metres
     Vec3 normal{};              // face normal or edge tangent, in the point's frame

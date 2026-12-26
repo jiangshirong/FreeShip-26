@@ -11,6 +11,7 @@
 #include "studio_sliding_choice.h"
 #include "core/arrangement_model.h"
 #include "core/equipment_mount.h"
+#include "render/view_rotation_ring.h"
 #include "core/equipment_shapes.h"
 #include "modeling_length_unit.h"
 #include "core/equipment_clearance.h"
@@ -33,6 +34,7 @@
 #include <QStyleOptionFrame>
 #include <QListWidget>
 #include <QToolButton>
+#include <QButtonGroup>
 #include "point_coordinate_popup.h"
 #include <QAction>
 #include <QApplication>
@@ -179,6 +181,365 @@ void MainWindow::modelUiStep(){
             if(!session_.busy())throw std::runtime_error("Layer window history shortcut did not start a revision");
         };
         const auto stage=workflowStage_++;
+        if(property("verify_layer_ui_only").toBool()&&QFileInfo::exists(workflowOutput_+"/../mount-navigation.json")){
+            if(stage)return;
+            const auto parts=m->arrangement["parts"].toObject();
+            const auto specs=m->arrangement["types"].toObject();
+            QString device;
+            for(auto it=parts.begin();it!=parts.end();++it){
+                const auto part=it.value().toObject();
+                if(part["visible"].toBool()&&specs[part["type"].toString()].toObject()["shape"]=="seat"){
+                    device=it.key();break;
+                }
+            }
+            if(device.isEmpty())throw std::runtime_error("Expected a visible seat in the assembly");
+            auto* objects=action("object_properties");
+            if(!objects)return;
+            objects->trigger();
+            layers_->selectEquipment(device);
+            const auto click=[&](const char* name){
+                auto* button=layers_->findChild<QAbstractButton*>(name);
+                if(!button||!button->isEnabled())throw std::runtime_error(name);
+                button->click();
+            };
+            const auto settle=[](int ms){
+                QEventLoop loop;
+                QTimer::singleShot(ms,&loop,&QEventLoop::quit);
+                loop.exec(QEventLoop::ExcludeUserInputEvents);
+            };
+            click("object_fullscreen");
+            auto* mode=layers_->findChild<QButtonGroup*>("mount_mode");
+            mode->button(2)->click();
+            click("mount_pick_origin");
+            auto* view=static_cast<HullView*>(layers_->findChild<QWidget*>("object_context"));
+            if(!view||!view->isVisible())throw std::runtime_error("Missing alignment view");
+            settle(500);
+            auto scene=view->property("interiorOptions").value<fs::ga::ViewOptions>().scene;
+            qsizetype count=0;
+            if(scene)for(const auto& s:scene->faces)count+=s.vertices.size();
+            workflowArtifacts_["scene"]=QJsonObject{{"panels",scene?scene->panels.size():0},
+                {"strip_vertices",count},{"display_faces",scene?scene->displayFaces.size():0},
+                {"width",view->width()},{"height",view->height()},{"dpr",view->devicePixelRatioF()},
+                {"scope",view->property("objectOrbitScope").toInt()},{"full_screen",view->window()->isFullScreen()}};
+            auto* target=layers_->findChild<QToolButton*>("mount_pick_target");
+            const auto send=[&](QEvent::Type type,QPointF pos,Qt::MouseButton button){
+                QMouseEvent e(type,pos,view->mapToGlobal(pos),type==QEvent::MouseMove?Qt::NoButton:button,
+                              type==QEvent::MouseButtonRelease?Qt::NoButton:button,Qt::NoModifier);
+                QApplication::sendEvent(view,&e);
+                QApplication::sendPostedEvents(nullptr,QEvent::UpdateRequest);
+            };
+            const auto part=parts[device].toObject();
+            const auto spec=specs[part["type"].toString()].toObject();
+            QPointF source;
+            double longest=0;
+            fs::arr::equipmentBoxes(spec,[&](double x,double y,double z,double dx,double dy,double dz,QColor){
+                const auto pixel=[&](double f){
+                    const auto point=fs::arr::world(part,{(x+f*dx)*spec["length"].toDouble(),
+                        y*spec["width"].toDouble(),(z+dz)*spec["height"].toDouble()});
+                    return view->project(fs::mount::mul(point,1./fs::arr::metres(*m)));
+                };
+                const auto length=QLineF(pixel(0),pixel(1)).length();
+                if(length>longest&&view->rect().contains(pixel(.2).toPoint())){
+                    longest=length;source=pixel(.2);
+                }
+            });
+            if(!longest)throw std::runtime_error("No seat edge visible");
+            view->grab().save(workflowOutput_+"/mount-seat-grid.png");
+            send(QEvent::MouseMove,source,Qt::NoButton);
+            view->grab().save(workflowOutput_+"/mount-seat-edge.png");
+            send(QEvent::MouseButtonPress,source,Qt::LeftButton);
+            send(QEvent::MouseButtonRelease,source,Qt::LeftButton);
+            settle(180);
+            if(!target->isChecked())throw std::runtime_error("Device edge did not advance to target edge");
+            using namespace fs::mount;
+            const auto probe=std::make_shared<Probe>();
+            const auto forwardProbe=layers_->onMountProbe;
+            layers_->onMountProbe=[forwardProbe,probe](const Probe& next){*probe=next;forwardProbe(next);};
+            const auto forwardHit=view->onMountPick;
+            const auto hit=std::make_shared<std::optional<Hit>>();
+            view->onMountPick=[forwardHit,hit](auto next){*hit=next;forwardHit(next);};
+            auto* applyButton=layers_->findChild<QPushButton*>("mount_align");
+            const auto paired=[&]{return probe->pick==Pick::None&&!probe->preview.isEmpty()&&applyButton->isEnabled();};
+            const auto measure=[&](QString name,Qt::MouseButton button,QPointF span){
+                const QPointF base=view->rect().center();
+                const auto preview=probe->preview;
+                const int steps=preview.isEmpty()?48:24;
+                const auto revision=view->overlayCamera().revision;
+                const auto startState=view->viewSettingsEvidence();
+                QVector<double> times;
+                int frames=0;
+                const auto timed=[&](auto type,QPointF pos){
+                    QElapsedTimer tick;tick.start();
+                    send(type,pos,button);
+                    return tick.nsecsElapsed()/1e6;
+                };
+                const auto press=timed(QEvent::MouseButtonPress,base);
+                for(int i=1;i<=steps;++i){
+                    const auto at=base+span*(2.*qMin(i,steps-i)/steps);
+                    const auto before=view->paintCount;
+                    times.append(timed(QEvent::MouseMove,at));
+                    frames+=view->paintCount!=before;
+                }
+                const auto release=timed(QEvent::MouseButtonRelease,base);
+                const auto endState=view->viewSettingsEvidence();
+                const auto first=times.front();
+                std::sort(times.begin(),times.end());
+                workflowArtifacts_[name]=QJsonObject{{"frames",frames},{"press_ms",press},{"first_ms",first},
+                    {"gpu",endState["gpu"]},{"scale",view->overlayCamera().scale},
+                    {"fill_builds",endState["fill_renders"].toInt()-startState["fill_renders"].toInt()},
+                    {"pan_reuse",endState["pan_frame_reuses"].toInt()-startState["pan_frame_reuses"].toInt()},
+                    {"median_ms",times[steps/2]},{"p95_ms",times[qCeil(.95*steps)-1]},{"max_ms",times.last()},{"release_ms",release}};
+                workflowCase(name,frames>=steps-2&&view->overlayCamera().revision>revision&&
+                    (preview.isEmpty()?target->isChecked():paired()&&probe->preview==preview));
+            };
+            const auto check=[&](const QString& prefix){
+                measure(prefix+"-pan",Qt::RightButton,{view->width()*.32,view->height()*.13});
+                measure(prefix+"-orbit",Qt::MiddleButton,{160,60});
+            };
+            check("focus");
+            view->fit();view->finishPresentation();settle(180);
+            check("fit");
+            const auto anchor=QPointF(view->rect().center());
+            for(int i=0;i<6;++i){
+                QWheelEvent e(anchor,view->mapToGlobal(anchor),{},QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+                QApplication::sendEvent(view,&e);
+                QApplication::sendPostedEvents(nullptr,QEvent::UpdateRequest);
+            }
+            settle(230);
+            check("zoom");
+            // A separate drag checks actual edge ink without timing readback.
+            view->fit();view->finishPresentation();settle(180);
+            for(const auto button:{Qt::RightButton,Qt::MiddleButton}){
+                send(QEvent::MouseButtonPress,anchor,button);
+                send(QEvent::MouseMove,anchor+QPointF(87,34),button);
+                const auto pixels=view->grab().toImage();
+                int ink=0;
+                for(int y=0;y<pixels.height();++y)for(int x=0;x<pixels.width();++x)
+                    ink+=(pixels.pixel(x,y)&0xffffff)==0x315e6e;
+                workflowCase(button==Qt::RightButton?"pan-edges":"orbit-edges",ink>40&&target->isChecked());
+                send(QEvent::MouseMove,anchor,button);
+                send(QEvent::MouseButtonRelease,anchor,button);
+            }
+            workflowCase("fullscreen-nearby",view->window()->isFullScreen()&&view->property("objectOrbitScope").toInt()==1);
+            key(view,Qt::Key_Escape);
+            workflowCase("cancel-edge",!target->isChecked()&&!session_.modified());
+            // Follow the same interaction past the last click. A placement has
+            // neither a candidate grid nor an active pick, but still has a ghost,
+            // an independently projected gizmo and (except points) a reverse button.
+            const auto unit=fs::arr::metres(*m);
+            const auto screen=[&](fs::Vec3 p){return view->project(mul(p,1./unit));};
+            const auto near=[](fs::Vec3 a,fs::Vec3 b){const auto d=diff(a,b);return inner(d,d)<1.e-12;};
+            const auto fit=[&]{view->fit();view->finishPresentation();settle(170);};
+            const auto flush=[](){QApplication::sendPostedEvents(nullptr,QEvent::UpdateRequest);};
+            const auto tap=[&](QPointF at){
+                send(QEvent::MouseMove,at,Qt::NoButton);
+                send(QEvent::MouseButtonPress,at,Qt::LeftButton);
+                send(QEvent::MouseButtonRelease,at,Qt::LeftButton);
+            };
+            const auto history=[&](bool redo){
+                QKeyEvent event(QEvent::KeyPress,Qt::Key_Z,redo?Qt::ControlModifier|Qt::ShiftModifier:Qt::ControlModifier);
+                QApplication::sendEvent(view,&event);flush();
+            };
+            const auto record=[&](QString name,QVector<double> times,int frames,double release){
+                const auto first=times.front();
+                std::sort(times.begin(),times.end());
+                workflowArtifacts_[name]=QJsonObject{{"frames",frames},{"first_ms",first},{"median_ms",times[times.size()/2]},
+                    {"p95_ms",times[qCeil(.95*times.size())-1]},{"max_ms",times.back()},{"release_ms",release}};
+            };
+            auto* reverse=view->findChild<QToolButton*>("mount_reverse");
+            auto* gap=layers_->findChild<QDoubleSpinBox*>("mount_gap");
+            auto* input=view->findChild<QDoubleSpinBox*>("mount_handle_delta");
+            const auto linkedPaints=[&]{
+                qint64 count=0;
+                for(auto* linked:views_)count+=linked->paintCount;
+                return count;
+            };
+            const QStringList kinds{"point","face","edge","axis"};
+            for(int k=0;k<kinds.size();++k){
+                const auto name="paired-"+kinds[k];
+                mode->button(k)->click();
+                fit();
+                // Use a seat feature and a real hull feature near the view centre.
+                QPointF seat;
+                double span=0;
+                fs::arr::equipmentBoxes(spec,[&](double x,double y,double z,double dx,double dy,double dz,QColor){
+                    const auto at=[&](double f,double g){return screen(fs::arr::world(part,{
+                        (x+dx*f)*spec["length"].toDouble(),(y+dy*g)*spec["width"].toDouble(),(z+dz)*spec["height"].toDouble()}));};
+                    const double length=QLineF(at(0,0),at(1,0)).length();
+                    // Select away from the midpoint/centroid. The whole visible
+                    // edge or face must be clickable at close range.
+                    const auto p=at(k==0?0:.2,k==0||k==2?0:.32);
+                    if(length>span&&view->rect().contains(p.toPoint())){span=length;seat=p;}
+                });
+                double closest=1.e20;
+                fs::Vec3 goal{};
+                for(const auto& face:m->faces){
+                    if(face.points.size()<3)continue;
+                    fs::Vec3 center{};
+                    const int n=k==0?1:k==2?2:int(face.points.size());
+                    for(int i=0;i<n;++i)center=sum(center,m->point(face.points[i])->position);
+                    center=mul(center,1./n);
+                    const auto dist=QLineF(view->project(center),anchor).length();
+                    if(dist<closest){closest=dist;goal=mul(center,unit);}
+                }
+                click("mount_pick_origin");flush();
+                send(QEvent::MouseMove,seat,Qt::NoButton);
+                if(k!=0)view->grab().save(workflowOutput_+"/"+name+"-source.png");
+                tap(seat);
+                const auto sourcePicked=target->isChecked();
+                tap(screen(goal));settle(180);
+                workflowCase(name+"-pick",sourcePicked&&paired()&&near(probe->destination,goal)&&hit->has_value()&&
+                    reverse->isVisible()==(k!=0));
+                if(!paired()||!hit->has_value())continue;
+                const auto handles=handlesFor(Mate(k),**hit);
+                const auto pose=probe->preview;
+                // Double-clicking the background restores the initial equipment
+                // framing, which can expose a different part of the hull on pan.
+                send(QEvent::MouseButtonDblClick,{24,view->height()-72.},Qt::LeftButton);
+                settle(180);
+                check(name+"-focus");
+                fit();
+                check(name+"-fit");
+                const auto pivot=screen(probe->destination);
+                const auto wheel=[&](int direction){
+                    QWheelEvent e(pivot,view->mapToGlobal(pivot),{},QPoint(0,direction*120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+                    QApplication::sendEvent(view,&e);flush();
+                };
+                const auto initialScale=view->overlayCamera().scale;
+                for(int dir:{1,-1}){
+                    QVector<double> times;
+                    int frames=0;
+                    const auto startScale=view->overlayCamera().scale;
+                    for(int i=0;i<8;++i){
+                        const auto before=view->paintCount;
+                        QElapsedTimer tick;tick.start();wheel(dir);
+                        times.append(tick.nsecsElapsed()/1e6);frames+=view->paintCount!=before;
+                    }
+                    const auto id=name+(dir>0?"-in":"-out");
+                    record(id,times,frames,0);
+                    workflowCase(id,frames==8&&paired()&&probe->preview==pose&&(view->overlayCamera().scale-startScale)*dir>0&&
+                        QLineF(screen(probe->destination),pivot).length()<1.);
+                    settle(200);
+                    if(dir>0)check(name+"-zoom");
+                }
+                workflowCase(name+"-scale",std::abs(view->overlayCamera().scale/initialScale-1)<1.e-6);
+                fit();
+                // Keep readback separate from timing. Count the actual colored
+                // grips around the newly projected destination during motion.
+                const auto ink=[&]{
+                    const auto image=view->grab().toImage();
+                    const auto b=(screen(probe->destination)*image.devicePixelRatio()).toPoint();
+                    const int r=qCeil(90*image.devicePixelRatio());
+                    int pixels=0;
+                    for(int y=qMax(0,b.y()-r);y<=qMin(image.height()-1,b.y()+r);++y)
+                        for(int x=qMax(0,b.x()-r);x<=qMin(image.width()-1,b.x()+r);++x){
+                            const auto c=image.pixel(x,y)&0xffffff;
+                            pixels+=c==0xbe4232||c==0x168050||c==0x2569bf;
+                        }
+                    return pixels>90;
+                };
+                for(auto button:{Qt::RightButton,Qt::MiddleButton}){
+                    send(QEvent::MouseButtonPress,anchor,button);
+                    send(QEvent::MouseMove,anchor+QPointF(188,73),button);
+                    workflowCase(name+(button==Qt::RightButton?"-pan-ink":"-orbit-ink"),ink()&&paired());
+                    send(QEvent::MouseMove,anchor,button);send(QEvent::MouseButtonRelease,anchor,button);
+                }
+                wheel(1);workflowCase(name+"-wheel-ink",ink()&&paired());wheel(-1);settle(210);
+                if(k!=0){
+                    reverse->click();flush();
+                    const auto changed=probe->preview!=pose;
+                    reverse->click();flush();
+                    workflowCase(name+"-reverse",changed&&probe->preview==pose);
+                }
+                gap->setValue(20);flush();const auto positive=probe->destination;
+                gap->setValue(-20);flush();const auto negative=probe->destination;
+                gap->setValue(0);flush();
+                workflowCase(name+"-gap",!near(positive,negative)&&probe->preview==pose);
+                for(int h=0;h<6;++h)if(handles.allows(h)){
+                    const auto id=name+"-handle-"+QString::number(h);
+                    const auto center=screen(probe->destination);
+                    const auto velocity=[&](int i){return screen(sum(probe->destination,mul(handles.basis[i],.001)))-center;};
+                    const int axis=h%3;
+                    const auto ring=ViewRotationRing::forMate(center,velocity((axis+1)%3),velocity((axis+2)%3));
+                    const auto angle=k==0?axis*2.*ViewRotationRing::Pi/3.+.52:1.25*ViewRotationRing::Pi;
+                    auto dir=velocity(axis);
+                    const auto length=[](QPointF v){return QLineF({},v).length();};
+                    if(length(dir)<.04*std::max({length(velocity(0)),length(velocity(1)),length(velocity(2))}))dir={0,-1};
+                    dir/=length(dir);
+                    const auto path=[&](double f){return h<3?center+dir*(78+f*48):ring.at(angle+1.35*f);};
+                    send(QEvent::MouseMove,path(0),Qt::NoButton);
+                    send(QEvent::MouseButtonPress,path(0),Qt::LeftButton);
+                    send(QEvent::MouseMove,path(1),Qt::LeftButton);
+                    const auto moved=probe->preview!=pose;
+                    key(view,Qt::Key_Escape);send(QEvent::MouseButtonRelease,path(1),Qt::LeftButton);
+                    workflowCase(id+"-cancel",moved&&probe->preview==pose);
+                    send(QEvent::MouseButtonPress,path(0),Qt::LeftButton);
+                    int frames=0,changes=0;
+                    QVector<double> times,paint;
+                    const auto linkedBefore=linkedPaints();
+                    for(int i=1;i<=16;++i){
+                        const auto before=view->paintCount;
+                        const auto last=probe->preview;
+                        QElapsedTimer tick;tick.start();
+                        send(QEvent::MouseMove,path(.35+.65*i/16.),Qt::LeftButton);
+                        times.append(tick.nsecsElapsed()/1e6);frames+=before!=view->paintCount;
+                        paint.append(view->lastPaintMs);
+                        changes+=last!=probe->preview;
+                    }
+                    QElapsedTimer tick;tick.start();send(QEvent::MouseButtonRelease,path(1),Qt::LeftButton);
+                    record(id,times,frames,tick.nsecsElapsed()/1e6);
+                    std::sort(paint.begin(),paint.end());
+                    auto trace=workflowArtifacts_[id].toObject();
+                    trace["median_paint_ms"]=paint[paint.size()/2];
+                    trace["linked_paints"]=linkedPaints()-linkedBefore;
+                    trace["preview_changes"]=changes;
+                    workflowArtifacts_[id]=trace;
+                    const auto movedPose=probe->preview;
+                    workflowCase(id,paired()&&frames>=12&&changes>=12&&movedPose!=pose&&
+                        (near(probe->destination,goal)==(h>=3)));
+                    history(false);const auto undone=probe->preview==pose;
+                    history(true);const auto redone=probe->preview==movedPose;
+                    history(false);workflowCase(id+"-history",undone&&redone&&probe->preview==pose);
+                    tap(path(0));
+                    const auto editor=input&&input->isVisible();
+                    if(editor){
+                        input->setValue(-5.);key(input,Qt::Key_Escape);flush();
+                        const auto cancelled=!input->isVisible()&&probe->preview==pose;
+                        tap(path(0));input->setValue(-5.);key(input,Qt::Key_Return);flush();
+                        const auto edited=probe->preview!=pose;
+                        history(false);
+                        workflowCase(id+"-numeric",cancelled&&edited&&probe->preview==pose);
+                    }else workflowCase(id+"-numeric",false);
+                }
+                for(bool origin:{false,true}){
+                    const auto button=origin?"mount_pick_origin":"mount_pick_target";
+                    click(button);flush();
+                    const bool cleared=probe->preview.isEmpty();
+                    key(view,Qt::Key_Escape);flush();
+                    const bool restored=probe->preview==pose;
+                    click(button);flush();tap(origin?seat:screen(goal));
+                    workflowCase(name+(origin?"-repick-device":"-repick-target"),cleared&&restored&&paired()&&near(probe->destination,goal));
+                }
+                if(k==2){
+                    // Keep the two picks while changing projection and scope.
+                    auto* directions=static_cast<StudioOptionButtons*>(layers_->findChild<QComboBox*>("object_projection"));
+                    auto* scopes=static_cast<StudioOptionButtons*>(layers_->findChild<QComboBox*>("object_scope"));
+                    for(int i:{1,2,3}){
+                        directions->option(i)->click();settle(140);
+                        measure(name+"-projection-"+QString::number(i)+"-pan",Qt::RightButton,{300.,100.});
+                    }
+                    directions->option(0)->click();scopes->option(2)->click();settle(200);
+                    workflowCase(name+"-whole-ship",paired()&&view->property("objectOrbitScope").toInt()==2);
+                    check(name+"-ship");
+                    scopes->option(1)->click();settle(180);
+                    workflowCase(name+"-nearby",paired()&&view->property("objectOrbitScope").toInt()==1);
+                }
+            }
+            layers_->onMountProbe=forwardProbe;
+            view->onMountPick=forwardHit;
+            workflowCase("paired-preview-only",!session_.modified());
+            finishWorkflow();return;
+        }
         const auto objectUnits=[this](const char* symbol){
             auto pref=qApp->property("freeship.preferences").toJsonObject();
             pref["metric_modeling_length"]=symbol;
@@ -915,10 +1276,27 @@ void MainWindow::modelUiStep(){
             case 11:
                 workflowCase("copy-structure",groups.size()==4&&parts.size()==3&&a["general"].toObject()["decks"].toArray().size()==2&&fs::arr::totals(a).kg==160);
                 session_.undo();return;
-            case 12:
+            case 12:{
+                if(!spaces())throw std::runtime_error("Missing rooms before mass switch");
+                pick(original);
+                workflowStage_=870;
+                layers_->findChild<QComboBox*>("device_weight_mode")->setCurrentIndex(0);
+                const auto scene=layers_->property("interiorOptions").value<fs::ga::ViewOptions>().scene;
+                workflowCase("mass-preview-rooms",scene&&scene->design->rooms.size()==8);
+                return;
+            }
+            case 870:case 871:{
+                const auto scene=layers_->property("interiorOptions").value<fs::ga::ViewOptions>().scene;
+                int count=0;
+                for(QTreeWidgetItemIterator it(tree);*it;++it)if((*it)->text(3)==uiText("舱室"))++count;
+                workflowCase(stage==870?"mass-switch-rooms":"mass-undo-rooms",count==8&&scene&&
+                    scene->revision==m->revision&&scene->panels.size()==3);
+                if(stage==870){session_.undo();return;}
+                workflowStage_=13;
                 workflowArtifacts_["before"]=a;
                 workflowCase("csv",saveArrangementList(m,workflowOutput_+"/objects.csv").isEmpty());
                 session_.save(workflowOutput_+"/objects.fbm");return;
+            }
             case 13:session_.load(workflowOutput_+"/objects.fbm");return;
             case 14:{
                 workflowCase("roundtrip",a==workflowArtifacts_["before"].toObject()&&spaces()&&fs::arr::totals(a).kg==80);
@@ -2493,36 +2871,416 @@ void MainWindow::modelUiStep(){
                 for(auto i=parts.begin();i!=parts.end();++i)if(i.value().toObject()["name"]=="console")console=i.key();
                 workflowArtifacts_["mount-id"]=console;
                 layers_->selectEquipment(console);
-                click("equipment_mount_open",false);
+                auto* rail=layers_->findChild<QWidget*>("equipment_mount");
+                workflowCase("mount-embedded-hidden",rail&&!rail->isVisible()&&!layers_->findChild<QWidget*>("equipment_mount_open"));
+                click("object_fullscreen",false);
+                workflowCase("mount-left-rail",rail->isVisible()&&rail->mapTo(rail->window(),QPoint{}).x()<10&&rail->width()<260);
+                click("mount_pick_target",false);
+                QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
                 auto* view=static_cast<HullView*>(layers_->findChild<QWidget*>("object_context"));
                 if(!view||!view->isVisible())throw std::runtime_error("Missing mounting viewport");
                 view->fit();view->finishPresentation();
-                auto* mode=layers_->findChild<QComboBox*>("mount_mode");
+                auto* mode=layers_->findChild<QButtonGroup*>("mount_mode");
                 auto probe=std::make_shared<fs::mount::Probe>();
                 auto original=layers_->onMountProbe;
                 layers_->onMountProbe=[probe,original](const fs::mount::Probe& p){*probe=p;original(p);};
                 auto capture=[&](const char* key,fs::Vec3 pt){
-                    auto* btn=layers_->findChild<QPushButton*>(key);
+                    auto* btn=layers_->findChild<QToolButton*>(key);
                     if(!btn->isChecked())click(key,false);
+                    view->grab().save(workflowOutput_+QString("/mount-candidates-%1-%2.png").arg(mode->checkedId()).arg(key));
                     auto at=view->project(pt);
                     for(auto t:{QEvent::MouseMove,QEvent::MouseButtonPress,QEvent::MouseButtonRelease}){
                         QMouseEvent e(t,at,view->mapToGlobal(at),t==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
                             t==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
                         QApplication::sendEvent(view,&e);
+                        if(t==QEvent::MouseMove)view->grab().save(workflowOutput_+QString("/mount-hover-%1.png").arg(mode->checkedId()));
                     }
                     if(btn->isChecked())throw std::runtime_error(QString("Snap missed %1").arg(key).toStdString());
                 };
                 using namespace fs::mount;
                 auto near=[](fs::Vec3 a,fs::Vec3 b){return inner(diff(a,b),diff(a,b))<1e-12;};
                 const auto p=parts[console].toObject();
+                // An off-centre mirrored datum must remain at the pivot even
+                // when successive rotations use different vessel axes.
+                {
+                    auto testPart=p;testPart["mirror"]=true;
+                    const Hit source{{.3,-.2,.1},{0,0,1}},target{{1,2,3},{2,-3,4}};
+                    bool valid=true;
+                    for(auto kind:{Mate::Point,Mate::Face,Mate::Edge,Mate::Axis}){
+                        auto handles=handlesFor(kind,target);
+                        auto pose=mate(testPart,kind,source,target,.025,true);
+                        auto prior=pose;
+                        MateOffset offset;
+                        int mask=0;
+                        for(int i=0;i<6;++i){
+                            if(handles.allows(i))mask|=1<<i;
+                            offset.adjust(handles,i,i<3?.125:33.);
+                        }
+                        offset.applyTo(pose,source.point);
+                        valid&=mask==(kind==Mate::Point?56:kind==Mate::Face?35:36);
+                        valid&=near(fs::arr::world(pose.part,source.point),pose.destination);
+                        auto slide=diff(pose.destination,prior.destination);
+                        if(kind==Mate::Point)valid&=near(slide,{})&&!near(axes(pose.part)[0],axes(prior.part)[0]);
+                        else{
+                            const auto n=unitVector(target.normal);
+                            valid&=near(axes(pose.part)[2],axes(prior.part)[2]);
+                            valid&=kind==Mate::Face?std::abs(inner(n,slide))<1.e-10&&inner(slide,slide)>.01:
+                                near(slide,mul(n,.125));
+                        }
+                    }
+                    workflowCase("mount-free-axes-and-mirrored-pivot",valid);
+                }
                 const auto face=m->faces.front();
                 const auto v=m->point(face.points[0])->position,w=m->point(face.points[1])->position;
                 fs::Vec3 center{};for(auto k:face.points)center=sum(center,m->point(k)->position);
                 center=mul(center,1./face.points.size());
-                workflowCase("mount-simple-default",mode&&mode->count()==4&&!layers_->findChild<QWidget*>("mount_orientation")&&
+                workflowCase("mount-simple-default",mode&&mode->buttons().size()==4&&!layers_->findChild<QWidget*>("mount_orientation")&&
                     !layers_->findChild<QWidget*>("mount_origin_x")&&!layers_->findChild<QPushButton*>("mount_align")->isEnabled());
+                workflowCase("mount-square-controls",mode->button(0)->width()==mode->button(0)->height()&&
+                    mode->button(0)->width()>=80&&mode->button(0)->size()==layers_->findChild<QToolButton*>("mount_pick_target")->size());
+                view->window()->grab().save(workflowOutput_+"/mount-point.png");
                 capture("mount_pick_target",v);
                 workflowCase("mount-hull-point",near(probe->destination,v)&&probe->preview["rz"]==p["rz"]);
+                {
+                    // Dense strips model the shared seams of a sampled platform.
+                    // Only the pick data is injected; the surrounding hull is drawn as usual.
+                    const auto originalOptions=view->property("interiorOptions").value<fs::ga::ViewOptions>();
+                    auto options=originalOptions;
+                    auto scene=originalOptions.scene?std::make_shared<fs::ga::Interior>(*originalOptions.scene)
+                                                   :std::make_shared<fs::ga::Interior>();
+                    if(!scene->design)scene->design=std::make_shared<fs::ga::Design>();
+                    scene->document=m->documentId;scene->revision=m->revision;
+                    scene->faces.clear();
+                    const QString panel="dense-pick-platform";
+                    scene->panels.insert(panel,fs::ga::Part{});
+                    constexpr int strips=220,span=160;
+                    auto sample=[&](int i,int j){
+                        const double x=.08+.84*i/strips,y=.08+.84*j/span;
+                        return fs::Vec3{m->minimum.x+x*(m->maximum.x-m->minimum.x),
+                            m->minimum.y+y*(m->maximum.y-m->minimum.y),m->minimum.z+.19};
+                    };
+                    for(int i=0;i<strips;++i){
+                        auto& surface=scene->faces.emplaceBack();
+                        surface.id=panel;surface.edge=false;
+                        for(int j=0;j<=span;++j)surface.vertices.append(sample(i,j));
+                        for(int j=span;j>=0;--j)surface.vertices.append(sample(i+1,j));
+                    }
+                    scene->displayFaces.append({panel,{sample(0,0),sample(0,span),sample(strips,span),sample(strips,0)},false});
+                    options.scene=scene;
+                    view->setProperty("interiorOptions",QVariant::fromValue(options));
+                    view->setEquipmentSelection({});
+                    using CheckFrame=std::function<void(int)>;
+                    const auto dragCamera=[&](Qt::MouseButton button,const CheckFrame& check={}) {
+                        const QPointF start=view->rect().center();
+                        auto send=[&](QEvent::Type type,QPointF at) {
+                            QMouseEvent e(type,at,view->mapToGlobal(at),
+                                type==QEvent::MouseMove?Qt::NoButton:button,
+                                type==QEvent::MouseButtonRelease?Qt::NoButton:button,Qt::NoModifier);
+                            QApplication::sendEvent(view,&e);
+                        };
+                        send(QEvent::MouseButtonPress,start);
+                        QVector<double> frameMs,paintMs;
+                        int painted=0;
+                        QElapsedTimer tick;
+                        QPointF at;
+                        for(int i=1;i<=32;++i){
+                            const auto step=i<=16?i:32-i;
+                            at=start+QPointF(7*step,3*step);
+                            const auto count=view->paintCount;
+                            tick.start();
+                            send(QEvent::MouseMove,at);
+                            view->repaint();
+                            frameMs.append(tick.nsecsElapsed()/1e6);
+                            if(view->paintCount!=count){++painted;paintMs.append(view->lastPaintMs);}
+                            if(check&&(i==7||i==15||i==24))check(i);
+                        }
+                        tick.start();
+                        send(QEvent::MouseButtonRelease,at);
+                        view->repaint();
+                        const auto release=tick.nsecsElapsed()/1e6;
+                        if(check)check(33);
+                        const auto firstFrame=frameMs.front();
+                        std::sort(frameMs.begin(),frameMs.end());
+                        std::sort(paintMs.begin(),paintMs.end());
+                        return QJsonObject{{"frames",painted},{"median_ms",frameMs[frameMs.size()/2]},
+                            {"first_ms",firstFrame},{"p95_ms",frameMs[30]},{"max_ms",frameMs.back()},{"release_ms",release},
+                            {"median_paint_ms",paintMs.isEmpty()?0.:paintMs[paintMs.size()/2]}};
+                    };
+                    const auto wheelCamera=[&](const CheckFrame& check=CheckFrame{}) {
+                        const auto anchor=sample(110,80);
+                        const QPointF start=view->project(anchor);
+                        const double scale=view->interactionMotionEvidence()["camera_scale"].toDouble();
+                        QVector<double> paints,steps;
+                        QElapsedTimer tick,clock;clock.start();
+                        qint64 last=-1,finished=0;
+                        double first=-1;
+                        int sent=0;
+                        QTimer wheel;
+                        wheel.setTimerType(Qt::PreciseTimer);
+                        QEventLoop settle;
+                        const auto onFrame=view->onHullFrame;
+                        view->onHullFrame=[&] {
+                            if(onFrame)onFrame();
+                            if(!sent)return;
+                            const auto now=clock.nsecsElapsed();
+                            if(first<0)first=tick.nsecsElapsed()/1e6;
+                            if(sent<24){
+                                if(last>=0)steps.append((now-last)/1e6);
+                                paints.append(view->lastPaintMs);
+                                last=now;
+                            }
+                            finished=now;
+                        };
+                        connect(&wheel,&QTimer::timeout,&settle,[&]{
+                            if(!sent)tick.start();
+                            const int delta=sent<8||(sent>=16&&sent<22)?120:-120;
+                            ++sent;
+                            QWheelEvent event(start,view->mapToGlobal(start),{},QPoint(0,delta),
+                                Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+                            QApplication::sendEvent(view,&event);
+                            if(check&&(sent==5||sent==13||sent==21))
+                                QTimer::singleShot(12,&settle,[&,step=sent]{check(step);});
+                            if(sent==24){
+                                wheel.stop();
+                                QTimer::singleShot(320,&settle,&QEventLoop::quit);
+                            }
+                        });
+                        wheel.start(28);settle.exec(QEventLoop::ExcludeUserInputEvents);
+                        view->onHullFrame=onFrame;
+                        if(check)check(25);
+                        const auto motion=view->interactionMotionEvidence();
+                        const auto summarize=[](QVector<double> values){
+                            if(values.isEmpty())return QJsonObject{};
+                            std::sort(values.begin(),values.end());
+                            return QJsonObject{{"frames",values.size()},{"median_ms",values[values.size()/2]},
+                                {"p95_ms",values[(95*values.size()+99)/100-1]},{"max_ms",values.back()}};
+                        };
+                        return QJsonObject{{"paints",summarize(paints)},{"frame_intervals",summarize(steps)},
+                            {"first_ms",first},{"input_and_settle_frame_ms",finished/1e6},
+                            {"anchor_error_px",QLineF(start,view->project(anchor)).length()},
+                            {"scale_ratio",motion["camera_scale"].toDouble()/scale},
+                            {"settled",!motion["camera_active"].toBool()}};
+                    };
+                    mode->button(1)->click();mode->button(0)->click();
+                    view->setMountProbe({});
+                    const auto ordinaryOrbit=dragCamera(Qt::MiddleButton);
+                    const auto ordinaryPan=dragCamera(Qt::RightButton);
+                    const auto ordinaryZoom=wheelCamera();
+                    const auto fitAndSettle=[&] {
+                        view->fit();view->finishPresentation();
+                        QEventLoop wait;QTimer::singleShot(300,&wait,&QEventLoop::quit);
+                        wait.exec(QEventLoop::ExcludeUserInputEvents);
+                    };
+                    fitAndSettle();
+                    const auto spec=types[p["type"].toString()].toObject();
+                    std::optional<fs::Vec3> source;
+                    fs::arr::equipmentBoxes(spec,[&](double x,double y,double z,double,double,double,QColor){
+                        if(!source)source=fs::arr::world(p,{x*spec["length"].toDouble(),y*spec["width"].toDouble(),z*spec["height"].toDouble()});
+                    });
+                    if(!source)throw std::runtime_error("Missing mounting source fixture");
+                    capture("mount_pick_origin",*source);
+                    workflowCase("mount-target-follows-device-point",probe->pick==Pick::Target);
+                    QElapsedTimer elapsed;elapsed.start();
+                    const auto frame=view->grab();
+                    const double first=elapsed.nsecsElapsed()/1e6;
+                    frame.save(workflowOutput_+"/mount-dense-targets.png");
+                    const auto before=view->viewSettingsEvidence()["camera_revision"].toDouble();
+                    const auto targetOrbit=dragCamera(Qt::MiddleButton);
+                    workflowCase("mount-target-orbit-frames",targetOrbit["frames"].toInt()==32&&
+                        view->viewSettingsEvidence()["camera_revision"].toDouble()>before&&probe->pick==Pick::Target);
+                    workflowArtifacts_["mount-target-orbit-performance"]=QJsonObject{
+                        {"width",view->width()},{"height",view->height()},{"ordinary",ordinaryOrbit},{"target",targetOrbit}};
+                    const auto targetPan=dragCamera(Qt::RightButton);
+                    workflowCase("mount-target-pan-frames",targetPan["frames"].toInt()==32&&probe->pick==Pick::Target);
+                    workflowArtifacts_["mount-target-pan-performance"]=QJsonObject{{"ordinary",ordinaryPan},{"target",targetPan}};
+                    const auto targetZoom=wheelCamera();
+                    workflowArtifacts_["mount-target-wheel-performance"]=QJsonObject{
+                        {"width",view->width()},{"height",view->height()},{"ordinary",ordinaryZoom},{"target",targetZoom}};
+                    const auto zoomValid=[](const QJsonObject& zoom){
+                        return zoom["settled"].toBool()&&zoom["paints"].toObject()["frames"].toInt()>=12&&
+                            zoom["anchor_error_px"].toDouble(100.)<.01&&
+                            std::abs(zoom["scale_ratio"].toDouble()-std::pow(1.0015,480.))<1.e-6;
+                    };
+                    workflowCase("mount-target-wheel-anchor-and-pick-mode",zoomValid(ordinaryZoom)&&
+                        zoomValid(targetZoom)&&probe->pick==Pick::Target);
+                    view->grab().save(workflowOutput_+"/mount-dense-wheel-settled.png");
+                    QVector<double> paints;
+                    for(int i=0;i<16;++i){
+                        const auto at=view->project(sample(35+8*i,65+i));
+                        elapsed.restart();
+                        QMouseEvent e(QEvent::MouseMove,at,view->mapToGlobal(at),Qt::NoButton,Qt::NoButton,Qt::NoModifier);
+                        QApplication::sendEvent(view,&e);
+                        (void)view->grab();
+                        paints.append(elapsed.nsecsElapsed()/1e6);
+                    }
+                    std::sort(paints.begin(),paints.end());
+                    workflowArtifacts_["mount-dense-target-performance"]=QJsonObject{
+                        {"points",(strips+1)*(span+1)},{"first_ms",first},{"median_hover_ms",paints[paints.size()/2]}};
+                    const auto exact=sample(127,73);
+                    capture("mount_pick_target",exact);
+                    workflowCase("mount-dense-exact-pick",near(probe->destination,exact));
+                    // Replay separately so pixel readback does not affect the timings.
+                    const auto markerInk=[&](const QImage& pixels){
+                        int cells=0;
+                        const auto dpr=pixels.devicePixelRatio();
+                        QSet<QPair<int,int>> matchingCells;
+                        for(int i=0;i<=strips;++i)for(int j=0;j<=span;++j){
+                            const auto at=(view->project(sample(i,j))*dpr).toPoint();
+                            if(!pixels.rect().contains(at)||matchingCells.contains({at.x()/24,at.y()/24}))continue;
+                            if((pixels.pixel(at)&0x00ffffff)==0x167966){
+                                matchingCells.insert({at.x()/24,at.y()/24});
+                                ++cells;
+                            }
+                        }
+                        return cells;
+                    };
+                    // Clear the completed pair so a source pick starts a new target step.
+                    mode->button(1)->click();mode->button(0)->click();
+                    fitAndSettle();
+                    const auto inactiveInk=markerInk(view->grab().toImage());
+                    capture("mount_pick_origin",*source);
+                    const auto initialInk=markerInk(view->grab().toImage());
+                    const auto verifyMarkers=[&](const char* name,int settled,auto replay){
+                        QJsonArray samples;
+                        bool visible=true;
+                        const auto initial=view->viewSettingsEvidence()["camera_revision"].toDouble();
+                        double last=initial;
+                        replay(CheckFrame([&](int step){
+                            const auto image=view->grab().toImage();
+                            const int ink=markerInk(image);
+                            const double revision=view->viewSettingsEvidence()["camera_revision"].toDouble();
+                            visible&=ink>=qMax(8,inactiveInk+8)&&
+                                (step==settled||revision>last)&&probe->pick==Pick::Target;
+                            last=revision;
+                            samples.append(QJsonObject{{"step",step},{"projected_marker_cells",ink}});
+                            if(samples.size()==1)image.save(workflowOutput_+"/mount-dense-"+name+".png");
+                        }));
+                        workflowArtifacts_[QString("mount-target-%1-visible-markers").arg(name)]=
+                            QJsonObject{{"samples",samples},{"inactive",inactiveInk},{"initial",initialInk}};
+                        workflowCase(QString("mount-target-%1-visible-markers").arg(name),
+                            visible&&samples.size()==4&&initialInk>=qMax(8,inactiveInk+8));
+                    };
+                    verifyMarkers("orbit",33,[&](const CheckFrame& check){dragCamera(Qt::MiddleButton,check);});
+                    verifyMarkers("pan",33,[&](const CheckFrame& check){dragCamera(Qt::RightButton,check);});
+                    verifyMarkers("wheel",25,[&](const CheckFrame& check){wheelCamera(check);});
+                    // Exercise both transitions via the real buttons and canvas. Include
+                    // queued repaints of linked views when timing a source/target click.
+                    const auto pointer=[&](QPointF at,bool press){
+                        const auto send=[&](QEvent::Type type){
+                            QMouseEvent e(type,at,view->mapToGlobal(at),
+                                type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                                type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                            QApplication::sendEvent(view,&e);
+                        };
+                        if(press){send(QEvent::MouseButtonPress);send(QEvent::MouseButtonRelease);}
+                        else send(QEvent::MouseMove);
+                        QApplication::sendPostedEvents(nullptr,QEvent::UpdateRequest);
+                    };
+                    const auto timed=[&](auto action){
+                        QElapsedTimer tick;tick.start();
+                        action();
+                        return tick.nsecsElapsed()/1.e6;
+                    };
+                    const auto stats=[](QVector<double> values){
+                        const auto first=values.front();
+                        std::sort(values.begin(),values.end());
+                        return QJsonObject{{"first_ms",first},{"median_ms",values[values.size()/2]},
+                            {"p95_ms",values[(95*values.size()+99)/100-1]},{"max_ms",values.back()}};
+                    };
+                    for(int k:{2,1,3,0}){
+                        const auto name=QStringList{"point","face","edge","axis"}[k];
+                        mode->button(k)->click();
+                        fitAndSettle();
+                        const auto src=k==0?*source:fs::arr::world(p,{0,k==2?-.125:0.,k==2?0.:.15});
+                        const auto pointerSource=k==1||k==3?fs::arr::world(p,{.13,.05,.215}):src;
+                        const auto featureAt=[&](int i,int j){
+                            if(k==0)return sample(i,j);
+                            if(k==2){
+                                // This sample has 161 grid columns. Click a retained rail,
+                                // then check a deliberately omitted one on the same sheet.
+                                constexpr int railSpacing=11;
+                                j=j/railSpacing*railSpacing;
+                                return mul(sum(sample(i,j),sample(i+1,j)),.5);
+                            }
+                            return mul(sum(sample(i,j),sample(i+1,j+1)),.5);
+                        };
+                        auto* originButton=layers_->findChild<QToolButton*>("mount_pick_origin");
+                        const auto begin=timed([&]{
+                            originButton->click();
+                            QApplication::sendPostedEvents(nullptr,QEvent::UpdateRequest);
+                        });
+                        const auto srcPixel=view->project(pointerSource);
+                        const auto sourceHover=timed([&]{pointer(srcPixel,false);});
+                        const auto transition=timed([&]{pointer(srcPixel,true);});
+                        const bool fromDevice=probe->pick==Pick::Target&&near(probe->origin,src);
+                        const auto at=featureAt(127,73);
+                        auto hover=[&]{
+                            QVector<double> frames;
+                            int paints=0;
+                            for(int step=0;step<36;++step){
+                                const auto px=view->project(featureAt(35+4*step,62+step));
+                                const auto before=view->paintCount;
+                                frames.append(timed([&]{pointer(px,false);}));
+                                paints+=view->paintCount!=before;
+                            }
+                            auto result=stats(frames);
+                            result.insert("painted",paints);
+                            return result;
+                        };
+                        const auto move=hover();
+                        view->measureDragPaint=true;
+                        const auto orbit=dragCamera(Qt::MiddleButton);
+                        const auto stages=view->dragPaintTimings;
+                        view->measureDragPaint=false;
+                        const auto pan=dragCamera(Qt::RightButton);
+                        const auto zoom=wheelCamera();
+                        const auto afterZoom=hover();
+                        const auto pixel=view->project(at);
+                        pointer(pixel,false);
+                        const auto image=view->grab().toImage();
+                        image.save(workflowOutput_+"/mount-hover-dense-"+name+".png");
+                        const bool highlight=[&]{
+                            const QPoint pos=(pixel*image.devicePixelRatio()).toPoint();
+                            for(int y=-12;y<=12;++y)for(int x=-12;x<=12;++x){
+                                const auto q=pos+QPoint(x,y);
+                                if(image.rect().contains(q)&&(image.pixel(q)&0xffffff)==0x008f80)return true;
+                            }
+                            return false;
+                        }();
+                        const auto target=timed([&]{pointer(pixel,true);});
+                        workflowArtifacts_["mount-picking-"+name]=QJsonObject{
+                            {"begin_ms",begin},{"source_hover_ms",sourceHover},{"to_target_ms",transition},
+                            {"hover",move},{"orbit",orbit},{"pan",pan},{"wheel",zoom},
+                            {"hover_zoomed",afterZoom},{"target_click_ms",target},{"highlight",highlight},
+                            {"scope",view->property("objectOrbitScope").toInt()},{"from_device",fromDevice},
+                            {"release_draw",stages}};
+                        workflowCase("mount-picking-"+name,fromDevice&&highlight&&zoomValid(zoom)&&
+                            move["painted"].toInt()>=32&&afterZoom["painted"].toInt()>=32&&
+                            orbit["frames"].toInt()==32&&pan["frames"].toInt()==32&&
+                            probe->pick==Pick::None&&!probe->preview.isEmpty()&&near(probe->destination,at));
+                        if(k==2){
+                            // The earlier full-grid probe selected this exact
+                            // edge. Column 73 is omitted by the displayed
+                            // 11-column spacing. A neighbouring drawn rail
+                            // within the hit radius can still be picked.
+                            auto* targetButton=layers_->findChild<QToolButton*>("mount_pick_target");
+                            if(!targetButton->isChecked())targetButton->click();
+                            const bool targetReady=probe->pick==Pick::Target;
+                            const auto omitted=mul(sum(sample(127,73),sample(128,73)),.5);
+                            const auto cursor=view->project(omitted);
+                            pointer(cursor,false);
+                            pointer(cursor,true);
+                            const bool selectedOmitted=probe->pick==Pick::None&&near(probe->destination,omitted);
+                            workflowArtifacts_["mount-unpainted-edge"]=QJsonObject{
+                                {"target_ready",targetReady},{"omitted_edge_picked",selectedOmitted}};
+                            workflowCase("mount-unpainted-edge-cannot-be-picked",
+                                targetReady&&view->rect().contains(cursor.toPoint())&&!selectedOmitted);
+                        }
+                    }
+                    view->setProperty("interiorOptions",QVariant::fromValue(originalOptions));
+                    view->setEquipmentSelection({});
+                    fitAndSettle();
+                }
                 bool otherDevice=false;
                 for(const auto& row:parts){
                     const auto other=row.toObject();
@@ -2533,35 +3291,117 @@ void MainWindow::modelUiStep(){
                     otherDevice=near(probe->destination,point);break;
                 }
                 workflowCase("mount-another-device",otherDevice);
-                mode->setCurrentIndex(2);
+                mode->button(2)->click();
                 const auto start=fs::arr::world(p,{0,-.125,0});
                 capture("mount_pick_origin",start);
                 workflowCase("mount-device-midpoint",near(probe->origin,start)&&probe->pick==Pick::Target);
                 auto mid=mul(sum(v,w),.5);
+                auto picked=[&](const char* key){return layers_->findChild<QToolButton*>(key)->accessibleDescription()==QStringLiteral("✓");};
+                workflowCase("mount-source-only",picked("mount_pick_origin")&&!picked("mount_pick_target"));
                 capture("mount_pick_target",mid);
+                workflowCase("mount-both-picked",picked("mount_pick_origin")&&picked("mount_pick_target"));
                 workflowCase("mount-hull-midpoint",near(probe->destination,mid)&&!probe->preview.isEmpty());
                 auto x=axes(probe->preview)[0];
+                view->window()->grab().save(workflowOutput_+"/mount-edge.png");
                 workflowCase("mount-edge-parallel",std::abs(inner(x,unitVector(diff(v,w))))>.999999);
-                mode->setCurrentIndex(3);
+                mode->button(3)->click();
+                workflowCase("mount-mode-clears-picks",!picked("mount_pick_origin")&&!picked("mount_pick_target"));
+                auto* reverse=view->findChild<QToolButton*>("mount_reverse");
+                if(!reverse)throw std::runtime_error("Missing direction control");
+                capture("mount_pick_origin",fs::arr::world(p,{.13,.05,.215}));
+                workflowCase("mount-reverse-waits-for-pair",!reverse->isVisible());
                 capture("mount_pick_target",center);
-                const auto axis=axes(probe->preview)[2];
-                layers_->findChild<QCheckBox*>("mount_reverse")->click();
-                workflowCase("mount-axis-reverse",near(axes(probe->preview)[2],mul(axis,-1)));
-                mode->setCurrentIndex(1);
+                const auto localAxis=unitVector({-.3,0,.6});
+                const auto axis=applyFrame(axes(probe->preview),localAxis);
+                (void)view->grab();
+                workflowCase("mount-reverse-at-target",reverse->isVisible()&&
+                    QLineF(reverse->geometry().center(),view->project(center)).length()<200);
+                reverse->click();
+                view->window()->grab().save(workflowOutput_+"/mount-axis.png");
+                workflowCase("mount-axis-reverse",near(applyFrame(axes(probe->preview),localAxis),mul(axis,-1)));
+                mode->button(1)->click();
                 capture("mount_pick_target",center);
                 workflowCase("mount-hull-face",near(probe->destination,center)&&layers_->findChild<QPushButton*>("mount_align")->isEnabled());
                 layers_->findChild<QDoubleSpinBox*>("mount_gap")->setValue(50);
                 workflowCase("mount-gap-mm",near(probe->destination,sum(center,mul(axes(probe->preview)[2],.05))));
+                {
+                    const auto before=*probe;
+                    const auto basis=fromZ(axes(before.preview)[2]);
+                    auto mouse=[&](QEvent::Type type,QPointF at){
+                        QMouseEvent e(type,at,view->mapToGlobal(at),
+                            type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                            type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+                        QApplication::sendEvent(view,&e);
+                    };
+                    auto key=[](QWidget* w,int code){
+                        QKeyEvent e(QEvent::KeyPress,code,Qt::NoModifier);
+                        QApplication::sendEvent(w,&e);
+                    };
+                    (void)view->grab();
+                    auto b=view->project(before.destination);
+                    auto project=[&](int axis){return view->project(sum(before.destination,mul(basis[axis],.001)))-b;};
+                    const int axis=QLineF({},project(0)).length()>QLineF({},project(1)).length()?0:1;
+                    const auto dir=project(axis)/QLineF({},project(axis)).length();
+                    const auto arrow=b+dir*78.;
+                    mouse(QEvent::MouseButtonPress,arrow);
+                    mouse(QEvent::MouseMove,arrow+dir*30.);
+                    auto slide=diff(probe->destination,before.destination);
+                    key(view,Qt::Key_Escape);
+                    mouse(QEvent::MouseButtonRelease,arrow+dir*30.);
+                    workflowCase("mount-slide-escape",inner(slide,basis[axis])>0&&
+                        std::abs(inner(slide,basis[2]))<1.e-8&&probe->preview==before.preview);
+                    (void)view->grab();
+                    mouse(QEvent::MouseButtonPress,arrow);
+                    mouse(QEvent::MouseButtonRelease,arrow);
+                    auto* input=view->findChild<QDoubleSpinBox*>("mount_handle_delta");
+                    if(!input||!input->isVisible())throw std::runtime_error("Missing mount handle editor");
+                    input->setValue(125.);key(input,Qt::Key_Return);
+                    workflowCase("mount-slide-exact",near(probe->destination,sum(before.destination,mul(basis[axis],.125))));
+                    (void)view->grab();
+                    const auto pivot=probe->destination;
+                    b=view->project(pivot);
+                    auto tangent=[&](int i){return view->project(sum(pivot,mul(basis[i],.001)))-b;};
+                    const auto ring=ViewRotationRing::forMate(b,tangent(0),tangent(1));
+                    // Use the quadrant away from the positive slide arrows.
+                    const auto grip=ring.at(1.25*ViewRotationRing::Pi);
+                    mouse(QEvent::MouseButtonPress,grip);
+                    mouse(QEvent::MouseButtonRelease,grip);
+                    if(!input->isVisible()||input->suffix()!=QStringLiteral("°"))
+                        throw std::runtime_error("Missing mount angle editor");
+                    input->setValue(90.);key(input,Qt::Key_Return);
+                    workflowCase("mount-spin-exact",near(probe->destination,pivot)&&
+                        near(axes(probe->preview)[2],basis[2])&&
+                        near(axes(probe->preview)[0],crossProduct(basis[2],axes(before.preview)[0])));
+                    (void)view->grab();
+                    const auto spun=probe->preview;
+                    const auto quarterBack=ring.at(.75*ViewRotationRing::Pi);
+                    mouse(QEvent::MouseButtonPress,grip);
+                    mouse(QEvent::MouseMove,quarterBack);
+                    mouse(QEvent::MouseButtonRelease,quarterBack);
+                    const auto dragged=probe->preview;
+                    auto history=[&](Qt::KeyboardModifiers mods){
+                        QKeyEvent event(QEvent::KeyPress,Qt::Key_Z,mods);
+                        QApplication::sendEvent(view,&event);
+                    };
+                    history(Qt::ControlModifier);
+                    workflowCase("mount-drag-undo",probe->preview==spun);
+                    history(Qt::ControlModifier|Qt::ShiftModifier);
+                    workflowCase("mount-drag-redo",probe->preview==dragged);
+                    workflowCase("mount-spin-drag",near(probe->destination,pivot)&&
+                        near(axes(probe->preview)[0],axes(before.preview)[0])&&
+                        near(axes(probe->preview)[2],basis[2]));
+                }
                 QEventLoop settle;
                 QTimer::singleShot(850,&settle,&QEventLoop::quit);settle.exec(QEventLoop::ExcludeUserInputEvents);
                 view->fit();view->finishPresentation();
-                workflowCase("mount-face-selected",mode->currentIndex()==1&&layers_->findChild<QPushButton*>("mount_pick_target")->isVisible());
-                layerDialog_->grab().save(workflowOutput_+"/mount-panel.png");
-                const auto oldSize=layerDialog_->size();
-                layerDialog_->resize(860,620);
+                workflowCase("mount-face-selected",mode->checkedId()==1&&layers_->findChild<QToolButton*>("mount_pick_target")->isVisible());
+                auto* full=view->window();
+                full->grab().save(workflowOutput_+"/mount-panel.png");
+                full->showNormal();full->resize(860,620);
                 view->fit();view->finishPresentation();
-                layerDialog_->grab().save(workflowOutput_+"/mount-narrow.png");
-                layerDialog_->resize(oldSize);
+                full->grab().save(workflowOutput_+"/mount-narrow.png");
+                click("object_fullscreen",false);
+                workflowCase("mount-close-clears-preview",!rail->isVisible()&&probe->preview.isEmpty());
                 layers_->onMountProbe=original;
                 // Supply a legacy definition so the subsequent tests exercise
                 // imported reference axes without reintroducing a datum editor.
@@ -2579,8 +3419,8 @@ void MainWindow::modelUiStep(){
                 workflowCase("mount-save-no-motion",p==workflowArtifacts_["mesh-layout"].toObject()["parts"].toObject()[id]&&
                     frame["rz"]==90&&std::abs(frame["y"].toDouble()+.125)<1.e-6);
                 layers_->selectEquipment(id);
-                if(!layers_->findChild<QWidget*>("equipment_mount")->isVisible())click("equipment_mount_open",false);
-                layers_->findChild<QComboBox*>("mount_mode")->setCurrentIndex(0);
+                if(!layers_->findChild<QWidget*>("equipment_mount")->isVisible())click("object_fullscreen",false);
+                layers_->findChild<QButtonGroup*>("mount_mode")->button(0)->click();
                 click("mount_pick_target",false);
                 layers_->acceptMountPick(fs::mount::Hit{{2,.35,.25},{}});
                 for(auto* view:views_)view->finishPresentation();
@@ -2606,11 +3446,11 @@ void MainWindow::modelUiStep(){
             case 351:{
                 const auto id=workflowArtifacts_["mount-id"].toString();
                 layers_->selectEquipment(id);
-                if(!layers_->findChild<QWidget*>("equipment_mount")->isVisible())click("equipment_mount_open",false);
+                if(!layers_->findChild<QWidget*>("equipment_mount")->isVisible())click("object_fullscreen",false);
                 auto* view=views_.front();
                 for(auto* v:views_)if(v->projection()==HullProjection::Perspective)view=v;
                 view->fit();view->finishPresentation();
-                layers_->findChild<QComboBox*>("mount_mode")->setCurrentIndex(1);
+                layers_->findChild<QButtonGroup*>("mount_mode")->button(1)->click();
                 click("mount_pick_target",false);
                 const auto face=m->faces.front();
                 fs::Vec3 center{},normal{};
@@ -2638,6 +3478,7 @@ void MainWindow::modelUiStep(){
                 click("mount_align");return;
             }
             case 352:{
+                click("object_fullscreen",false);
                 const auto id=workflowArtifacts_["mount-id"].toString();
                 const auto p=parts[id].toObject();
                 const auto x=fs::arr::world(p,{0,-.125,0});

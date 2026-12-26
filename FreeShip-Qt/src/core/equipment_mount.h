@@ -50,6 +50,49 @@ inline Frame fromZ(Vec3 normal){
 struct Placement {QJsonObject part;Frame frame;Vec3 destination;};
 enum class Mate {Point,Face,Edge,Axis};
 
+// Handles 0..2 translate along the target frame, 3..5 rotate about it.
+// A point uses vessel axes. A plane uses two tangents and its normal.
+struct MateHandles {
+    Mate kind=Mate::Point;
+    Frame basis{{{1,0,0},{0,1,0},{0,0,1}}};
+    bool allows(int h)const{
+        if(h<0||h>=6)return false;
+        if(kind==Mate::Point)return h>=3;
+        if(kind==Mate::Face)return h<2||h==5;
+        return h==2||h==5;
+    }
+};
+inline MateHandles handlesFor(Mate kind,Hit target){
+    if(kind==Mate::Point)return {};
+    return {kind,fromZ(target.normal)};
+}
+struct MateOffset {
+    Vec3 slide{};
+    Frame rotation{{{1,0,0},{0,1,0},{0,0,1}}};
+    bool rotated=false;
+    void adjust(const MateHandles& handles,int h,double amount){
+        if(!handles.allows(h)||!std::isfinite(amount)||amount==0)return;
+        const auto axis=handles.basis[h%3];
+        if(h<3){slide=sum(slide,mul(axis,amount));return;}
+        const double angle=amount*std::acos(-1.)/180.;
+        const double c=std::cos(angle),s=std::sin(angle);
+        for(auto& v:rotation)
+            v=sum(sum(mul(v,c),mul(crossProduct(axis,v),s)),mul(axis,inner(axis,v)*(1-c)));
+        rotated=true;
+    }
+    void applyTo(Placement& p,Vec3 local)const{
+        if(!rotated&&inner(slide,slide)==0)return;
+        p.destination=sum(p.destination,slide);
+        if(rotated){
+            p.frame=compose(rotation,p.frame);
+            arr::put(p.part,euler(p.frame),"r");
+        }
+        // Keep the actual picked point fixed, including on mirrored devices.
+        arr::put(p.part,{});
+        arr::put(p.part,diff(p.destination,arr::world(p.part,local)));
+    }
+};
+
 // Minimal rotation, retaining twist about the selected feature. Opposite
 // vectors need a deterministic perpendicular axis instead of a zero cross.
 inline Frame turnTo(Frame pose,Vec3 from,Vec3 to){

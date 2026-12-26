@@ -18,6 +18,7 @@
 #include <QFileDialog>
 #include <QTabWidget>
 #include <QFormLayout>
+#include <QStyleOptionViewItem>
 #include <QCheckBox>
 #include <QPushButton>
 #include <QThreadPool>
@@ -71,6 +72,7 @@ public:
 struct Job {
     std::atomic_bool stop{false},ready{false};
     std::shared_ptr<Design> data;
+    DrawingSections sections;
     QString error;
 };
 struct Field {QString key,label;double factor=1;};
@@ -357,7 +359,9 @@ class Controller final:public QObject {
     QTabWidget* tabs=new QTabWidget;
     QTableWidget* views;
     QLineEdit *title,*number,*revision;
-    QDoubleSpinBox *section;
+    QDoubleSpinBox *section,*elevation;
+    QCheckBox *horizontal;
+    bool focusHorizontal=false;
     QCheckBox *grid,*symbols,*names,*cut;
     StudioMessage* status;
     PdfScaleInputs* ratio;
@@ -381,7 +385,33 @@ class Controller final:public QObject {
         auto* titleBox=new QWidget;titleBox->setLayout(form);box->addWidget(titleBox,2);
         tabs->addTab(basics,uiText("图签"));
         views=table("views",{uiText("出图内容"),uiText("基准")});
-        tabs->addTab(views,uiText("图纸内容"));
+        QStyleOptionViewItem cell;
+        cell.initFrom(views);cell.widget=views;cell.features=QStyleOptionViewItem::HasCheckIndicator;
+        auto* style=views->style();
+        views->setProperty("studio_first_column_control_width",
+            style->subElementRect(QStyle::SE_ItemViewItemCheckIndicator,&cell,views).width()+
+            2*style->pixelMetric(QStyle::PM_FocusFrameHMargin,&cell,views)+2);
+        auto* content=new QWidget;
+        auto* list=new QVBoxLayout(content);
+        list->setContentsMargins(0,0,0,0);
+        auto* row=new QHBoxLayout;
+        horizontal=new QCheckBox(uiText("水平剖面"));
+        horizontal->setObjectName("ga_horizontal");
+        elevation=coordinate("elevation");elevation->setEnabled(false);
+        auto* zLabel=new QLabel(uiText("标高 Z"));
+        zLabel->setBuddy(elevation);
+        row->addWidget(horizontal);row->addSpacing(12);row->addWidget(zLabel);
+        row->addWidget(elevation);row->addStretch();
+        list->addLayout(row);list->addWidget(views);
+        tabs->addTab(content,uiText("图纸内容"));
+        auto requestPlane=[this]{
+            if(painting)return;
+            focusHorizontal=horizontal->isChecked();
+            invalidate();delay.start(120);
+        };
+        connect(horizontal,&QCheckBox::toggled,elevation,&QWidget::setEnabled);
+        connect(horizontal,&QCheckBox::toggled,this,requestPlane);
+        connect(elevation,&QDoubleSpinBox::valueChanged,this,requestPlane);
         connect(views,&QTableWidget::itemChanged,this,[this](QTableWidgetItem* item){
             if(painting||item->column())return;
             QString key=item->data(Qt::UserRole).toString();hidden.removeAll(key);
@@ -397,6 +427,7 @@ class Controller final:public QObject {
         title->setText(candidate["title"].toString());title->setPlaceholderText(model->name);
         number->setText(candidate["drawing"].toString("GA-01"));revision->setText(candidate["revision"].toString());
         if(!cut->isChecked())section->setValue(500*(model->minimum.x+model->maximum.x)*fs::arr::metres(*model));
+        if(!horizontal->isChecked())elevation->setValue(500*(model->minimum.z+model->maximum.z)*fs::arr::metres(*model));
         invalidate();delay.start(0);
     }
     void invalidate(){
@@ -420,8 +451,10 @@ class Controller final:public QObject {
             validate(candidate);
             auto job=std::make_shared<Job>();work=job;
             status->setMessage(uiText("正在剖切船壳并划分舱室…"),StudioMessageRole::Feedback,true);
-            QThreadPool::globalInstance()->start([job,m=model,g=candidate,x=section->value()*.001]{
-                try{job->data=build(*m,g,job->stop,x);}
+            std::optional<double> z;
+            if(horizontal->isChecked())z=elevation->value()*.001;
+            QThreadPool::globalInstance()->start([job,m=model,g=candidate,x=section->value()*.001,z]{
+                try{job->data=buildDrawing(*m,g,job->stop,x,z,job->sections);}
                 catch(const std::exception& e){job->error=QString::fromUtf8(e.what());}
                 catch(...){job->error="无法生成总布置图。";}
                 job->ready=true;
@@ -442,21 +475,20 @@ class Controller final:public QObject {
             tick(views,i,name,key,!hidden.contains(key));put(views,i,1,ref);
         };
         add("profile",uiText("侧面图"),"XZ");
-        for(auto& deck:d.decks)if(deck.visible)add(deck.id,deck.name,"Z = "+dec(deck.z*1000)+" mm");
-        add("bottom",uiText("舱底平面图"),"XY");
+        for(auto& deck:d.decks)if(deck.visible)add(deck.id,deck.name,QString(uiText("轮廓投影"))+"   Z = "+dec(deck.z*1000)+" mm");
+        add("bottom",uiText("舱底平面图"),uiText("轮廓投影"));
         names->setVisible(!d.rooms.isEmpty());
         if(!d.rooms.isEmpty())add("rooms",uiText("舱室明细"),"m³");
         if(!d.decks.isEmpty()||!d.transverse.isEmpty()||!d.longitudinal.isEmpty())add("materials",uiText("构件材料清单"),"kg");
         if(!d.equipment.isEmpty())add("equipment",uiText("设备明细表"),"kg");
         views->setEnabled(true);refreshStudioDataTable(views);
-        views->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
-        views->setColumnWidth(1,240);
         dlg->setProperty("ga_ready",true);refresh();
     }
     void refresh(){
         if(!result)return;
         dlg->setProperty("ga_error",QString{});
         dlg->confirm()->setEnabled(false);dxf->setEnabled(false);
+        sheets.reset();
         if(!result->invalidEquipment.isEmpty()){
             status->setMessage(QString(uiText("设备几何异常，请在「对象」中点击检查记录定位。"))+result->invalidEquipment.join("、"),StudioMessageRole::Warning);
             dlg->preview.clearPage();return;
@@ -468,11 +500,33 @@ class Controller final:public QObject {
         if(o.section&&result->section.hull.isEmpty()){error("指定位置没有有效的横剖面，请调整 X 坐标。");return;}
         for(auto& key:hidden)o.hidden.insert(key);
         if(!ratio->fitsSinglePage())o.ratio=ratio->denominator.value()/ratio->numerator.value();
-        sheets=std::make_shared<Sheets>(result,o);
+        const auto& cuts=work->sections;
+        if(cuts.horizontal){
+            const auto z=cuts.horizontal->z;
+            if(z<result->bottom-sectionTolerance||z>result->top+sectionTolerance){
+                error("水平剖面超出船壳范围，请调整标高 Z。");return;
+            }
+            if(cuts.horizontal->hull.isEmpty()){
+                error("无法得到闭合的船壳水平截线，请检查船壳或调整标高 Z。");return;
+            }
+        }
+        QStringList issues;
+        if(o.section)issues=cuts.transverse.unreliable;
+        if(cuts.horizontal)issues+=cuts.horizontal->equipment.unreliable;
+        if(o.devices&&!issues.isEmpty()){
+            issues.removeDuplicates();
+            const auto message=QString(uiText("无法生成图纸，请检查设备网格、检修空间或剖切数量。"))+
+                " "+issues.join(", ");
+            dlg->preview.clearPage();dlg->setProperty("ga_error",message);
+            status->setMessage(message,StudioMessageRole::Warning);
+            return;
+        }
+        sheets=std::make_shared<Sheets>(result,o,work->sections);
         auto& book=*sheets;
         ratio->showFitRatio(std::ceil(book.minimum-1.e-9));
         dlg->setPageDimensions(o.a3?QSizeF(420,297):QSizeF(297,210));
-        dlg->setPageCount(book.pages.size(),book.pages);
+        dlg->setPageCount(book.pages.size(),book.pages,focusHorizontal?0:-1);
+        focusHorizontal=false;
         dlg->pageList.setHorizontalHeaderLabels({uiText("页码"),uiText("图纸")});
         if(book.pages.isEmpty()){dlg->preview.clearPage();error("请至少选择一项出图内容。");return;}
         if(book.viewPages&&book.scale+1.e-8<book.minimum){
@@ -498,7 +552,7 @@ class Controller final:public QObject {
         picker->setDefaultSuffix(isPdf?"pdf":"dxf");picker->selectFile(isPdf?"GA.pdf":"GA.dxf");
         connect(picker,&QFileDialog::fileSelected,this,[this,isPdf,book=sheets](const QString& path){
             if(path.isEmpty()||!book)return;
-            if(book!=sheets||!enabled){error("船模或图纸已改变，请重新导出。");return;}
+            if(book!=sheets||!enabled||session.busy()||session.model()!=model){error("船模或图纸已改变，请重新导出。");return;}
             const bool ok=isPdf?book->pdf(path):book->dxf(path);
             if(ok)status->setMessage(uiText("总布置图已导出。"),StudioMessageRole::Feedback);
             else error("无法保存总布置图，请检查文件和输出目录。");

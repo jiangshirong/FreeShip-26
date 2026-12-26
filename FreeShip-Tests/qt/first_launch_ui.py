@@ -5,6 +5,7 @@ import subprocess
 import time
 
 from private_desktop import require_private_desktop
+from qt_locales import LANGUAGES
 
 
 def capture_window(hwnd, filename):
@@ -209,7 +210,9 @@ ConvertTo-Json -InputObject $controls -Compress
             hwnd, _ = check_language(app, 'zh')
             key(hwnd, win32con.VK_DOWN)
             hwnd, _ = check_language(app, 'en', 'back-to-english')
-            for language in ('ja', 'de', 'fr', 'es'):
+            for language in LANGUAGES[LANGUAGES.index('en')+1:]:
+                if language == 'ru':
+                    continue  # The secondary selector owns Russian until it is changed below.
                 key(hwnd, win32con.VK_DOWN)
                 hwnd, _ = check_language(app, language)
             # Free Russian for the primary selector by moving the secondary to Japanese.
@@ -217,8 +220,9 @@ ConvertTo-Json -InputObject $controls -Compress
             key(hwnd, win32con.VK_DOWN)
             for _ in range(3):
                 key(hwnd, win32con.VK_TAB)
-            for _ in range(3):
-                key(hwnd, win32con.VK_UP)
+            key(hwnd, win32con.VK_HOME)
+            key(hwnd, win32con.VK_DOWN)
+            key(hwnd, win32con.VK_DOWN)
             hwnd, _ = check_language(app, 'ru')
             capture_window(hwnd, output / 'first-launch-russian.png')
             close(hwnd)

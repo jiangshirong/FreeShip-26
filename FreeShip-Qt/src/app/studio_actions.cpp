@@ -33,6 +33,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QDoubleValidator>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -55,6 +56,80 @@
 #include <utility>
 
 namespace {
+void showUniformCoordinates(QWidget* owner, QVector<fs::PointMove> points,
+                            ModelingLengthUnit unit, bool hidden,
+                            const std::function<bool(const QVector<fs::PointMove>&)>& commit) {
+    constexpr auto dialogName = "UniformPointCoordinates";
+    if (auto* previous = owner->findChild<QDialog*>(dialogName))
+        previous->close();
+    auto* dialog = new QDialog(owner);
+    dialog->setObjectName(dialogName);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setAttribute(Qt::WA_DontShowOnScreen, hidden);
+    bindUiText(dialog, "windowTitle", "统一坐标");
+    setStudioWindowIcon(dialog, "Point");
+
+    auto* layout = new QVBoxLayout(dialog);
+    auto* form = new QFormLayout;
+    layout->addLayout(form);
+    static constexpr std::array<double fs::Vec3::*, 3> components{&fs::Vec3::x, &fs::Vec3::y, &fs::Vec3::z};
+    std::array<QLineEdit*, 3> fields{};
+    for (int axis = 0; axis < 3; ++axis) {
+        const auto component = components[axis];
+        const double first = points.first().position.*component;
+        const bool common = std::all_of(points.cbegin(), points.cend(), [component, first](const auto& point) {
+            return point.position.*component == first;
+        });
+        auto* field = new QLineEdit(dialog);
+        field->setObjectName(QStringLiteral("UniformCoordinate") + QChar('X' + axis));
+        auto* validator = new QDoubleValidator(unit.display(-1e9), unit.display(1e9), 12, field);
+        validator->setNotation(QDoubleValidator::StandardNotation);
+        validator->setLocale(field->locale());
+        field->setValidator(validator);
+        const auto refreshPlaceholder = [field, common, unit, first] {
+            field->setPlaceholderText(common ? field->locale().toString(unit.display(first), 'f', 3)
+                                             : QString{});
+        };
+        refreshPlaceholder();
+        bindUiRefresh(field, refreshPlaceholder);
+        form->addRow(QStringLiteral("%1 (%2)").arg(QChar('X' + axis)).arg(unit.symbol), field);
+        fields[axis] = field;
+    }
+    auto* buttons = new QDialogButtonBox(dialog);
+    auto* apply = buttons->addButton(QString{}, QDialogButtonBox::AcceptRole);
+    apply->setObjectName("ApplyUniformCoordinates");
+    bindUiText(apply, "text", "应用");
+    apply->setDefault(true);
+    apply->setEnabled(false);
+    layout->addWidget(buttons);
+    for (auto* field : fields)
+        QObject::connect(field, &QLineEdit::textChanged, dialog, [fields, apply] {
+            const bool entered = std::any_of(fields.begin(), fields.end(), [](auto* value) { return !value->text().isEmpty(); });
+            const bool valid = std::all_of(fields.begin(), fields.end(), [](auto* value) {
+                return value->text().isEmpty() || value->hasAcceptableInput();
+            });
+            apply->setEnabled(entered && valid);
+        });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, dialog, [dialog, points, fields, unit, commit] {
+        auto moves = points;
+        for (int axis = 0; axis < 3; ++axis) {
+            auto* field = fields[axis];
+            if (field->text().isEmpty())
+                continue;
+            bool valid = false;
+            const double parsed = field->validator()->locale().toDouble(field->text(), &valid);
+            if (!field->hasAcceptableInput() || !valid)
+                return;
+            for (auto& move : moves)
+                move.position.*components[axis] = unit.model(parsed);
+        }
+        if (commit(moves))
+            dialog->accept();
+    });
+    showStudioDialog(*dialog);
+    fields.front()->setFocus();
+}
+
 QIcon paletteSample(const fs::presentation::HullReviewPalette& palette) {
     QIcon icon;
     for (const int scale : {1,2,3}) {
@@ -481,14 +556,44 @@ void MainWindow::buildStudioShell() {
         paletteMenu->menuAction()->setVisible(enabled);
     });
     for(auto* view:views_){
+        view->setProperty("selection_context_menu",true);
         view->onPopulateContextMenu=[this](QMenu& menu){
             if(menu.property("object_context").toBool()){layers_->equipmentMenu(menu);return;}
+            const bool selectionContext=menu.property("selection_context").toBool();
+            if(selectionContext&&selectionKind_==HullEntity::Point&&selection_.size()>1){
+                const auto model=session_.model();
+                const auto selected=selection_;
+                QVector<fs::PointMove> editable;
+                if(model)for(auto id:selected){
+                    const auto* point=model->point(id);
+                    if(point&&!point->locked&&point->batchMovable)
+                        editable.append({id,point->position});
+                }
+                auto* entry=new QAction(studioIcon("Point"),uiText("统一坐标…"),&menu);
+                entry->setObjectName("UniformPointCoordinatesAction");
+                entry->setProperty("studio_opens_dialog",true);
+                entry->setEnabled(session_.ready()&&!session_.busy()&&!editable.isEmpty());
+                menu.addAction(entry);
+                connect(entry,&QAction::triggered,this,[this,model,selected,editable]{
+                    const auto matches=[this,model,selected]{
+                        return session_.ready()&&!session_.busy()&&session_.model()==model&&
+                               selectionKind_==HullEntity::Point&&selection_==selected;
+                    };
+                    if(!matches())return;
+                    showUniformCoordinates(this,editable,modelingLengthUnit(model->units),workflow_,
+                        [this,matches](const QVector<fs::PointMove>& moves){
+                            if(matches())return session_.movePoints(moves);
+                            showStatusMessage(uiText("船模已更改，请重新打开此窗口。"));
+                            return true;
+                        });
+                },Qt::QueuedConnection);
+            }
             const auto faces=layers_->selectedEquipmentFaces();
             if(!faces.isEmpty()){
                 auto* entry=new QAction(studioIcon("Equipment"),uiText("定义为设备"),&menu);
                 entry->setObjectName("equipment_define");
                 entry->setEnabled(session_.ready()&&!session_.busy());
-                menu.insertAction(menu.actions().value(0),entry);
+                menu.addAction(entry);
                 connect(entry,&QAction::triggered,this,[this,faces]{
                     const auto model=session_.model();
                     if(!model||session_.busy()||faces!=layers_->selectedEquipmentFaces())return;
@@ -497,6 +602,24 @@ void MainWindow::buildStudioShell() {
                         break;
                     }
                 });
+            }
+            if(selectionContext){
+                const auto addModelAction=[&menu](QAction* command){
+                    if(!command->isEnabled())return;
+                    if(!command->property("studio_opens_dialog").toBool()){
+                        menu.addAction(command);
+                        return;
+                    }
+                    auto* entry=menu.addAction(command->icon(),command->text());
+                    entry->setProperty("studio_opens_dialog",true);
+                    connect(entry,&QAction::triggered,command,&QAction::trigger,Qt::QueuedConnection);
+                };
+                for(auto* entry:modelingActions_)
+                    if(entry->property("minimum_selection").toInt()>0)
+                        addModelAction(entry);
+                for(auto* entry:{lock_,unlock_,addCurve_,crease_,smooth_,advancedActions_[3],advancedActions_[4],assignLayer_,delete_})
+                    addModelAction(entry);
+                return;
             }
             for(auto* item:menu.actions()){
                 const auto operation=item->property("view_operation").toString();

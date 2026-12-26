@@ -11,7 +11,8 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <map>
-#include "core/general_design.h"
+#include "core/equipment_section.h"
+#include "drawing_dimension.h"
 #include <optional>
 #include <algorithm>
 #include <QPainterPath>
@@ -105,15 +106,9 @@ void cut(Book& book,const Tri& tri,int device,int& budget){
             auto& out=device<0?it->second.hull:it->second.parts[device];
             out.emplaceBack(a,b);
         };
-        std::array<QPointF,4> points;
-        int n=0;
-        for(int k=0;k<3;++k){
-            const auto a=tri[k],b=tri[(k+1)%3];
-            const double u=a.x-x,v=b.x-x;
-            if(std::abs(u)<=1.e-9)points[n++]=project(a,2);
-            else if(std::abs(v)>1.e-9&&u*v<0)
-                points[n++]=project(a,2)+(project(b,2)-project(a,2))*(u/(u-v));
-        }
+        std::array<QPointF,3> points;
+        const int n=fs::ga::intersectX(tri,x,points);
+        for(int i=0;i<n;++i)points[i].ry()*=-1;
         if(n==2)line(points[0],points[1]);
         if(n==3)for(int k=0;k<3;++k)line(points[k],points[(k+1)%3]);
     }
@@ -240,10 +235,7 @@ void axes(QPainter& p,const Frame& f,QRectF r,double reference=0){
     line(p,{origin.x(),r.top()},{origin.x(),r.bottom()},faint,1.5,Qt::DashDotLine);
 }
 void dimension(QPainter& p,QPointF a,QPointF b,QPointF label,QString caption,double halfWidth=95){
-    line(p,a,b,teal,2);
-    const bool vertical=a.x()==b.x()&&a.y()!=b.y();
-    const QPointF tick=vertical?QPointF(7,0):QPointF(0,7);
-    for(auto point:{a,b})line(p,point-tick,point+tick,teal,2);
+    fs::ga::dimensionLines(a,b,7,[&](QPointF from,QPointF to){line(p,from,to,teal,2);});
     const QRectF rect(label.x()-halfWidth,label.y()-15,2*halfWidth,30);
     p.fillRect(rect,Qt::white);text(p,rect,caption,19,teal,true,Qt::AlignCenter);
 }

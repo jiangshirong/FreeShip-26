@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "general_drawing.h"
+#include "drawing_dimension.h"
 #include "ui_language.h"
 #include <QPdfWriter>
 #include <QSaveFile>
@@ -122,8 +123,59 @@ void addRooms(View& v,const Design& d,int deck,double k){
         v.text.append({place,name,17,width});
     }
 }
+// Model coordinates are metres. Reserve paper space per dimension lane so
+// small offsets still have legible, non-overlapping values outside the hull.
+constexpr int lanes=4;
+void sectionAnnotations(View& v,const QVector<DeviceCut>& cuts,int first,double k){
+    const double top=v.ymid+v.height/2,bottom=v.ymid-v.height/2,right=v.width/2;
+    line(v,"DATUM",{-right-12/k,0},{right+12/k,0},1.1,Qt::DashDotLine);
+    v.text.append({{0,top+22/k},"CL",16,46});
+    v.text.append({{-right-36/k,0},"BL",16,46});
+    const int n=std::min<int>(lanes,cuts.size()-first);
+    const auto labelTop=std::max(top-18/k,bottom+((n-1)*29+10)/k);
+    for(int i=first;i<cuts.size()&&i<first+lanes;++i){
+        const auto& cut=cuts[i];
+        const int lane=i-first;
+        auto draw=[&](QString layer,QPointF a,QPointF b,double width,Qt::PenStyle pen=Qt::SolidLine){
+            if(a!=b)v.paths.append({layer,{a,b},false,width,pen,cut.source});
+        };
+        auto dim=[&](QPointF a,QPointF b){draw("DIMENSIONS",a,b,1.45);};
+        auto witness=[&](QPointF a,QPointF b){draw("DIM_EXT",a,b,1,Qt::DotLine);};
+        const auto p=cut.mount;
+        const double y=p.x(),z=p.y();
+        const double row=bottom-(23+27*lane)/k,col=right+(25+25*lane)/k;
+        if(y!=0)witness({0,0},{0,row});
+        if(z!=0)witness({0,0},{col,0});
+        witness(p,{y,row});witness(p,{col,z});
+        dimensionLines({0,row},{y,row},5/k,dim);
+        dimensionLines({col,0},{col,z},5/k,dim);
+        // Mark the projected installation datum even when it is off the cut surface.
+        draw("MOUNT",p-QPointF(5/k,0),p+QPointF(5/k,0),1.5);
+        draw("MOUNT",p-QPointF(0,5/k),p+QPointF(0,5/k),1.5);
+        const double sign=y<0?-1.:1.;
+        const double anchor=sign*(right+13/k);
+        draw("DIMENSIONS",{y,row},{anchor,row},1.);
+        v.text.append({{anchor+sign*148/k,row},cut.number+"   Y "+mm(y)+" mm",17,290,"DIM_TEXT",cut.source});
+        const double level=n==1?std::clamp(z/2,bottom+10/k,std::max(bottom+10/k,labelTop)):labelTop-29*lane/k;
+        const QPointF elbow(col+14/k,level);
+        draw("DIMENSIONS",{col,z/2},elbow,1.);
+        draw("DIMENSIONS",elbow,{right+130/k,level},1.);
+        v.text.append({{right+278/k,level},cut.number+"   Z "+mm(z)+" mm",17,290,"DIM_TEXT",cut.source});
+        // A leader must terminate on the actual contour, never on a bounding box.
+        auto tip=cut.contours.first().first();
+        for(const auto& ring:cut.contours)for(auto point:ring)
+            if(point.x()<tip.x()||(point.x()==tip.x()&&point.y()>tip.y()))tip=point;
+        // Use paper-space lanes for multiple IDs, leaving a gap around BL.
+        const double preferred=n==1?std::clamp(tip.y()+22/k,bottom,top):v.ymid+((n-1)*.5-lane)*29/k;
+        const double leaderZ=preferred+(preferred<0?-20:20)/k;
+        draw("LEADERS",tip,{-right-32/k,leaderZ},1.2);
+        draw("LEADERS",{-right-32/k,leaderZ},{-right-65/k,leaderZ},1.2);
+        v.text.append({{-right-106/k,leaderZ},cut.number,18,76,"EQUIPMENT_ID",cut.source});
+    }
 }
-Sheets::Sheets(std::shared_ptr<const Design> model,Options o):design(std::move(model)),settings(o){
+}
+Sheets::Sheets(std::shared_ptr<const Design> model,Options o,const DrawingSections& sections)
+    :design(std::move(model)),settings(o){
     auto& d=*design;
     const double metresPerPage=(o.a3?.420:.297);
     double xmin=d.lo,xmax=d.hi,ymax=d.radius,zmin=std::min(0.,d.bottom),zmax=d.top;
@@ -132,8 +184,21 @@ Sheets::Sheets(std::shared_ptr<const Design> model,Options o):design(std::move(m
         if(i)ymax=std::max({ymax,std::abs(box.top()),std::abs(box.bottom())});
         else{zmin=std::min(zmin,box.top());zmax=std::max(zmax,box.bottom());}
     }
+    const auto& cuts=sections.transverse;
+    const bool annotate=o.section&&o.devices&&!cuts.items.isEmpty();
+    if(annotate)for(const auto& cut:cuts.items){
+        ymax=std::max(ymax,std::abs(cut.mount.x()));
+        zmin=std::min(zmin,cut.mount.y());zmax=std::max(zmax,cut.mount.y());
+        for(const auto& ring:cut.contours){
+            auto box=ring.boundingRect();
+            ymax=std::max({ymax,std::abs(box.left()),std::abs(box.right())});
+            zmin=std::min(zmin,box.top());zmax=std::max(zmax,box.bottom());
+        }
+    }
     const double full=pageWidth/metresPerPage;
     minimum=full*std::max({(xmax-xmin)/1430.,2*ymax/317.,(zmax-zmin)/317.});
+    const int count=annotate?std::min<int>(cuts.items.size(),lanes):0;
+    if(annotate)minimum=std::max({minimum,full*2*ymax/720.,full*(zmax-zmin)/(346-27*count)});
     scale=o.ratio>0?o.ratio:std::ceil(minimum-1.e-9);
     const double k=full/std::max(scale,.00001);
     auto start=[&](bool side,QString name)->View&{
@@ -144,6 +209,34 @@ Sheets::Sheets(std::shared_ptr<const Design> model,Options o):design(std::move(m
         v.text.append({{d.lo-53/k,0},side?"BL":"CL",17,48});
         return v;
     };
+    // First in the sheet set and at the ship origin in model-space DXF.
+    // The Z cut contains only geometry that meets this plane, on its own layers.
+    if(sections.horizontal){
+        const auto& plane=*sections.horizontal;
+        auto& v=start(false,QString(uiText("水平剖面 Z = %1 mm")).arg(mm(plane.z)));
+        for(const auto& ring:plane.hull)v.paths.append({"HULL_CUT_Z",ring,true,2.7});
+        if(o.devices){
+            QVector<std::pair<QPointF,const DeviceCut*>> leaders;
+            for(const auto& item:plane.equipment.items){
+                auto tip=item.contours.first().first();
+                for(const auto& ring:item.contours){
+                    v.paths.append({"EQUIPMENT_CUT_Z",ring,true,2.6,Qt::SolidLine,item.source});
+                    for(auto pt:ring)if(pt.y()>tip.y())tip=pt;
+                }
+                leaders.append({tip,&item});
+            }
+            std::stable_sort(leaders.begin(),leaders.end(),[](auto a,auto b){return a.first.x()<b.first.x();});
+            double next=xmin;
+            for(const auto& [tip,item]:leaders){
+                const double x=std::max(next,tip.x());
+                if(x>xmax)break; // same spacing policy as the two projection views
+                const double y=v.height/2+30/k;
+                v.paths.append({"LEADERS",{tip,{x,y-10/k}},false,1.15,Qt::SolidLine,item->source});
+                v.text.append({{x,y},item->number,17,73,"EQUIPMENT_ID",item->source});
+                next=x+76/k;
+            }
+        }
+    }
     if(!o.hidden.contains("profile")){
         auto& v=start(true,uiText("侧面图"));
         span(v,d,"HULL",[](const auto& s)->Range{auto r=s.hull.boundingRect();return std::pair{r.top(),r.bottom()};},2.8);
@@ -184,8 +277,9 @@ Sheets::Sheets(std::shared_ptr<const Design> model,Options o):design(std::move(m
     std::sort(decks.begin(),decks.end(),[&](int a,int b){return d.decks[a].z>d.decks[b].z;});
     if(!o.hidden.contains("bottom"))decks<<-1;
     for(int i:decks){
-        auto& v=start(false,i<0?QString(uiText("舱底平面图")):
-            d.decks[i].name+QString("    Z = %1 mm").arg(mm(d.decks[i].z)));
+        const QString projection=QStringLiteral("    ")+uiText("轮廓投影");
+        auto& v=start(false,i<0?QString(uiText("舱底平面图"))+projection:
+            d.decks[i].name+projection+QString("    Z = %1 mm").arg(mm(d.decks[i].z)));
         span(v,d,i<0?"HULL":"DECK",[=](const auto& s){return extent(s,i);},2.7);
         for(auto& wall:d.transverse)if(wall.visible){
             auto edges=extent(d.strips[d.nearest(wall.at)],i);
@@ -200,21 +294,39 @@ Sheets::Sheets(std::shared_ptr<const Design> model,Options o):design(std::move(m
     }
     if(o.section){
         const auto& s=d.section;
-        auto& v=views.emplaceBack();v.title=QString(uiText("横剖面 X = %1 mm")).arg(mm(s.x()));
+        View v;v.title=QString(uiText("横剖面 X = %1 mm")).arg(mm(s.x()));
         v.width=ymax*2;v.height=zmax-zmin;v.ymid=(zmin+zmax)/2;
         v.paths.append({"HULL",s.hull,!s.open,2.7});
         for(auto i=s.decks.begin();i!=s.decks.end();++i)if(d.decks[i.key()].visible)v.paths.append({"DECK",i.value(),false,2.3});
         for(auto i=s.walls.begin();i!=s.walls.end();++i)if(d.longitudinal[i.key()].visible)line(v,"BULKHEAD",i->p1(),i->p2(),2.2);
         line(v,"DATUM",{0,zmin-12/k},{0,zmax+8/k},1.1,Qt::DashDotLine);
+        if(annotate)for(const auto& cut:cuts.items)for(const auto& ring:cut.contours)
+            v.paths.append({"EQUIPMENT_CUT",ring,true,2.6,Qt::SolidLine,cut.source});
         if(o.labels)for(auto& cell:s.spaces){
             const auto box=cell.section.boundingRect();
-            if(cell.room>=0&&d.rooms[cell.room].visible&&box.width()*k>=54&&box.height()*k>=22)v.text.append({box.center(),d.rooms[cell.room].number,17,65});
+            if(cell.room<0||!d.rooms[cell.room].visible||box.width()*k<54||box.height()*k<22)continue;
+            for(double fraction:{.5,.7,.3}){
+                const QPointF at(box.center().x(),box.top()+fraction*box.height());
+                const QRectF label(at-QPointF(32/k,12/k),QSizeF(64/k,24/k));
+                if(annotate&&std::any_of(v.paths.cbegin(),v.paths.cend(),[&](const Linework& path){
+                    return path.layer=="EQUIPMENT_CUT"&&path.points.boundingRect().intersects(label);
+                }))continue;
+                v.text.append({at,d.rooms[cell.room].number,17,65});break;
+            }
+        }
+        if(!annotate)views<<v;
+        else for(int first=0;first<cuts.items.size();first+=lanes){
+            auto& detail=views.emplaceBack(v);
+            if(cuts.items.size()>lanes)detail.title+=QString("   %1/%2").arg(first/lanes+1).arg((cuts.items.size()+lanes-1)/lanes);
+            sectionAnnotations(detail,cuts.items,first,k);
+            detail.ymid-=(27*count-10)/(2*k);
+            detail.height+=(27*count+60)/k;
         }
     }
     viewPages=(int(views.size())+1)/2;
     for(int i=0;i<viewPages;++i){
         auto shortName=[&](int j){
-            return views[j].title.section("    ",0,0).section(" X =",0,0);
+            return views[j].title.section("    ",0,0).section(" X =",0,0).section(" Z =",0,0);
         };
         pages<<(shortName(i*2)+(i*2+1<views.size()?" / "+shortName(i*2+1):QString{}));
     }
@@ -312,23 +424,58 @@ bool Sheets::pdf(const QString& file)const{
 bool Sheets::dxf(const QString& file)const{
     QSaveFile out(file);if(!out.open(QIODevice::WriteOnly))return false;
     QTextStream t(&out);t.setRealNumberNotation(QTextStream::FixedNotation);t.setRealNumberPrecision(7);
-    t<<"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
+    t<<"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n";
+    int nextHandle=0x100;
+    auto handle=[&]{return QString::number(nextHandle++,16).toUpper();};
+    auto table=[&](const char* name,int id,int count){
+        t<<"0\nTABLE\n2\n"<<name<<"\n5\n"<<id<<"\n330\n0\n100\nAcDbSymbolTable\n70\n"<<count<<"\n";
+    };
+    table("APPID",1,1);
+    t<<"0\nAPPID\n5\n"<<handle()<<"\n330\n1\n100\nAcDbSymbolTableRecord\n100\nAcDbRegAppTableRecord\n2\nFS26\n70\n0\n0\nENDTAB\n";
+    table("LTYPE",2,3);
+    auto pattern=[&](QString name,std::initializer_list<double> lengths){
+        double sum=0;for(double length:lengths)sum+=std::abs(length);
+        t<<"0\nLTYPE\n5\n"<<handle()<<"\n330\n2\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\n"<<name
+         <<"\n70\n0\n3\n"<<name<<"\n72\n65\n73\n"<<lengths.size()<<"\n40\n"<<sum<<"\n";
+        for(double length:lengths)t<<"49\n"<<length<<"\n74\n0\n";
+    };
+    pattern("CONTINUOUS",{});pattern("GA_DOT",{.25,-.75});pattern("GA_CENTER",{4,-1,.5,-1});
+    QSet<QString> layers{"0","NOTES"};
+    for(const auto& view:views){
+        for(const auto& path:view.paths)layers.insert(path.layer);
+        for(const auto& c:view.text)layers.insert(c.layer);
+    }
+    t<<"0\nENDTAB\n";
+    table("LAYER",3,layers.size());
+    auto layerNames=layers.values();std::sort(layerNames.begin(),layerNames.end());
+    for(const auto& name:layerNames)
+        t<<"0\nLAYER\n5\n"<<handle()<<"\n330\n3\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n"<<name
+         <<"\n70\n0\n62\n7\n6\nCONTINUOUS\n";
+    t<<"0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n";
+    auto source=[&](const QString& id){
+        if(!id.isEmpty())t<<"1001\nFS26\n1000\n"<<id<<"\n";
+    };
     double offset=0;
     const double k=pageWidth/(settings.a3?.420:.297)/scale;
     for(const auto& v:views){
-        auto caption=[&](QPointF point,QString text,double size){
+        auto caption=[&](QPointF point,QString text,double size,QString layer="NOTES",QString id={}){
             text.replace('\n',' ');text.replace('\r',' ');
-            t<<"0\nTEXT\n100\nAcDbEntity\n8\nNOTES\n100\nAcDbText\n10\n"<<1000*point.x()<<"\n20\n"<<1000*(point.y()+offset)
+            t<<"0\nTEXT\n5\n"<<handle()<<"\n100\nAcDbEntity\n8\n"<<layer<<"\n100\nAcDbText\n10\n"<<1000*point.x()<<"\n20\n"<<1000*(point.y()+offset)
               <<"\n30\n0\n40\n"<<1000*size/k<<"\n1\n"<<text<<"\n72\n1\n11\n"<<1000*point.x()
               <<"\n21\n"<<1000*(point.y()+offset)<<"\n31\n0\n100\nAcDbText\n73\n2\n";
+            source(id);
         };
         caption({v.xmid,v.ymid+v.height/2+62/k},v.title,20);
         for(auto& l:v.paths){
             if(l.points.size()<2)continue;
-            t<<"0\nLWPOLYLINE\n100\nAcDbEntity\n8\n"<<l.layer<<"\n100\nAcDbPolyline\n90\n"<<l.points.size()<<"\n70\n"<<(l.closed?1:0)<<"\n";
+            t<<"0\nLWPOLYLINE\n5\n"<<handle()<<"\n100\nAcDbEntity\n8\n"<<l.layer<<"\n";
+            if(l.pen==Qt::DotLine||l.pen==Qt::DashDotLine)
+                t<<"6\n"<<(l.pen==Qt::DotLine?"GA_DOT":"GA_CENTER")<<"\n48\n"<<scale<<"\n";
+            t<<"100\nAcDbPolyline\n90\n"<<l.points.size()<<"\n70\n"<<(l.closed?1:0)<<"\n";
             for(auto pt:l.points)t<<"10\n"<<1000*pt.x()<<"\n20\n"<<1000*(pt.y()+offset)<<"\n";
+            source(l.source);
         }
-        for(auto& c:v.text)caption(c.point,c.label,c.size*.75);
+        for(auto& c:v.text)caption(c.point,c.label,c.size*.75,c.layer,c.source);
         offset-=v.height+std::abs(v.ymid)+std::max(design->radius*2,design->top-design->bottom)+160/k;
     }
     t<<"0\nENDSEC\n0\nEOF\n";t.flush();return t.status()==QTextStream::Ok&&out.commit();

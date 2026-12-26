@@ -3,8 +3,12 @@
 #include "clearance_diagnosis.h"
 #include "clearance_shell.h"
 #include "core/equipment_mount.h"
+#include "mount_gizmo.h"
 #include "render/hull_view.h"
 #include "ui_language.h"
+#include "studio_theme.h"
+#include <QToolButton>
+#include <QSignalBlocker>
 #include <QPainter>
 #include <QMouseEvent>
 #include <QThreadPool>
@@ -18,6 +22,48 @@ class ObjectViewport final:public HullView {
     double unit=1.;
     QPointF screen(V p)const{return project(fs::mount::mul(p,1./unit));}
     QString partId;
+    QToolButton* reverseButton=nullptr;
+    std::optional<V> reverseAt;
+    void positionReverseButton(QPainter& painter){
+        if(!reverseAt){reverseButton->hide();return;}
+        const auto anchor=screen(*reverseAt);
+        if(!QRectF(rect()).contains(anchor)){reverseButton->hide();return;}
+        const auto size=reverseButton->sizeHint();
+        const int top=qMin(72,qMax(8,height()-size.height()-8));
+        const auto pivot=screen(target);
+        const auto radius=MountGizmo::clearance;
+        const QRect available=rect().adjusted(8,top,-8,-8);
+        const int x=std::clamp(qRound(anchor.x())-size.width()/2,8,qMax(8,width()-8-size.width()));
+        const int y=std::clamp(qRound(anchor.y())-size.height()/2,top,qMax(top,height()-8-size.height()));
+        QRect box;
+        const auto place=[&](int left,int upper){
+            const QRect candidate(QPoint(left,upper),size);
+            if(available.contains(candidate)&&!gizmo.overlaps(pivot,candidate))box=candidate;
+        };
+        // The original target and the movable placement can be far apart.
+        const int ax=qRound(anchor.x());
+        place(ax+55,y);
+        if(box.isEmpty())place(ax-55-size.width(),y);
+        if(box.isEmpty())place(qCeil(pivot.x()+radius),y);
+        if(box.isEmpty())place(qFloor(pivot.x()-radius)-size.width(),y);
+        const auto vertical=radius+(gizmo.dragging()?22.:0.);
+        if(box.isEmpty())place(x,qCeil(pivot.y()+vertical));
+        if(box.isEmpty())place(x,qFloor(pivot.y()-vertical)-size.height());
+        if(box.isEmpty()){
+            for(int side:{8,width()-8-size.width()})
+                for(int row:{height()-8-size.height(),top})
+                    if(box.isEmpty())place(side,row);
+        }
+        if(box.isEmpty()){reverseButton->hide();return;}
+        reverseButton->setGeometry(box);
+        reverseButton->show();
+        reverseButton->raise();
+        const QPointF end(qBound(box.left(),ax,box.right()),
+                          qBound(box.top(),qRound(anchor.y()),box.bottom()));
+        painter.setPen(QPen(studioColor(0x398474),1.25));
+        painter.drawLine(anchor,end);
+        painter.setBrush(studioColor(0xfafcfa));painter.drawEllipse(anchor,3,3);
+    }
     QTimer delay,poll;
     struct LiveJob {
         std::atomic_bool stop{false},ready{false};
@@ -170,22 +216,27 @@ protected:
             const QColor ink("#ab5307");
             auto b=screen(target),a=screen(anchor);
             auto n=screen(fs::mount::sum(target,fs::mount::mul(normal,.01)))-b;
-            if(std::hypot(n.x(),n.y())>.0001){
+            if(!axialSlide&&std::hypot(n.x(),n.y())>.0001){
                 n/=std::hypot(n.x(),n.y());
                 auto tangent=QPointF(n.y(),-n.x());
-                p.setPen(QPen(ink,2));p.setBrush(ink);
-                p.drawLine(b,b+n*52);
-                p.drawPolygon(QPolygonF{b+n*57,b+n*46+tangent*4,b+n*46-tangent*4});
+                p.setPen(QPen(ink,1.5,Qt::DashLine));
+                p.drawLine(b,b+n*38);
+                p.setPen(QPen(ink,1.5));
+                p.drawPolyline(QPolygonF{b+n*31+tangent*4,b+n*39,b+n*31-tangent*4});
             }
             const auto v=fs::mount::diff(target,anchor);
-            if(QLineF(a,b).length()>24){
-                label(p,(a+b)/2,uiText(QStringLiteral("移动 %1 mm")).arg(std::sqrt(fs::mount::inner(v,v))*1000,0,'f',3),ink);
+            if(QLineF(a,b).length()>24&&!gizmo.dragging()){
+                const auto length=arrangementLengthUnit(snapshot()->units);
+                const auto value=length.display(std::sqrt(fs::mount::inner(v,v)));
+                label(p,{4.,height()-38.},uiText(QStringLiteral("移动 %1 mm")).replace("mm",length.symbol).arg(value,0,'f',3),ink);
             }
         }
         if(!pose.isEmpty()&&(delay.isActive()||active||failed))
             label(p,{6.,height()-24.},uiText(failed?"检查未完成":"正在检查设备与曲面…"),QColor("#875b08"));
         if(previewGap<=0||previewGap==minimum)
             for(int i=0;i<findings.size();++i)conflict(p,findings[i],i==0);
+        positionReverseButton(p);
+        gizmo.draw(p,target,[this](V at){return screen(at);});
     }
 public:
     std::function<void()> fitBackground;
@@ -197,6 +248,8 @@ protected:
         HullView::mouseDoubleClickEvent(e);
     }
     void mousePressEvent(QMouseEvent* e)override{
+        if(e->button()==Qt::LeftButton&&gizmo.press(e->position())){e->accept();return;}
+        if(gizmo.cancel()){e->accept();return;}
         if(visibleSpace&&e->button()==Qt::LeftButton&&editing){
             for(int i=0;i<6;++i)if(QLineF(handles[i],e->position()).length()<10){
                 auto delta=screen(face(i,reserve[i]+.01))-screen(face(i,reserve[i]));
@@ -209,6 +262,7 @@ protected:
         HullView::mousePressEvent(e);
     }
     void mouseMoveEvent(QMouseEvent* e)override{
+        if((gizmo.dragging()||!e->buttons())&&gizmo.move(e->position())){e->accept();return;}
         if(dragging<0){HullView::mouseMoveEvent(e);return;}
         reserve[dragging]=std::clamp(initial+QPointF::dotProduct(e->position()-start,direction)/QPointF::dotProduct(direction,direction),0.,10000.);
         if(linked(dragging))reserve[dragging^1]=reserve[dragging];
@@ -223,15 +277,17 @@ protected:
         types[key]=type;a["types"]=types;preview(a);update();e->accept();
     }
     void mouseReleaseEvent(QMouseEvent* e)override{
+        if(e->button()==Qt::LeftButton&&gizmo.release(e->position())){e->accept();return;}
         if(dragging<0){HullView::mouseReleaseEvent(e);return;}
         const int side=dragging;dragging=-1;
         preview({});field(side,reserve[side],std::abs(reserve[side]-initial)>1.e-9);update();e->accept();
     }
     void keyPressEvent(QKeyEvent* e)override{
+        if(e->key()==Qt::Key_Escape&&gizmo.cancel()){e->accept();return;}
         if(dragging>=0&&e->key()==Qt::Key_Escape){cancelSpace();e->accept();return;}
         HullView::keyPressEvent(e);
     }
-    void hideEvent(QHideEvent* e)override{cancelSpace();HullView::hideEvent(e);}
+    void hideEvent(QHideEvent* e)override{gizmo.cancel();cancelSpace();HullView::hideEvent(e);}
     void contextMenuEvent(QContextMenuEvent*)override{}
     void cancelSpace(){
         if(dragging<0)return;
@@ -242,6 +298,25 @@ protected:
 public:
     bool draggingSpace()const{return dragging>=0;}
     ObjectViewport():shell(this){
+        reverseButton=new QToolButton(this);
+        reverseButton->setObjectName("mount_reverse");
+        reverseButton->setCheckable(true);
+        reverseButton->setCursor(Qt::PointingHandCursor);
+        bindUiText(reverseButton,"text","反转方向");
+        bindUiRefresh(reverseButton,[this]{
+            reverseButton->setStyleSheet(QStringLiteral(
+                "QToolButton#mount_reverse{background:%1;color:%2;border:1px solid %3;"
+                "border-radius:8px;padding:6px 11px;}"
+                "QToolButton#mount_reverse:hover{background:%4;}"
+                "QToolButton#mount_reverse:checked{background:%5;border-color:%6;}")
+                .arg(studioColor(0xfafcfa).name(),studioColor(0x1e3532).name(),
+                     studioColor(0x84aa9c).name(),studioColor(0xe0efe9).name(),
+                     studioColor(0xd6ebe2).name(),studioColor(0x398474).name()));
+        });
+        reverseButton->hide();
+        connect(reverseButton,&QToolButton::toggled,this,[this](bool on){
+            if(reverseDirection)reverseDirection(on);
+        });
         delay.setSingleShot(true);
         connect(&delay,&QTimer::timeout,this,&ObjectViewport::live);
         connect(&poll,&QTimer::timeout,this,[this]{
@@ -258,7 +333,19 @@ public:
         setProperty("clearanceShellReady",false);
         update();
     }
-    void mountIndicator(bool on,V at,V to,V axis){
+    std::function<void(bool)> reverseDirection;
+    void mountReverse(std::optional<V> at,bool reversed){
+        reverseAt=at;
+        const QSignalBlocker block(reverseButton);
+        reverseButton->setChecked(reversed);
+        if(!at)reverseButton->hide();
+        update();
+    }
+    MountGizmo gizmo{this};
+    bool axialSlide=false;
+    void mountIndicator(bool on,V at,V to,V axis,fs::mount::MateHandles handles,ModelingLengthUnit length){
+        axialSlide=handles.allows(2);
+        gizmo.set(on,handles,length);
         aligned=on;anchor=at;target=to;normal=axis;update();
     }
     void checks(bool on){

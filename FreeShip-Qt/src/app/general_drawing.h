@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include "core/general_design.h"
+#include "core/equipment_section.h"
 #include <QPageSize>
 #include <QPainter>
 namespace fs::ga {
@@ -15,8 +15,14 @@ struct Linework {
     bool closed=false;
     double width=2;
     Qt::PenStyle pen=Qt::SolidLine;
+    QString source={}; // arrangement part ID, independent of display numbering
 };
-struct Caption {QPointF point;QString label;double size,width;};
+struct Caption {
+    QPointF point;
+    QString label;
+    double size,width;
+    QString layer="NOTES",source={};
+};
 struct View {
     QString title;
     QVector<Linework> paths;
@@ -30,7 +36,7 @@ struct Sheets {
     QStringList pages;
     double scale=1,minimum=1;
     int viewPages=0,roomPages=0;
-    Sheets(std::shared_ptr<const Design> model,Options o);
+    Sheets(std::shared_ptr<const Design> model,Options o,const DrawingSections& cuts);
     void paint(QPainter& p,int page)const;
     bool pdf(const QString& file)const;
     bool dxf(const QString& file)const;

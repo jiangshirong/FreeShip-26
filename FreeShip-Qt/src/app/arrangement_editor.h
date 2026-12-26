@@ -441,7 +441,6 @@ class ArrangementEditor final:public QObject {
     }
     QStackedWidget* massPages;
     QWidget *deviceTools,*densityRow;
-    QPushButton* mountToggle;
     QTableWidget* position;
     QLabel* deviceFrame=nullptr;
     QVector<fs::ga::Frame> objectFrames;
@@ -529,13 +528,13 @@ class ArrangementEditor final:public QObject {
         if(target!=context&&(event->type()==QEvent::FocusIn||event->type()==QEvent::MouseButtonPress)&&!syncing&&!partId.isEmpty()){
             if(target==clearance->minimumField()){
                 if(owner->isVisible()&&!previewingGap&&selection.size()==1){
-                    mount->hide();mountToggle->setChecked(false);
+                    mount->stop();
                     clearance->clearMark();inspecting=editingSpace=false;previewingGap=true;
                     seeSurroundings();frameScene();
                 }
             }
             else if(!editingSpace){
-                mount->hide();mountToggle->setChecked(false);
+                mount->stop();
                 clearance->clearMark();inspecting=previewingGap=false;editingSpace=true;
                 seeSurroundings();frameScene();
             }
@@ -556,10 +555,10 @@ class ArrangementEditor final:public QObject {
             context->setSnapshot({});preview->setDeviceEnvironment({},QString{},0);
             previousScope=-1;framed.clear();return;
         }
-        const bool detail=!inspecting&&!previewingGap&&!(editable&&(editingSpace||mountToggle->isChecked()));
+        const bool detail=!inspecting&&!previewingGap&&!(editable&&(editingSpace||mount->active()));
         const bool nearby=scope->currentIndex()==1;
         viewportStack->setCurrentWidget(detail?static_cast<QWidget*>(preview):context);
-        snaps->setVisible(!detail&&!solo&&!mountToggle->isChecked());
+        snaps->setVisible(!detail&&!solo&&!mount->active());
         viewportStack->arrange();
         if(!detail)pointPopup->hide();
         expanded->setWindowTitle(selection.size()==1?catalog->rows.value(id).fields["name"].toString():uiText("对象"));
@@ -818,7 +817,7 @@ class ArrangementEditor final:public QObject {
         context->installEventFilter(this);
         connect(scope,&QComboBox::currentIndexChanged,this,[this](int i){
             if(i==0){
-                mount->hide();mountToggle->setChecked(false);resumeEditing();
+                mount->stop();resumeEditing();
             }
             updateScene();
         });
@@ -837,7 +836,7 @@ class ArrangementEditor final:public QObject {
         mode->setParent(viewportStack);mode->setEnabled(true);mode->show();
         preview->onViewSettingsChanged=[this](const QString& key){
             if(key!="selection_mode"||viewportStack->currentWidget()!=context)return;
-            mount->hide();mountToggle->setChecked(false);
+            mount->stop();
             editingSpace=inspecting=previewingGap=false;clearance->clearMark();
             updateScene();preview->setFocus();
         };
@@ -885,7 +884,16 @@ class ArrangementEditor final:public QObject {
         expanded=new QDialog(owner,Qt::Dialog|Qt::FramelessWindowHint);
         expanded->setObjectName("device_preview_large");
         expanded->setWindowIcon(studioIcon("Object"));
-        auto* large=new QVBoxLayout(expanded);large->setContentsMargins(0,0,0,0);
+        auto* large=new QHBoxLayout(expanded);large->setContentsMargins(0,0,0,0);large->setSpacing(0);
+        auto* rail=new QScrollArea;
+        deviceTools=rail;
+        rail->setFrameShape(QFrame::NoFrame);
+        rail->setWidgetResizable(true);
+        rail->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        mount=new EquipmentMountPanel;
+        rail->setFixedWidth(mount->minimumWidth()+rail->verticalScrollBar()->sizeHint().width());
+        rail->setWidget(mount);
+        large->addWidget(rail);
         auto focusCanvas=[this]{
             viewportStack->show();viewportStack->currentWidget()->setFocus();
             if(viewportStack->currentWidget()==preview)showVertex();
@@ -900,6 +908,8 @@ class ArrangementEditor final:public QObject {
         });
         connect(expanded,&QDialog::finished,this,[this,focusCanvas]{
             const QSignalBlocker hold(objects);
+            mount->stop();
+            updateScene();
             viewportStack->expandedIcon(false);
             viewColumn->insertWidget(0,viewportStack,1);focusCanvas();
         });
@@ -1553,7 +1563,7 @@ public:
             });
             connect(field,&QObject::destroyed,this,[this]{if(previewingGap)resumeEditing();});
         };
-        clearance->select=[this](const QString& id){mount->hide();mountToggle->setChecked(false);editingSpace=previewingGap=false;inspecting=true;locating=true;pickDevice(id);locating=false;};
+        clearance->select=[this](const QString& id){mount->stop();editingSpace=previewingGap=false;inspecting=true;locating=true;pickDevice(id);locating=false;};
         clearance->mark=[this](const fs::mount::Probe& probe){
             if(owner->onMountProbe)owner->onMountProbe(probe);
             context->setMountProbe(probe);
@@ -1579,11 +1589,6 @@ public:
         libraryDialog->resize(QSize(820,680).boundedTo(owner->screen()->availableGeometry().size()*0.85));
         createObjectUi(col);
         
-        auto* bottom=new QHBoxLayout;viewColumn->addLayout(bottom);
-        bottom->addStretch();
-        deviceTools=new QWidget;
-        auto* localTools=new QHBoxLayout(deviceTools);localTools->setContentsMargins(0,0,0,0);
-        bottom->addWidget(deviceTools);
         clearance->overlay=[this](auto rows,double gap){context->results(std::move(rows),gap);};
         right=new QWidget;scroll->setWidget(right);
         auto* stack=new QVBoxLayout(right);stack->setContentsMargins(0,0,0,0);
@@ -1633,14 +1638,19 @@ public:
         };
         maker=field("maker",0);model=field("model",1);
         fitRows(metadata,qMax(34,maker->sizeHint().height()+4));
-        mount=new EquipmentMountPanel;
-        mountToggle=button(localTools,"equipment_mount_open","对齐与贴合",[this]{
+        mount->begin=[this]{
             editingSpace=inspecting=previewingGap=false;clearance->clearMark();seeSurroundings();
-            mount->setVisible(mount->isHidden());updateScene();
-        });
-        mountToggle->setCheckable(true);
-        mount->showProbe=[this](const fs::mount::Probe& probe){
-            context->mountIndicator(!probe.preview.isEmpty(),probe.origin,probe.destination,mount->targetNormal());
+            updateScene();
+        };
+        context->gizmo.change=[this](int handle,double delta,bool finish){
+            mount->adjust(handle,delta,finish);
+        };
+        context->reverseDirection=[this](bool on){mount->reverseDirection(on);};
+        mount->showProbe=[this,canvas=QPointer<ObjectViewport>(context)](const fs::mount::Probe& probe){
+            if(!canvas)return;
+            context->mountIndicator(!probe.preview.isEmpty(),probe.origin,probe.destination,mount->targetNormal(),
+                                    mount->handles(),mount->displayUnit());
+            context->mountReverse(probe.id.isEmpty()?std::nullopt:mount->reverseAnchor(),mount->reversed());
             context->setMountProbe(probe);
             if(owner->onMountProbe)owner->onMountProbe(probe);
         };
@@ -1652,7 +1662,6 @@ public:
             fs::arr::validate(a);
             commit(a,partId);
         };
-        detail->addRow(mount);
         auto* serviceGrid=parameterTable("device_service",3,4,true);
         serviceGrid->setHorizontalHeaderLabels({uiText("局部轴"),uiText("负向 (−)"),QString(),uiText("正向 (+)")});
         auto* header=serviceGrid->horizontalHeader();
@@ -2085,7 +2094,6 @@ public:
             syncServiceLinks(p["type"].toString(),space);
             for(int i=0;i<6;++i)distances[i]->setValue(objectUnit.display(space[fs::clearance::sides[i]].toDouble()));
             mount->sync(partId,p,t["mount"].toObject(),snapshot->revision);
-            mountToggle->setChecked(!mount->isHidden());
             objectFrames=fs::ga::frameList(a.value("general").toObject());
             showDeviceCoordinates(a,p);
             refreshStudioDataTable(position);
