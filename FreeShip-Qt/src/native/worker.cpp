@@ -11,6 +11,7 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFontMetrics>
+#include <cstdio>
 #include <stdexcept>
 #include <thread>
 #include <algorithm>
@@ -133,6 +134,13 @@ void trimCache(const QString &active) {
 } // namespace
 int main(int argc, char **argv) {
     // No window, GPU context, or user preferences. Qt supplies portable text metrics.
+#ifdef Q_OS_MACOS
+    // Qt 6.8 can log plugin unloads after the unified logger has been destroyed.
+    // The parent process already collects diagnostics from this worker's stderr.
+    qInstallMessageHandler([](QtMsgType, const QMessageLogContext& context, const QString& message) {
+        std::fprintf(stderr, "%s: %s\n", context.category ? context.category : "qt", qUtf8Printable(message));
+    });
+#endif
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     if (app.arguments().size() < 3 || app.arguments().size() > 5)

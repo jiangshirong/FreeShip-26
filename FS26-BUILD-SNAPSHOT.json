@@ -3195,7 +3195,7 @@
     "FreeShip-Qt/src/native/subdivision_faces.h": "5762744dcfcffd5f2adfd2ed64accf2bb4f05e94e05dc4d21f68f6fc8083406c",
     "FreeShip-Qt/src/native/surface_display.cpp": "6a7d858c0b5ceed709462f0afa3d4f1bee4a02ef1f850edc160bda589083a308",
     "FreeShip-Qt/src/native/surface_display.h": "78baecad7f8d152f617b4c0d1ef2577b130ceb008ddcddfd364a369d2ffd50e5",
-    "FreeShip-Qt/src/native/worker.cpp": "6d8317558875f8955b13fa3ef3c9d3a8cb1d4a34b4a699e47c589fdedeebbde2",
+    "FreeShip-Qt/src/native/worker.cpp": "5397c65d3c3a2e38b7f29906bae549ba36713ad7fde36cbf189e8872f2dca8ef",
     "FreeShip-Qt/src/render/auxiliary_geometry.cpp": "a237bd5c2542d9f4f973c57c5ae8edee0f666046c6c322a3c98196e5fbf869e5",
     "FreeShip-Qt/src/render/auxiliary_geometry.h": "5bb28f71e8a303775bfb71a34923bc767ba614fa118db067a6122eb24b9e4f3a",
     "FreeShip-Qt/src/render/background_geometry.cpp": "8a5b02950e375fedbc3bbaeea4ebe966481e303124d7a380d45610071aea6c22",

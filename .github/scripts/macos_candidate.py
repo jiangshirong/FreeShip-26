@@ -24,7 +24,7 @@ UPDATE_PATCH = ROOT / ".github/patches/fs26-macos-updater.patch"
 UPDATE_CORE_FILES = ("CMakeLists.txt", "src/app/update_controller.cpp", "src/app/document_workspace.cpp")
 QT_VERSION = "6.8.3"
 MIN_MACOS = "15.0"
-MANIFEST_SHA256 = "d8b5dbf03c02d044cef7787fb5342a3189e2931f1fd014bc8a122b46ddd7656b"
+MANIFEST_SHA256 = "6afc6df589d37dedc1923b49c2477371c5aaba7d77a883907fcbc24be81169d6"
 PATCH_SHA256 = "9856946b4d19685c9e54684d80d1034c2ffd4ecec033f0cdca294e0435fca4f0"
 # Only in a CI copy after the original bytes have been checked. Apple Clang
 # rejects copy-list-init of QPicture's explicit default-argument constructor.
@@ -373,13 +373,17 @@ def run_checks(build, contents, sample, evidence, temp):
         # started. An abort/missing platform plugin is not that expected code.
         worker = programs / "FreeShipNativeLinesplan"
         codes = []
-        for trial in range(5):
+        for trial in range(10):
+            debug = trial < 5
+            worker_env = {**env, "QT_DEBUG_PLUGINS": "1"} if debug else env
             name = f"native-worker-{trial}.txt" if trial else "native-worker-startup.txt"
             path = evidence / name
             with path.open("w", encoding="utf-8") as log:
-                result = subprocess.run([worker], env={**env, "QT_DEBUG_PLUGINS": "1"}, cwd=temp,
+                result = subprocess.run([worker], env=worker_env, cwd=temp,
                                         stdout=log, stderr=subprocess.STDOUT, timeout=45)
             codes.append(result.returncode)
+            if not debug:
+                continue
             text = path.read_text(encoding="utf-8", errors="replace")
             require(any(str(contents / "PlugIns/platforms/libqoffscreen.dylib") in line and "loaded library" in line
                         or str(contents / "MacOS/platforms/libqoffscreen.dylib") in line and "loaded library" in line
@@ -404,7 +408,7 @@ def run_checks(build, contents, sample, evidence, temp):
                     continue
             dump(evidence / "worker-faults.json", crashes)
             raise RuntimeError(f"Unexpected native worker exit codes: {codes}")
-        return {"platform": "offscreen", "launches": len(codes)}
+        return {"platform": "offscreen", "normal_launches": 5, "plugin_log_launches": 5, "exit_codes": codes}
 
     def native_model_load():
         out = temp / "rpc-output"

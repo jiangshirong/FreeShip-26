@@ -11,7 +11,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fs26-macos-032-${{ github.ref }}
+  group: fs26-macos-032-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
