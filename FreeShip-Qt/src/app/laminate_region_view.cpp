@@ -46,7 +46,8 @@ Polygon sideOfTriangle(const HullTriangle& triangle,const fs::Layer& layer,const
     return clip(whole,{a.y*sign,b.y*sign,c.y*sign});
 }
 
-QRectF extent(const auto& points){
+template<class Points>
+QRectF extent(const Points& points){
     if(points.empty())return {};
     auto x0=points.front().x(), x1=x0, y0=points.front().y(), y1=y0;
     for(auto p:points){x0=std::min(x0,p.x());x1=std::max(x1,p.x());y0=std::min(y0,p.y());y1=std::max(y1,p.y());}

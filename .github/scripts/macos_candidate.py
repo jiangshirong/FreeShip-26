@@ -24,7 +24,7 @@ UPDATE_PATCH = ROOT / ".github/patches/fs26-macos-updater.patch"
 UPDATE_CORE_FILES = ("CMakeLists.txt", "src/app/update_controller.cpp", "src/app/document_workspace.cpp")
 QT_VERSION = "6.8.3"
 MIN_MACOS = "15.0"
-MANIFEST_SHA256 = "cc67b9e46bc373596b7073efac31fa88230825b9b01ad697aa907bbf8727b52e"
+MANIFEST_SHA256 = "a47ae6709486bd548a56ec51ba17051b4211ce2bd4c3ac21f45349296e25a480"
 PATCH_SHA256 = "9856946b4d19685c9e54684d80d1034c2ffd4ecec033f0cdca294e0435fca4f0"
 # Only in a CI copy after the original bytes have been checked. Apple Clang
 # rejects copy-list-init of QPicture's explicit default-argument constructor.

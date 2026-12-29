@@ -24,6 +24,7 @@
 #include <QPromise>
 #include <QSaveFile>
 #include <QScopedValueRollback>
+#include <QByteArrayView>
 #include <QSignalBlocker>
 #include <QStackedLayout>
 #include <QToolButton>
@@ -42,6 +43,7 @@
 #include <numeric>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -110,9 +112,19 @@ public:
         auto token=next();
         if (!token.empty() && token.front()=='+') token.remove_prefix(1);
         if (token.empty()) return false;
-        const auto end=token.data()+token.size();
-        const auto parsed=std::from_chars(token.data(),end,result);
-        return parsed.ec==std::errc{} && parsed.ptr==end;
+        // The macOS 15 SDK has only the integral overloads of from_chars.
+        // QByteArrayView parses a bounded token in the C locale.
+        if constexpr (std::is_floating_point_v<T>) {
+            const QByteArrayView text(token.data(),qsizetype(token.size()));
+            bool ok=false;
+            if constexpr (std::is_same_v<T,float>) result=text.toFloat(&ok);
+            else result=text.toDouble(&ok);
+            return ok;
+        } else {
+            const auto end=token.data()+token.size();
+            const auto parsed=std::from_chars(token.data(),end,result);
+            return parsed.ec==std::errc{} && parsed.ptr==end;
+        }
     }
 
 private:

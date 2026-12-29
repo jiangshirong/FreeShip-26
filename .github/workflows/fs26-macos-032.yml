@@ -57,9 +57,13 @@ jobs:
       - name: Prepare CI compiler cache
         id: ccache
         run: |
-          if command -v ccache >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache; then
-            echo "launcher=$(command -v ccache)" >> "$GITHUB_OUTPUT"
-          fi
+          cd "$RUNNER_TEMP"
+          archive=ccache-4.14.4-darwin.tar.gz
+          curl -fsSL --max-time 60 --retry 2 -o "$archive" "https://github.com/ccache/ccache/releases/download/v4.14.4/$archive"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" ccache-4.14.4-darwin/ccache
+          ./ccache-4.14.4-darwin/ccache --version
+          echo "launcher=$RUNNER_TEMP/ccache-4.14.4-darwin/ccache" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
         if: steps.ccache.outputs.launcher != ''
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
