@@ -7,6 +7,7 @@ on:
       - .github/scripts/build_foam14.sh
 permissions:
   contents: read
+  actions: read
 jobs:
   solver:
     strategy:
@@ -14,13 +15,23 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-26
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           persist-credentials: false
+      - name: Retrieve completed Intel libraries from the same source revision
+        if: matrix.arch == 'x86_64'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52441028649
+          name: foam14-logs-x86_64
+          path: ${{ runner.temp }}/foam-cache
       - name: Compile serial OpenFOAM and run the cavity tutorial
         run: bash .github/scripts/build_foam14.sh "${{ matrix.arch }}"
       - name: Upload native runtime and corresponding source
