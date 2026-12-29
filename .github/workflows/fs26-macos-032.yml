@@ -24,7 +24,7 @@ jobs:
         include:
           - arch: arm64
             runner: macos-latest
-            solver_run: "52450148727"
+            solver_run: "52450915112"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:

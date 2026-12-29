@@ -1,10 +1,10 @@
 {
   "arm64": {
-    "run_id": 52450148727,
+    "run_id": 52450915112,
     "archive": "https://github.com/macfoam/macfoam/releases/download/v0.14.2/openfoam14-app.zip",
     "archive_sha256": "f97790b786fce23da2004dcbcd39b5a4169b593fe596293a0ca3dd05e4c64a8d",
     "sha256": {
-      "runtime.tar.gz": "28d0eea95d964dcb8d575ddd21154ca92142ab9ba83a519375e158533b6658fe",
+      "runtime.tar.gz": "9271d9d88ff20085bb9bcabdcc1b0362f0c98468cd8a3553afe995ee251915b0",
       "source.tar.gz": "99cc4a28f34045c2775d416b0278a8a81ef3161b4c6d6f5a6fc3a976b2787339"
     }
   }

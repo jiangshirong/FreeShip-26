@@ -18,23 +18,44 @@ TOOLS = ("blockMesh", "snappyHexMesh", "checkMesh", "surfaceCheck",
          "setWaves", "foamRun", "foamPostProcess", "foamToVTK")
 
 
+# Foundation ships two distinct particle frameworks. A default macOS volume
+# folds case, so the newer pair needs unambiguous install names before extraction.
+LIBRARY_NAMES = {
+    "libLagrangian.dylib": "libFS26Lagrangian.dylib",
+    "libLagrangianFunctionObjects.dylib": "libFS26LagrangianFunctionObjects.dylib",
+}
+
+
 def install_runtime(resources, inputs, arch):
     locks = json.loads((ROOT / ".github/scripts/foam14-inputs.json").read_bytes())
     for name, expected in locks[arch]["sha256"].items():
         require(digest(inputs / name) == expected, f"{arch} solver input mismatch: {name}")
     runtime = resources / "OpenFOAM-14"
     runtime.mkdir()
+    library_paths = {}
+    installed_names = set()
     with tarfile.open(inputs / "runtime.tar.gz") as tar:
         # Exclude link-time objects and static libraries.
         for member in tar:
             path = Path(member.name)
+            if path.name.startswith("._"):
+                continue
+            if path.is_relative_to(PLATFORM / "lib") and path.suffix == ".dylib":
+                target = path.with_name(LIBRARY_NAMES.get(path.name, path.name))
+                require(member.isfile() and target.name.casefold() not in installed_names,
+                        f"Invalid or duplicate solver library: {path}")
+                installed_names.add(target.name.casefold())
+                library_paths[path.name] = runtime / target
+                member = member.replace(name=target.as_posix())
             if (path == Path("COPYING") or path.is_relative_to("etc")
                     or path.parent == PLATFORM / "bin" and path.name in TOOLS
                     or path.is_relative_to(PLATFORM / "lib") and path.suffix == ".dylib"):
                 tar.extract(member, runtime, filter="data")
     platform = runtime / PLATFORM
     programs = [platform / "bin" / tool for tool in TOOLS]
-    libraries = sorted((platform / "lib").rglob("*.dylib"))
+    libraries = sorted(library_paths.values())
+    require({"liblagrangian.dylib", "libLagrangian.dylib"} <= library_paths.keys(),
+            "Missing case-distinct OpenFOAM libraries")
     require(all(tool.is_file() and os.access(tool, os.X_OK) for tool in programs), "Missing OpenFOAM tools")
     for library in ("libOpenFOAM", "libincompressibleVoFSolver", "libincompressibleFluidSolver",
                     "libwaves", "libsampling", "libforces", "dummy/libPstream"):
@@ -53,10 +74,9 @@ def install_runtime(resources, inputs, arch):
                 continue
             # The serial build links dummy Pstream and the dummy decomposition
             # providers. Every other non-system import must resolve inside this build.
-            candidates = [platform / "lib" / Path(old).name, platform / "lib/dummy" / Path(old).name]
-            matches = [path for path in candidates if path.is_file()]
-            require(len(matches) == 1, f"Unresolved {old} in {binary}")
-            relative = os.path.relpath(matches[0], binary.parent)
+            dest = library_paths.get(Path(old).name)
+            require(dest and dest.is_file(), f"Unresolved {old} in {binary}")
+            relative = os.path.relpath(dest, binary.parent)
             args.extend(["-change", old, "@loader_path/" + relative])
         if args:
             run("install_name_tool", *args, binary)
