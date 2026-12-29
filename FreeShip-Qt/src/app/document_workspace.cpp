@@ -25,6 +25,10 @@
 #include <QStyle>
 #include <QTabBar>
 #include <QTimer>
+#ifdef Q_OS_MACOS
+#include "core/platform_process.h"
+#include <QProcess>
+#endif
 #include <algorithm>
 
 namespace {
@@ -348,6 +352,9 @@ void DocumentWorkspace::accepted(MainWindow* doc){
     if(!pages_->count()||closing_)QTimer::singleShot(0,this,[this]{if(!pages_->count())close();else if(closing_)closeNext();});
 }
 void DocumentWorkspace::cancelled(){closing_=false;
+#ifdef Q_OS_MACOS
+    setProperty("fs26_macos_update_report",QVariant{});
+#endif
 #ifdef Q_OS_LINUX
     setProperty("fs26_restart_after_close",false);
 #endif
@@ -371,6 +378,17 @@ void DocumentWorkspace::closeEvent(QCloseEvent* event){
         event->accept();
 #ifdef Q_OS_LINUX
         if(persistent_&&property("fs26_restart_after_close").toBool()){qApp->exit(75);return;}
+#endif
+#ifdef Q_OS_MACOS
+        const auto report=property("fs26_macos_update_report").toString();
+        if(persistent_&&!report.isEmpty()){
+            setProperty("fs26_macos_update_report",QVariant{});
+            if(!QProcess::startDetached(fs::platform::siblingExecutable("FreeShipUpdater"),
+                {"--install","--parent",QString::number(QCoreApplication::applicationPid()),"--report",report})){
+                event->ignore();closing_=false;
+                auto* doc=addDocument();doc->startSession();doc->showError(uiText("无法启动更新程序"));return;
+            }
+        }
 #endif
         if(persistent_)qApp->quit();
         return;

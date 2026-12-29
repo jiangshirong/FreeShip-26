@@ -1,4 +1,4 @@
-"""Build-branch tooling for the frozen FreeShip 26 0.1.21 macOS test candidates."""
+"""Build and verify FreeShip 26 macOS candidates from a clean Git checkout."""
 
 import hashlib
 import json
@@ -11,39 +11,24 @@ import sys
 import tempfile
 import urllib.request
 import uuid
-from pathlib import Path, PurePosixPath
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "FreeShip-Qt"
-VERSION = "0.1.21"
+version_line = re.search(r"""(?m)^\$windowsReleaseVersion\s*=\s*['"](\d+\.\d+\.\d+)['"]\s*$""",
+                         (SOURCE / "build.ps1").read_text(encoding="utf-8-sig"))
+if not version_line:
+    raise RuntimeError("Missing FreeShip release version in build.ps1")
+VERSION = version_line[1]
 CHANNEL = json.loads((SOURCE / "tools/updates/channel.json").read_bytes())
 FEED_BASE = CHANNEL["endpoint"].removesuffix("/latest.json") + "/macos"
-UPDATE_PATCH = ROOT / ".github/patches/fs26-macos-updater.patch"
-UPDATE_FILES = ("CMakeLists.txt", "src/app/update_controller.cpp", "src/app/document_workspace.cpp",
-                *(f"src/app/languages/{lang}.json" for lang in ("de", "en", "es", "fr", "ja", "ru", "zh")))
 QT_VERSION = "6.8.3"
 MIN_MACOS = "15.0"
-SOURCE_ZIP_SHA256 = "de34d43f300b274d8f5825a0ce1994ec63cf24c3180b778c4813af4907e80993"
-MANIFEST_SHA256 = "d6ab6b5e9679ec825398f5196bf6a389ea325fa1622693b4fc33179c010cbaa7"
-# Only in a CI copy after the original bytes have been checked. Apple Clang
-# rejects copy-list-init of QPicture's explicit default-argument constructor.
-COMPATIBILITY = (
-    ("FreeShip-Qt/src/render/hull_view.cpp",
-     b"if(!std::isfinite(rasterRatio)||rasterRatio<=0)return {};",
-     b"if(!std::isfinite(rasterRatio)||rasterRatio<=0)return QPicture{};",
-     "Apple Clang: directly construct the same empty QPicture"),
-    ("FreeShip-Qt/src/app/startup_workflow.cpp",
-     b'fs::PointMove{p["point_id"].toInt(),',
-     b'fs::PointMove{static_cast<fs::EntityId>(p["point_id"].toInt()),',
-     "Apple Clang: spell out the existing integer conversion in the startup probe"),
-    ("FreeShip-Tests/qt/fbm_codec_tests.cpp",
-     b'"paths",QJsonArray{QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}}}',
-     b'"paths",QJsonArray{QJsonValue(QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}})}',
-     "Apple Clang: use one JSON value to represent the inner path, not QJsonArray's copy constructor"),
-)
 PROGRAMS = ("FreeShipQt", "FreeShipDocumentService", "FreeShipNativeLinesplan", "FreeShipGeometryExport",
             "FreeShipUpdater")
-LANGUAGES = ("de", "en", "es", "fr", "ja", "ru", "zh")
+LANGUAGES = tuple(json.loads((SOURCE / "src/app/supported_languages.json").read_bytes()))
 MACHO_MAGICS = {bytes.fromhex(x) for x in ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 
 
@@ -69,59 +54,59 @@ def dump(path, data):
 
 
 def verify_source():
-    manifest = ROOT / "FS26-BUILD-SNAPSHOT.json"
-    require(digest(manifest) == MANIFEST_SHA256, "Frozen manifest hash mismatch")
-    record = json.loads(manifest.read_bytes())
-    files = record["sha256"]
-    require(record["version"] == VERSION and len(files) == record["source_entries"] == 3373,
-            "Unexpected snapshot version or inventory")
-    for name, sha in files.items():
-        parts = PurePosixPath(name)
-        p = ROOT.joinpath(*parts.parts)
-        require(not parts.is_absolute() and ".." not in parts.parts and p.is_file() and not p.is_symlink(), name)
-        require(digest(p) == sha, f"Frozen file mismatch: {name}")
-    print(f"Verified {len(files)} frozen source files, manifest {MANIFEST_SHA256}", flush=True)
-    return record
-
-
-def compatibility_overlay(source_root):
-    entries = []
-    for name, old, new, reason in COMPATIBILITY:
-        original = (ROOT / name).read_bytes()
-        require(original.count(old) == 1, f"Compatibility anchor mismatch: {name}")
-        patched = original.replace(old, new, 1)
-        target = source_root / name
-        require(target.read_bytes() == original, f"Staged source mismatch: {name}")
-        target.write_bytes(patched)
-        entries.append({"file": name, "before": hashlib.sha256(original).hexdigest(),
-                        "after": hashlib.sha256(patched).hexdigest(), "reason": reason,
-                        "original": old.decode(), "replacement": new.decode()})
-    return entries
+    """Bind the build to the release tag, exact checkout and source file inventory."""
+    git = ("git", "-C", ROOT)
+    baseline = run(*git, "rev-parse", "--verify", f"refs/tags/v{VERSION}^{{commit}}", capture=True)
+    commit = run(*git, "rev-parse", "HEAD", capture=True)
+    run(*git, "merge-base", "--is-ancestor", baseline, commit)
+    require(commit == os.environ.get("GITHUB_SHA", commit), "Unexpected checkout")
+    ref = os.environ.get("GITHUB_REF")
+    if ref:
+        require(re.fullmatch(rf"refs/heads/build/macos-v{re.escape(VERSION)}-[0-9]{{8}}", ref),
+                "Use the build branch for this release")
+    run(*git, "diff", "--quiet", "HEAD", "--")
+    roots = ("FreeShip-Qt", "FreeShip-Tests")
+    tracked = subprocess.check_output([*git, "ls-tree", "-rz", "--name-only", commit, "--", *roots])
+    expected = set(tracked.decode("utf-8").rstrip("\0").split("\0"))
+    files = {}
+    for name in roots:
+        for path in (ROOT / name).rglob("*"):
+            require(not path.is_symlink(), f"Unexpected symlink: {path}")
+            if path.is_file():
+                files[path.relative_to(ROOT).as_posix()] = digest(path)
+    require(files and set(files) == expected, "Source inventory mismatch")
+    print(f"Verified {len(files)} source files at {commit}", flush=True)
+    return {"version": VERSION, "release_baseline_commit": baseline, "source_commit": commit,
+            "source_entries": len(files), "sha256": dict(sorted(files.items()))}
 
 
 def stage_source():
-    verify_source()
+    record = verify_source()
     temp = Path(os.environ["RUNNER_TEMP"])
     workspace = temp / "fs26-source"
     workspace.mkdir()
     for name in ("FreeShip-Qt", "FreeShip-Tests"):
         shutil.copytree(ROOT / name, workspace / name)
-    entries = compatibility_overlay(workspace)
-    dump(temp / "fs26-compatibility.json", entries)
-    print(json.dumps(entries, indent=2), flush=True)
-    paths = [*(f"FreeShip-Qt/{name}" for name in UPDATE_FILES), "FreeShip-Tests/qt/update_about_tests.cpp"]
-    before = {name: digest(workspace / name) for name in paths}
-    run("git", "apply", "--check", "--whitespace=nowarn", UPDATE_PATCH, cwd=workspace)
-    run("git", "apply", "--whitespace=nowarn", UPDATE_PATCH, cwd=workspace)
-    overlay = [{"file": name, "before": before[name], "after": digest(workspace / name)} for name in paths]
-    require(all(r["before"] != r["after"] for r in overlay), "Incomplete Mac updater patch")
-    for name in ("macos_bundle_location.h", "macos_channel.h.in", "macos_updater.cpp", "macos_updater.cmake"):
-        path = workspace / "FreeShip-Qt/src/updater" / name
-        overlay.append({"file": path.relative_to(workspace).as_posix(), "after": digest(path)})
-    dump(temp / "fs26-macos-update-overlay.json", {"patch_sha256": digest(UPDATE_PATCH), "files": overlay})
+    for name, expected in record["sha256"].items():
+        require(digest(workspace / name) == expected, f"Staged source mismatch: {name}")
+    dump(temp / "FS26-BUILD-SNAPSHOT.json", record)
 
 
-def put_resources(resources, commit, arch):
+def record_build():
+    temp = Path(os.environ["RUNNER_TEMP"])
+    binary = temp / "fs26-build/FreeShipQt"
+    started = int((temp / "fs26-native-build-start").read_text().strip())
+    linked = binary.stat().st_mtime_ns
+    require(started <= linked <= time.time_ns(), "FreeShipQt was not freshly linked in this build")
+    built = datetime.fromtimestamp(linked // 1_000_000 / 1000, timezone.utc)
+    dump(temp / "fs26-native-build.json", {
+        "created_utc": built.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "pre_bundle_sha256": digest(binary),
+        "definition": "linked FreeShipQt binary modification time, before bundle deployment",
+    })
+
+
+def put_resources(resources, commit, arch, record, build_proof):
     bridge = SOURCE / "runtime-data/bridge"
     target = resources / "bridge"
     target.mkdir()
@@ -135,8 +120,7 @@ def put_resources(resources, commit, arch):
     lang_dir.mkdir()
     for lang in LANGUAGES:
         name = f"{lang}.json"
-        patched = Path(os.environ["RUNNER_TEMP"]) / "fs26-source/FreeShip-Qt/src/app/languages"
-        shutil.copyfile(patched / name, lang_dir / name)
+        shutil.copyfile(SOURCE / "src/app/languages" / name, lang_dir / name)
         require(json.loads((lang_dir / name).read_bytes())["id"] == lang, f"Language ID mismatch: {lang}")
     require((target / "Themes/StudioLight/icons/manifest.json").is_file(), "Missing StudioLight assets")
     dump(resources / "build-manifest.json", {
@@ -144,9 +128,10 @@ def put_resources(resources, commit, arch):
         "platform": "macos",
         "architecture": arch,
         "deployment_target": MIN_MACOS,
-        "local_installation_role": "macos-test-candidate",
-        "frozen_source_zip_sha256": SOURCE_ZIP_SHA256,
-        "snapshot_manifest_sha256": MANIFEST_SHA256,
+        "local_installation_role": "macos-distribution-candidate",
+        "created_utc": build_proof["created_utc"],
+        "release_baseline_commit": record["release_baseline_commit"],
+        "snapshot_manifest_sha256": record["manifest_sha256"],
         "source_commit": commit,
         "apple_notarized": False,
         "update_channel_configured": True,
@@ -189,7 +174,7 @@ def create_icon(resources, temp):
     run("iconutil", "-c", "icns", iconset, "-o", resources / "FreeShip26.icns")
 
 
-def init_bundle(app, build, qt, temp, arch, commit):
+def init_bundle(app, build, qt, temp, arch, commit, record, build_proof):
     contents = app / "Contents"
     programs = contents / "MacOS"
     resources = contents / "Resources"
@@ -213,10 +198,11 @@ def init_bundle(app, build, qt, temp, arch, commit):
         }],
     }
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    put_resources(resources, commit, arch)
+    put_resources(resources, commit, arch, record, build_proof)
     create_icon(resources, temp)
     for name in PROGRAMS:
         shutil.copy2(build / name, programs / name)
+    require(digest(programs / "FreeShipQt") == build_proof["pre_bundle_sha256"], "Linked input changed before deployment")
     # The frozen product resolves its own data next to the executables. Keep
     # the actual data in Resources and provide local, bundle-contained aliases.
     for name in ("bridge", "languages", "build-manifest.json"):
@@ -236,6 +222,8 @@ def init_bundle(app, build, qt, temp, arch, commit):
     # Non-app updater helper must also discover the native Qt TLS backend.
     require((contents / "PlugIns/tls/libqsecuretransportbackend.dylib").is_file(), "Missing bundled macOS TLS plugin")
     (programs / "tls").symlink_to("../PlugIns/tls")
+    from macos_foam import install_runtime
+    install_runtime(resources, Path(os.environ["RUNNER_TEMP"]) / "foam-input", arch)
     return contents
 
 
@@ -343,16 +331,44 @@ def run_checks(build, contents, sample, evidence, temp):
     def native_worker_boot():
         # With no workload, this worker returns 3 after QGuiApplication has
         # started. An abort/missing platform plugin is not that expected code.
-        with (evidence / "native-worker-startup.txt").open("w", encoding="utf-8") as log:
-            result = subprocess.run([programs / "FreeShipNativeLinesplan"],
-                                    env={**env, "QT_DEBUG_PLUGINS": "1"}, cwd=temp,
-                                    stdout=log, stderr=subprocess.STDOUT, timeout=45)
-        require(result.returncode == 3, f"Worker failed before entering its command handler: {result.returncode}")
-        text = (evidence / "native-worker-startup.txt").read_text(encoding="utf-8", errors="replace")
-        require(any(str(contents / "PlugIns/platforms/libqoffscreen.dylib") in line and "loaded library" in line
-                    or str(contents / "MacOS/platforms/libqoffscreen.dylib") in line and "loaded library" in line
-                    for line in text.splitlines()), "Worker did not load the packaged offscreen platform plugin")
-        return {"platform": "offscreen"}
+        worker = programs / "FreeShipNativeLinesplan"
+        codes = []
+        for trial in range(10):
+            debug = trial < 5
+            worker_env = {**env, "QT_DEBUG_PLUGINS": "1"} if debug else env
+            name = f"native-worker-{trial}.txt" if trial else "native-worker-startup.txt"
+            path = evidence / name
+            with path.open("w", encoding="utf-8") as log:
+                result = subprocess.run([worker], env=worker_env, cwd=temp,
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=45)
+            codes.append(result.returncode)
+            if not debug:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            require(any(str(contents / "PlugIns/platforms/libqoffscreen.dylib") in line and "loaded library" in line
+                        or str(contents / "MacOS/platforms/libqoffscreen.dylib") in line and "loaded library" in line
+                        for line in text.splitlines()), "Worker did not load the packaged offscreen platform plugin")
+        if any(code != 3 for code in codes):
+            with (evidence / "worker-backtrace.txt").open("w") as log:
+                subprocess.run(["xcrun", "lldb", "--batch", "-o", "run", "-k", "thread backtrace all",
+                                "--", worker], cwd=temp, env={**env, "QT_DEBUG_PLUGINS": "1"},
+                               stdout=log, stderr=subprocess.STDOUT, timeout=80)
+            # Retain the crashing thread and fault reason only, excluding host details.
+            reports = Path.home() / "Library/Logs/DiagnosticReports"
+            crashes = []
+            for crash in reports.glob("FreeShipNativeLinesplan*.ips"):
+                try:
+                    data = json.loads(crash.read_text().split("\n", 1)[1])
+                    frames = data["threads"][data["faultingThread"]]["frames"]
+                    crashes.append({"exception": data.get("exception"), "termination": data.get("termination"),
+                                    "asi": data.get("asi"), "frames": [
+                                        [data["usedImages"][f["imageIndex"]].get("name"), f.get("symbol"),
+                                         f.get("symbolLocation")] for f in frames[:24]]})
+                except (ValueError, KeyError, IndexError):
+                    continue
+            dump(evidence / "worker-faults.json", crashes)
+            raise RuntimeError(f"Unexpected native worker exit codes: {codes}")
+        return {"platform": "offscreen", "normal_launches": 5, "plugin_log_launches": 5, "exit_codes": codes}
 
     def native_model_load():
         out = temp / "rpc-output"
@@ -382,11 +398,55 @@ def run_checks(build, contents, sample, evidence, temp):
                 "Packaged Cocoa startup probe did not reach its event loop")
         return {"frames": len(window["frames"])}
 
+    def viewport_exports():
+        request = temp / "viewport.json"
+        out = evidence / "viewport"
+        dump(request, {"history_file": str(temp / "history.json"), "language": "en",
+                       "commands": [{"kind": "open", "path": str(sample)}, {"kind": "viewport_pdf_check"}]})
+        with (evidence / "viewport.log").open("w") as log:
+            run(programs / "FreeShipQt", "--verify-startup", request, out,
+                env={**env, "QT_QPA_PLATFORM": "cocoa"}, cwd=temp, stdout=log, stderr=subprocess.STDOUT, timeout=140)
+        data = json.loads((out / "report.json").read_bytes())
+        passed = {item["name"] for item in data["cases"] if item["status"] == "pass"}
+        required = {f"viewport-export-visible-{fmt}{suffix}" for fmt in ("PDF", "PNG") for suffix in ("", "-filled")}
+        required.update(f"viewport-pdf-menu-{i}" for i in range(5))
+        required.add("viewport-png-icon-saves-current-view")
+        require(required <= passed, f"Missing viewport export checks: {required - passed}")
+        require(len(data["artifacts"]["viewport_pdfs"]) == 5, "Missing viewport export")
+        for row in data["artifacts"]["viewport_pdfs"]:
+            require(Path(row["pdf"]).read_bytes().startswith(b"%PDF-"), "Invalid viewport PDF")
+        return {"checked": sorted(required)}
+
+    verify("cocoa_viewport_exports", viewport_exports)
     verify("fbm_codec", fbm_codec)
     verify("ui_language", languages)
+
+    def spreadsheets():
+        out = evidence / "spreadsheet"
+        out.mkdir()
+        test_env = {**env, "QT_QPA_PLATFORM": "offscreen"}
+        binary = build / "qt_spreadsheet_transfer_tests"
+        try:
+            run(binary, out, env=test_env, timeout=75)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                retry = out / "debug-retry"
+                retry.mkdir()
+                with (out / "crash-backtrace.txt").open("w", encoding="utf-8") as log:
+                    try:
+                        run("xcrun", "lldb", "--batch", "-k", "thread backtrace all", "-o", "run",
+                            "--", binary, retry, env=test_env, stdout=log, stderr=subprocess.STDOUT, timeout=65)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        log.write(f"Debugger exited: {exc}\n")
+            raise
+        return checked_report(out / "report.json")
+
+    verify("spreadsheet_transfer", spreadsheets)
     verify("packaged_native_worker_boot", native_worker_boot)
     verify("packaged_native_model_load", native_model_load)
     verify("automated_cocoa_window_startup", cocoa_startup)
+    from macos_foam import solve_from_app
+    verify("native_openfoam", lambda: solve_from_app(contents, sample, evidence, temp, env))
     return results
 
 
@@ -396,9 +456,12 @@ def image_instructions(path, arch, commit):
         f"FreeShip 26 {VERSION} — macOS 测试版 / test build\n"
         f"{chip} · {arch} · macOS {MIN_MACOS}+\n\n"
         "打开 DMG，将 FreeShip 26 拖入「应用程序」，再从那里打开。不要直接在磁盘映像里运行。\n"
-        "「关于 → 检查更新」使用独立 macOS 测试通道；有新版时手动下载，确认后重启安装。\n"
+        "已包含 OpenFOAM 14。打开船模，选择「计算 → OpenFOAM」。\n"
+        "「关于 → 检查更新」访问 updates.freeship26.work；有新版可下载，确认后重启安装。\n"
         "仅临时签名，未经 Apple 公证。只在确认来源可信时打开。可复制附带的 FBM 示例测试。\n\n"
         "Open the DMG, drag FreeShip 26 to Applications and launch the installed app.\n"
+        "OpenFOAM 14 is included. Open a model and choose Calculate → OpenFOAM.\n"
+        "The solver source and license are in Contents/Resources/licenses/OpenFOAM-14.\n"
         "About → Check for Updates uses the official update server for this Mac architecture.\n"
         "Downloads and installs require confirmation.\n"
         "Ad hoc signed, not Apple notarized. Only open if you trust the source. Test with a copy of the sample.\n"
@@ -411,8 +474,8 @@ def image_instructions(path, arch, commit):
 def export_image(stage, dmg, folder, arch):
     stage.joinpath("Applications").symlink_to("/Applications", target_is_directory=True)
     chip = "Apple Silicon" if arch == "arm64" else "Intel"
-    run("hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-srcfolder", stage,
-        "-volname", f"FreeShip 26 {VERSION} ({chip})", dmg, timeout=240)
+    run("hdiutil", "create", "-fs", "HFS+", "-format", "ULFO", "-puppetstrings", "-srcfolder", stage,
+        "-volname", f"FreeShip 26 {VERSION} ({chip})", dmg, timeout=900)
     run("hdiutil", "verify", dmg, timeout=180)
     mount = folder / "mounted-image"
     mount.mkdir()
@@ -443,17 +506,22 @@ def package():
     qt = Path(os.environ["FS26_QT"])
     tmp = Path(os.environ["RUNNER_TEMP"])
     build = tmp / "fs26-build"
+    build_proof = json.loads((tmp / "fs26-native-build.json").read_bytes())
     delivery = tmp / "fs26-delivery"
     evidence = delivery / "evidence"
     evidence.mkdir(parents=True)
-    commit = run("git", "-C", ROOT, "rev-parse", "HEAD", capture=True)
+    snapshot = tmp / "FS26-BUILD-SNAPSHOT.json"
+    require(json.loads(snapshot.read_bytes()) == record, "Source changed after staging")
+    shutil.copyfile(snapshot, evidence / snapshot.name)
+    record["manifest_sha256"] = digest(snapshot)
+    commit = record["source_commit"]
     name = f"FreeShip-26-{VERSION}-macos-{arch}"
     with tempfile.TemporaryDirectory(prefix="fs26-mac-", dir=tmp) as td:
         folder = Path(td)
         payload = folder / name
         payload.mkdir()
         app = payload / "FreeShip 26.app"
-        contents = init_bundle(app, build, qt, folder, arch, commit)
+        contents = init_bundle(app, build, qt, folder, arch, commit, record, build_proof)
         binaries = audit_and_sign(app, contents, arch)
         dump(evidence / "macho-inventory.json", binaries)
         sample = payload / "box-loading-conditions.fbm"
@@ -472,18 +540,26 @@ def package():
         require(FEED_BASE.encode("ascii") + b"\0" in updater_bytes
                 and b"raw.githubusercontent.com/jiangshirong/FreeShip-26" not in updater_bytes,
                 "Packaged updater does not use the official HTTPS feed")
+        packaged_manifest = json.loads((exported / "Contents/Resources/build-manifest.json").read_bytes())
+        require(packaged_manifest["created_utc"] == build_proof["created_utc"]
+                and packaged_manifest["release_version"] == VERSION
+                and packaged_manifest["architecture"] == arch, "Final DMG build metadata does not match linked binary")
+        dump(evidence / "packaged-build-manifest.json", packaged_manifest)
+        dump(evidence / "native-build.json", build_proof)
         checksum = digest(bundle_dmg)
         (evidence / "SHA256SUMS.txt").write_text(f"{checksum}  {bundle_dmg.name}\n", encoding="ascii")
         checks = run_checks(build, exported / "Contents", sample_copy, evidence, folder)
         receipts = {"status": "fail", "version": VERSION, "architecture": arch, "deployment_target": MIN_MACOS,
+            "solver_input": json.loads((exported / "Contents/Resources/OpenFOAM-14/build.json").read_bytes()),
             "qt_version": QT_VERSION, "runner_macos": run("sw_vers", "-productVersion", capture=True),
             "runner_os_build": run("sw_vers", "-buildVersion", capture=True),
             "xcode": run("xcodebuild", "-version", capture=True), "git_commit": commit,
             "snapshot_version": record["version"], "frozen_source_files_verified": record["source_entries"],
-            "frozen_zip_sha256": SOURCE_ZIP_SHA256, "frozen_manifest_sha256": MANIFEST_SHA256,
+            "frozen_manifest_sha256": record["manifest_sha256"],
+            "release_baseline_commit": record["release_baseline_commit"],
+            "created_utc": build_proof["created_utc"],
+            "packaged_main_sha256": digest(exported / "Contents/MacOS/FreeShipQt"),
             "package": bundle_dmg.name, "package_bytes": bundle_dmg.stat().st_size, "sha256": checksum,
-            "ci_compatibility_overlay": json.loads((tmp / "fs26-compatibility.json").read_bytes()),
-            "macos_updater_overlay": json.loads((tmp / "fs26-macos-update-overlay.json").read_bytes()),
             "mach_o_files_checked": len(binaries), "ad_hoc_signature_verification": "pass",
             "developer_id_signed": False, "apple_notarized": False,
             "update_channel_url": f"{FEED_BASE}/{arch}/latest.json", "update_channel_configured": True,
@@ -493,30 +569,29 @@ def package():
         }
         report = evidence / "verification.json"
         dump(report, receipts)
-        if all(result["status"] == "pass" for result in checks.values()):
-            failures = {}
-            for key, probe, args in (
-                ("live_update_checks", production_checks, (build, exported, evidence, folder)),
-                ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
-            ):
-                try:
-                    receipts[key] = probe(*args)
-                    print(f"{key}: {json.dumps(receipts[key])}", flush=True)
-                except Exception as error:
-                    import traceback
-                    failures[key] = str(error)
-                    traceback.print_exc()
-                dump(report, receipts)
-            if failures:
-                receipts["failures"] = failures
-            else:
-                receipts["status"] = "pass"
+        failures = {}
+        for key, probe, args in (
+            ("live_update_checks", production_checks, (build, exported, evidence, folder)),
+            ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
+        ):
+            try:
+                receipts[key] = probe(*args)
+                print(f"{key}: {json.dumps(receipts[key])}", flush=True)
+            except Exception as error:
+                import traceback
+                failures[key] = str(error)
+                traceback.print_exc()
             dump(report, receipts)
+        if failures:
+            receipts["failures"] = failures
+        elif all(result["status"] == "pass" for result in checks.values()):
+            receipts["status"] = "pass"
+        dump(report, receipts)
         require(receipts["status"] == "pass", "Package probes did not pass. See uploaded validation evidence.")
         print(f"Verified {bundle_dmg.name}: {checksum}", flush=True)
 
 
 if __name__ == "__main__":
-    actions = {"verify-source": verify_source, "stage-source": stage_source, "package": package}
-    require(len(sys.argv) == 2 and sys.argv[1] in actions, "Use verify-source, stage-source, or package")
+    actions = {"verify-source": verify_source, "stage-source": stage_source, "record-build": record_build, "package": package}
+    require(len(sys.argv) == 2 and sys.argv[1] in actions, "Use verify-source, stage-source, record-build, or package")
     actions[sys.argv[1]]()

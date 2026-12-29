@@ -4,6 +4,10 @@
   "id": "cs",
   "name": "Čeština",
   "messages": {
+    "检查更新": "Zkontrolovat aktualizace",
+    "重新下载": "Stáhnout znovu",
+    "此更新需要更高版本的 macOS。": "Tato aktualizace vyžaduje novější verzi systému macOS.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Před instalací aktualizace zkopírujte FreeShip 26 do složky Aplikace s oprávněním k zápisu.",
     "曲线拟合预览": "Náhled proložení křivkami",
     "选择 TXT 文件后预览曲线": "Vyberte soubor TXT pro náhled jeho křivek",
     "曲线预览": "Náhled křivek",

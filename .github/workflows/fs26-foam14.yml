@@ -1,0 +1,82 @@
+name: FS26 native OpenFOAM 14
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prepare-arm64:
+    if: startsWith(github.ref, 'refs/heads/build/macos-v')
+    name: Inspect macfoam arm64 runtime on Intel
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Validate upstream archive and isolate serial tools
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 3 -o macfoam.zip https://github.com/macfoam/macfoam/releases/download/v0.14.2/openfoam14-app.zip
+          echo 'f97790b786fce23da2004dcbcd39b5a4169b593fe596293a0ca3dd05e4c64a8d  macfoam.zip' | shasum -a 256 -c -
+          ditto -x -k macfoam.zip unpacked
+          app=unpacked/OpenFOAM-14.app
+          codesign --verify --deep --strict "$app"
+          mkdir mount dist
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$PWD/mount" "$app/Contents/Resources/OpenFOAM-14.dmg"
+          trap 'hdiutil detach "$RUNNER_TEMP/mount"' EXIT
+          cmp mount/.vol_id "$app/Contents/Resources/vol_id"
+          revision=827474245687c51af1ed01866845862b7e4b43a0
+          git init --bare -q source.git
+          git -C source.git fetch --depth 1 -q https://github.com/macfoam/OpenFOAM-14.git "$revision"
+          git -C source.git archive --prefix=OpenFOAM-14/ --format=tar.gz "$revision" > dist/source.tar.gz
+          root=mount/OpenFOAM-14
+          platform=platforms/darwin64ClangDPInt32Opt
+          python3 - <<'PY'
+          import subprocess, tarfile
+          from pathlib import Path
+          root = Path("mount/OpenFOAM-14")
+          platform = root / "platforms/darwin64ClangDPInt32Opt"
+          tools = "blockMesh snappyHexMesh surfaceCheck checkMesh setWaves foamRun foamPostProcess foamToVTK"
+          binaries = [platform / "bin" / name for name in tools.split()]
+          lib = platform / "lib"
+          binaries.extend((lib / "dummy").glob("*.dylib"))
+          binaries.extend(p for p in lib.glob("*.dylib") if not (lib / "dummy" / p.name).exists())
+          # Preserve case-distinct libraries from the original case-sensitive volume.
+          with tarfile.open("dist/runtime.tar.gz", "w:gz") as archive, open("dist/arm64-imports.txt", "w") as log:
+              archive.add(root / "etc", "etc")
+              archive.add(root / "COPYING", "COPYING")
+              for path in sorted(binaries):
+                  subprocess.run(["xcrun", "lipo", path, "-verify_arch", "arm64"], check=True)
+                  subprocess.run(["otool", "-L", path], check=True, stdout=log)
+                  archive.add(path, path.relative_to(root).as_posix())
+          PY
+          strings "$root/$platform/lib/libOpenFOAM.dylib" | grep -E '^14-[a-f0-9]+' || true
+          shasum -a 256 dist/*.tar.gz
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: foam14-arm64
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 30
+  build-intel:
+    if: startsWith(github.ref, 'refs/heads/build/macos-v')
+    name: Build serial OpenFOAM on Intel
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Compile and run the cavity tutorial
+        run: bash .github/scripts/build_foam14.sh x86_64
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: foam14-x86_64
+          path: ${{ runner.temp }}/foam-output/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        if: failure()
+        with:
+          name: foam14-logs-x86_64
+          path: ${{ runner.temp }}/foam-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 30

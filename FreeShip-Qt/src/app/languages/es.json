@@ -4,6 +4,10 @@
   "id": "es",
   "name": "Español",
   "messages": {
+    "检查更新": "Buscar actualizaciones",
+    "重新下载": "Volver a descargar",
+    "此更新需要更高版本的 macOS。": "Esta actualización requiere una versión más reciente de macOS.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copia FreeShip 26 en una carpeta Aplicaciones con permisos de escritura antes de actualizar.",
     "增选或取消选择点、边或面": "Añadir o quitar puntos, aristas o caras de la selección",
     "Shift + 左键单击": "Mayús + clic izquierdo",
     "追加框选点或划选边、面": "Añadir puntos con un marco o aristas y caras con un trazo",

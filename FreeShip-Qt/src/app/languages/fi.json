@@ -4,6 +4,10 @@
   "id": "fi",
   "name": "Suomi",
   "messages": {
+    "检查更新": "Tarkista päivitykset",
+    "重新下载": "Lataa uudelleen",
+    "此更新需要更高版本的 macOS。": "Tämä päivitys edellyttää uudempaa macOS-versiota.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopioi FreeShip 26 Ohjelmat-kansioon, johon sinulla on kirjoitusoikeus, ennen päivityksen asentamista.",
     "曲线拟合预览": "Käyräsovituksen esikatselu",
     "选择 TXT 文件后预览曲线": "Valitse TXT-tiedosto nähdäksesi sen käyrät",
     "曲线预览": "Käyrien esikatselu",

@@ -4,6 +4,10 @@
   "id": "en",
   "name": "English",
   "messages": {
+    "检查更新": "Check for Updates",
+    "重新下载": "Download Again",
+    "此更新需要更高版本的 macOS。": "This update requires a newer version of macOS.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Copy FreeShip 26 to a writable Applications folder before installing updates.",
     "OpenFOAM 14 · 下载 120 MiB，安装约 635 MiB": "OpenFOAM 14 · 120 MiB download, about 635 MiB installed",
     "OpenFOAM 14 · 下载 188 MiB，安装约 705 MiB": "OpenFOAM 14 · 188 MiB download, about 705 MiB installed",
     "下载并安装": "Download and install",

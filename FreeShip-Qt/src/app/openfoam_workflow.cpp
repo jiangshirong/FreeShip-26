@@ -293,9 +293,9 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
             }
             throw std::runtime_error("The OpenFOAM case did not open in a standalone tab.");
         };
-        const auto runtimePath = input["runtime"].toString();
+        const auto runtimePath = input["runtime"].toString(runtime->text());
         const auto outputPath = workflowOutput_+"/工况 输出";
-        runtime->setText(runtimePath);
+        if(input.contains("runtime"))runtime->setText(runtimePath);
         outputField->setText(outputPath);
         workspace_->activate(otherDocument);
         const int documentsWithTool=workspaceTabs->count();
@@ -346,6 +346,14 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
         auto* settingsPage=widget<QScrollArea>(dialog,"OpenFoamSettingsScroll");
         QApplication::processEvents();
         auto* stageControl=widget<StudioOptionButtons>(dialog,"OpenFoamSolver");
+        // Cocoa can constrain the initial window to the runner's small screen.
+        // Keep the original layout for inspection, then exercise the wide layout.
+        const auto previousMinimum=workspace_->minimumSize();
+        if (workspace_->width()<1280 || workspace_->height()<820) {
+            snap("workspace-parameters-initial");
+            workspace_->setMinimumSize(previousMinimum.expandedTo(QSize(1280,820)));
+            resizeWorkspace({1280,820});
+        }
         const bool wideScreenshot=snap("workspace-parameters-zh");
         const QPoint numericsBefore=flowModel->mapTo(dialog,QPoint());
         const int scrollBefore=settingsPage->verticalScrollBar()->value();
@@ -376,6 +384,7 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
             QString("controls before=(%1,%2) after=(%3,%4), solver right=%5, scroll=%6/%7")
                 .arg(numericsBefore.x()).arg(numericsBefore.y()).arg(numericsAfter.x()).arg(numericsAfter.y())
                 .arg(stageControl->mapTo(dialog,QPoint()).x()+stageControl->width()).arg(scrollBefore).arg(scrollAfter));
+        workspace_->setMinimumSize(previousMinimum);
         const auto tooltipAt=[](QWidget* target,QPoint position,const QString& expected){
             QHelpEvent hover(QEvent::ToolTip,position,target->mapToGlobal(position));
             QApplication::sendEvent(target,&hover);

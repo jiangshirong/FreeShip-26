@@ -4,6 +4,10 @@
   "id": "nb",
   "name": "Norsk bokmål",
   "messages": {
+    "检查更新": "Se etter oppdateringer",
+    "重新下载": "Last ned på nytt",
+    "此更新需要更高版本的 macOS。": "Denne oppdateringen krever en nyere versjon av macOS.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Kopier FreeShip 26 til en Programmer-mappe med skrivetilgang før du installerer oppdateringen.",
     "曲线拟合预览": "Forhåndsvis kurvetilpasning",
     "选择 TXT 文件后预览曲线": "Velg en TXT-fil for å forhåndsvise kurvene",
     "曲线预览": "Forhåndsvisning av kurver",

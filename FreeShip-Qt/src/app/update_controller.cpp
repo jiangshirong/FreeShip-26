@@ -4,6 +4,9 @@
 #include "studio_ui.h"
 #include "ui_language.h"
 #include "core/platform_process.h"
+#ifdef Q_OS_MACOS
+#include "updater/macos_bundle_location.h"
+#endif
 #include <QAction>
 #include <QApplication>
 #include <QCryptographicHash>
@@ -247,6 +250,17 @@ struct StudioUpdateController::Impl {
 
     QString work()const{return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+"/FreeShip26/UpdateUI";}
     bool canCheck()const{return workflow||QFile::exists(helper);}
+    bool macosManualEntry()const{
+#ifdef Q_OS_MACOS
+        return !workflow&&canCheck();
+#else
+        return false;
+#endif
+    }
+    void syncEntry(QPushButton* button){
+        if(macosManualEntry())button->setText(uiText(hasUpdate()?"更新":"检查更新"));
+        button->setVisible(canCheck()&&(hasUpdate()||macosManualEntry()));
+    }
     bool checkOnly()const{return self->property("update_check_only").toBool();}
     bool hasUpdate()const{return state=="available"||state=="ready"||state=="downloading"||state=="paused"||state=="pausing";}
     QString receiptGroup()const{
@@ -397,7 +411,7 @@ struct StudioUpdateController::Impl {
         if(!checkOnly()){
             if(state=="available")action="下载更新";
             else if(state=="downloading"||state=="pausing")action="暂停";
-            else if(state=="paused")action="继续下载";
+            else if(state=="paused")action=macosManualEntry()?"重新下载":"继续下载";
             else if(state=="ready")action="重启并安装";
         }
         window->action->setText(uiText(action));
@@ -417,7 +431,7 @@ struct StudioUpdateController::Impl {
             }
         }
         entryButtons.removeIf([](const auto& button){return button.isNull();});
-        for(const auto& button:entryButtons)button->setVisible(canCheck()&&hasUpdate());
+        for(const auto& button:entryButtons)syncEntry(button);
         if(!window)return;
         window->title->setText(version);
         window->title->setVisible(!version.isEmpty());
@@ -445,7 +459,7 @@ struct StudioUpdateController::Impl {
             QObject::connect(window,&QDialog::finished,self,[this]{pause();});
         }
         window->show();window->raise();window->activateWindow();
-        if((state.isEmpty()||state=="error"||state=="not_configured")&&!process)run("--check");
+        if((state.isEmpty()||state=="error"||state=="not_configured"||(macosManualEntry()&&state=="current"))&&!process)run("--check");
         else sync();
     }
     void run(const QString& mode){
@@ -504,6 +518,21 @@ struct StudioUpdateController::Impl {
     void install(){
         lastMode="--install";self->setProperty("update_requested_mode",lastMode);
         if(workflow||!owner||checkOnly())return;
+#ifdef Q_OS_MACOS
+        using namespace fs26::macos_update;
+        if(!writableInstall(containingApp(QCoreApplication::applicationDirPath()))){
+            errorSource=QString::fromUtf8(installLocationError);showWindow();return;
+        }
+        auto* workspace=owner->window();
+        if(workspace==owner||!QFileInfo(helper).isExecutable()||!QDir().mkpath(work())){
+            errorSource=QStringLiteral("无法启动更新程序");showWindow();return;
+        }
+        // Start the helper only after the normal workspace quit flow accepts every document.
+        if(window)window->hide();
+        workspace->setProperty("fs26_macos_update_report",work()+"/install-result.json");
+        workspace->close();
+        return;
+#endif
 #ifdef Q_OS_LINUX
         if(flatpak){
             // Use the normal workspace exit sequence (including running
@@ -547,7 +576,7 @@ StudioUpdateController::StudioUpdateController(QWidget* owner,QAction* about,boo
     impl_->helper=fs::platform::siblingExecutable(impl_->flatpak?"FreeShipFlatpakUpdater":"FreeShipUpdater");impl_->sync();
     // The signed report already contains all available locales. Re-render it
     // and the dynamic transfer labels without touching the running updater.
-    bindUiRefresh(this,[this]{if(impl_->window)impl_->sync();});
+    bindUiRefresh(this,[this]{if(impl_->window||impl_->macosManualEntry())impl_->sync();});
 }
 StudioUpdateController::~StudioUpdateController(){
     if(auto* child=impl_->process.data()){
@@ -577,7 +606,7 @@ void StudioUpdateController::attachButton(QPushButton* button){
     button->setIcon(icon);
     new UpdateButtonBadge(button);
     impl_->entryButtons.append(button);
-    button->setVisible(impl_->canCheck()&&impl_->hasUpdate());
+    impl_->syncEntry(button);
     if(impl_->flatpak&&!impl_->workflow&&!impl_->process&&!impl_->hasUpdate())impl_->run("--check");
     connect(button,&QPushButton::clicked,this,[this,button]{
         if(auto* about=qobject_cast<QDialog*>(button->window());about&&about->objectName()=="FreeShipAbout")about->accept();
@@ -653,7 +682,7 @@ void StudioUpdateController::schedule(){
 void installStudioUpdates(QWidget* owner,QAction* about,bool workflow,const std::function<void(std::function<void()>)>& save){
     about->setProperty("studio_update_badge",true);
     auto* controller=new StudioUpdateController(owner,about,workflow,save);
-#if defined(Q_OS_WIN)||defined(Q_OS_LINUX)
+#if defined(Q_OS_WIN)||defined(Q_OS_LINUX)||defined(Q_OS_MACOS)
     controller->schedule();
 #endif
 }

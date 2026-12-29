@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "openfoam_dialog.h"
+#ifdef Q_OS_MACOS
+#include "core/openfoam_runtime.h"
+#else
 #include "openfoam_component.h"
+#endif
 #include <QProgressBar>
 #include "openfoam_choice_table.h"
 #include "calculation_plot.h"
@@ -105,6 +109,10 @@ QString stageCaption(const QString& id) {
 bool runtimeAvailable(const QString& path) { return fs::foam14::available(path); }
 
 QString initialRuntime() {
+#ifdef Q_OS_MACOS
+    const auto bundled=QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../Resources/OpenFOAM-14");
+    return runtimeAvailable(bundled) ? QDir::cleanPath(bundled) : QString{};
+#else
     const QStringList candidates{
         QSettings().value(runSetting).toString(), qEnvironmentVariable("FREESHIP_OPENFOAM"),
         fs::foam14::managedPath(), fs::foam14::parentPath() + '/' + fs::foam14::folder,
@@ -114,6 +122,7 @@ QString initialRuntime() {
     };
     for (const auto& path:candidates) if (runtimeAvailable(path)) return path;
     return {};
+#endif
 }
 
 #if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && defined(Q_PROCESSOR_X86_64))

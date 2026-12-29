@@ -4,6 +4,10 @@
   "id": "et",
   "name": "Eesti",
   "messages": {
+    "检查更新": "Otsi uuendusi",
+    "重新下载": "Laadi uuesti alla",
+    "此更新需要更高版本的 macOS。": "See uuendus vajab macOS-i uuemat versiooni.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Enne uuenduse paigaldamist kopeeri FreeShip 26 kirjutusõigusega Rakenduste kausta.",
     "曲线拟合预览": "Kõverate sobituse eelvaade",
     "选择 TXT 文件后预览曲线": "Kõverate eelvaateks vali TXT-fail",
     "曲线预览": "Kõverate eelvaade",

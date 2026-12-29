@@ -4,6 +4,10 @@
   "id": "id",
   "name": "Bahasa Indonesia",
   "messages": {
+    "检查更新": "Periksa pembaruan",
+    "重新下载": "Unduh ulang",
+    "此更新需要更高版本的 macOS。": "Pembaruan ini memerlukan versi macOS yang lebih baru.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Sebelum memasang pembaruan, salin FreeShip 26 ke folder Aplikasi yang dapat ditulisi.",
     "曲线拟合预览": "Pratinjau pencocokan kurva",
     "选择 TXT 文件后预览曲线": "Pilih berkas TXT untuk melihat pratinjau kurvanya",
     "曲线预览": "Pratinjau kurva",

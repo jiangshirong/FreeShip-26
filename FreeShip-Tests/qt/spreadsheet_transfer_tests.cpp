@@ -291,7 +291,7 @@ int main(int argc,char** argv){
 
     QWidget host;
     QUndoStack undo;
-    const QJsonObject book{{"version",4},{"cases",QJsonArray{QJsonArray{"Departure",QJsonArray{}}}},
+    const QJsonObject book{{"version",4},{"cases",QJsonArray{QJsonValue(QJsonArray{"Departure",QJsonArray{}})}},
         {"shared_items",QJsonArray{fs::loading::solidItem({"Hull",10.,1.,0.,0.})}},{"criteria",QJsonArray{}}};
     std::optional<QJsonObject> saved;
     loadingEditor::Workspace editor(&host,book,undo,std::make_shared<fs::ModelSnapshot>(),{},

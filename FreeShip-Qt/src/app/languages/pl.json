@@ -4,6 +4,10 @@
   "id": "pl",
   "name": "Polski",
   "messages": {
+    "检查更新": "Sprawdź aktualizacje",
+    "重新下载": "Pobierz ponownie",
+    "此更新需要更高版本的 macOS。": "Ta aktualizacja wymaga nowszej wersji systemu macOS.",
+    "请先将 FreeShip 26 复制到可写的「应用程序」目录，再安装更新。": "Przed zainstalowaniem aktualizacji skopiuj FreeShip 26 do folderu Aplikacje z prawem zapisu.",
     "曲线拟合预览": "Podgląd dopasowania krzywych",
     "选择 TXT 文件后预览曲线": "Wybierz plik TXT, aby wyświetlić jego krzywe",
     "曲线预览": "Podgląd krzywych",

@@ -1,46 +1,65 @@
-name: FS26 0.1.21 macOS DMG (official update domain)
+name: FS26 macOS DMG
 on:
-  push:
-    branches: [build/macos-v0.1.21-domain-20261123]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: fs26-macos-021-${{ github.ref }}
+  group: fs26-macos-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
   macos:
-    if: github.ref == 'refs/heads/build/macos-v0.1.21-domain-20261123'
-    name: macOS 15 / ${{ matrix.arch }}
+    if: startsWith(github.ref, 'refs/heads/build/macos-v')
+    name: Native macOS / ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
+            runner: macos-latest
           - arch: x86_64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       FS26_ARCH: ${{ matrix.arch }}
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify native runner and frozen source
         run: |
           test "$(uname -m)" = "$FS26_ARCH"
           sw_vers
           xcodebuild -version
-          python3 .github/scripts/macos_candidate.py verify-source
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
+      - name: Verify release and resolve locked solver input
+        id: inputs
+        run: |
+          python .github/scripts/macos_candidate.py verify-source
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          sys.path.insert(0, ".github/scripts")
+          from macos_candidate import VERSION
+          with open(".github/scripts/foam14-inputs.json") as f:
+              run_id = int(json.load(f)[os.environ["FS26_ARCH"]]["run_id"])
+          print(f"version={VERSION}")
+          print(f"solver_run={run_id}")
+          PY
+      - name: Fetch the pinned serial runtime and source for this CPU
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.inputs.outputs.solver_run }}
+          name: foam14-${{ matrix.arch }}
+          path: ${{ runner.temp }}/foam-input
       - name: Install Qt 6.8.3
         run: |
           python -m venv "$RUNNER_TEMP/aqt"
@@ -54,16 +73,21 @@ jobs:
       - name: Prepare CI compiler cache
         id: ccache
         run: |
-          if command -v ccache >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache; then
-            echo "launcher=$(command -v ccache)" >> "$GITHUB_OUTPUT"
-          fi
+          cd "$RUNNER_TEMP"
+          archive=ccache-4.14.4-darwin.tar.gz
+          curl -fsSL --max-time 60 --retry 2 -o "$archive" "https://github.com/ccache/ccache/releases/download/v4.14.4/$archive"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" ccache-4.14.4-darwin/ccache
+          ./ccache-4.14.4-darwin/ccache --version
+          echo "launcher=$RUNNER_TEMP/ccache-4.14.4-darwin/ccache" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
         if: steps.ccache.outputs.launcher != ''
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
-          path: ~/.cache/fs26-macos-021-ccache
-          key: fs26-macos-021-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
-          restore-keys: fs26-macos-021-${{ matrix.arch }}-
+          path: ~/.cache/fs26-macos-ccache
+          key: fs26-macos-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
+          restore-keys: |
+            fs26-macos-${{ matrix.arch }}-
       - name: Compile FS26 and test programs
         id: compile
         env:
@@ -71,7 +95,7 @@ jobs:
           CCACHE_COMPILERCHECK: content
           CCACHE_MAXSIZE: 400M
         run: |
-          export CCACHE_DIR="$HOME/.cache/fs26-macos-021-ccache"
+          export CCACHE_DIR="$HOME/.cache/fs26-macos-ccache"
           export CCACHE_BASEDIR="$RUNNER_TEMP"
           python .github/scripts/macos_candidate.py stage-source
           cmake -S "$RUNNER_TEMP/fs26-source/FreeShip-Qt" -B "$RUNNER_TEMP/fs26-build" -G Ninja \
@@ -79,16 +103,19 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES="$FS26_ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_MACOSX_BUNDLE=OFF -DFS26_FLATPAK=OFF -DFS26_MACOS_UPDATE_TESTS=ON \
             -DCMAKE_CXX_COMPILER_LAUNCHER="$FS26_CXX_LAUNCHER"
+          python -c 'import time; print(time.time_ns())' > "$RUNNER_TEMP/fs26-native-build-start"
           cmake --build "$RUNNER_TEMP/fs26-build" --parallel 3 --target \
             FreeShipQt FreeShipDocumentService FreeShipNativeLinesplan FreeShipGeometryExport \
-            FreeShipUpdaterTest qt_document_codec_tests qt_ui_language_tests qt_update_about_tests -- -k 0
+            FreeShipUpdaterTest qt_document_codec_tests qt_ui_language_tests qt_update_about_tests \
+            qt_spreadsheet_transfer_tests -- -k 0
+          python .github/scripts/macos_candidate.py record-build
       - name: Save compiler objects for build retries
         if: always() && steps.compile.outcome != 'skipped' && steps.ccache.outputs.launcher != ''
         continue-on-error: true
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
-          path: ~/.cache/fs26-macos-021-ccache
-          key: fs26-macos-021-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ~/.cache/fs26-macos-ccache
+          key: fs26-macos-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
       - name: Create DMG and verify the shipped update flow
         id: candidate
         run: python .github/scripts/macos_candidate.py package
@@ -96,7 +123,7 @@ jobs:
         id: dmg
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          path: ${{ runner.temp }}/fs26-delivery/FreeShip-26-0.1.21-macos-${{ matrix.arch }}.dmg
+          path: ${{ runner.temp }}/fs26-delivery/FreeShip-26-${{ steps.inputs.outputs.version }}-macos-${{ matrix.arch }}.dmg
           archive: false
           if-no-files-found: error
           retention-days: 30
@@ -104,7 +131,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: fs26-0.1.21-macos-${{ matrix.arch }}-dmg-verification
+          name: fs26-${{ steps.inputs.outputs.version }}-macos-${{ matrix.arch }}-dmg-verification
           path: ${{ runner.temp }}/fs26-delivery/evidence/
           if-no-files-found: ignore
           retention-days: 30

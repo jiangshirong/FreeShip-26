@@ -754,7 +754,7 @@ void MainWindow::startupStep(const QString& completedOperation,const QString& er
                         QVector<fs::PointMove> moves;
                         for(auto v:command["reference_moves"].toArray()){
                             auto p=v.toObject();auto a=p["position"].toArray();
-                            moves.append(fs::PointMove{p["point_id"].toInt(),{a[0].toDouble(),a[1].toDouble(),a[2].toDouble()}});
+                            moves.append(fs::PointMove{static_cast<fs::EntityId>(p["point_id"].toInt()),{a[0].toDouble(),a[1].toDouble(),a[2].toDouble()}});
                         }
                         if(!session.movePoints(moves))throw std::runtime_error("Reference tab edit rejected");
                         waitIdle();if(!session.modified())throw std::runtime_error("Expected unsaved tab");

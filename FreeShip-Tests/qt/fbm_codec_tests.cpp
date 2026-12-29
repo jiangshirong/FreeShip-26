@@ -306,7 +306,7 @@ int main(int argc, char **argv) {
         }
         ensure(!editAttributes(renamed.document,bindings,request).changed,"Repeated rename creates history");
         request=QJsonObject{{"method","modeling"},{"operation","add_markers"},
-            {"paths",QJsonArray{QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}}}}};
+            {"paths",QJsonArray{QJsonValue(QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}})}}};
         const auto added=editAttributes(source,bindings,request).document;
         const auto oldMarkers=source.blockBytes("markers"),markers=added.blockBytes("markers");
         ensure(qFromLittleEndian<qint32>(markers.constData())==2,"New marker count mismatch");

@@ -7,6 +7,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QDialog>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QHBoxLayout>
@@ -122,9 +123,72 @@ int verifyLiveDownload(QApplication& app,const QString& out,bool reopen){
     return pass?0:1;
 }
 
+#ifdef Q_OS_MACOS
+static int verifyMacosCheck(const QString& out){
+    QFile source(QCoreApplication::applicationDirPath()+"/build-manifest.json");
+    if(!source.open(QIODevice::ReadOnly))return 2;
+    const auto meta=QJsonDocument::fromJson(source.readAll()).object();
+    const auto built=QDateTime::fromString(meta["created_utc"].toString(),Qt::ISODateWithMs);
+    const auto expectedDate=built.toLocalTime().toString("yyyy-MM-dd  HH:mm:ss");
+    const auto expectedVersion=meta["release_version"].toString();
+    QWidget owner;owner.resize(1040,600);owner.show();
+    QAction about(&owner);
+    StudioUpdateController controller(&owner,&about,false,[](std::function<void()>){ });
+    bool visible=false,dateOk=false,versionOk=false;
+    QString displayDate;
+    QTimer::singleShot(0,&owner,[&]{
+        auto* dialog=owner.findChild<QDialog*>("FreeShipAbout");
+        if(!dialog)return;
+        if(auto* version=dialog->findChild<QPushButton*>("AboutVersionToggle")){
+            QTimer::singleShot(0,dialog,[&]{
+                auto* info=dialog->findChild<QDialog*>("AboutInformationWindow");
+                if(!info)return;
+                if(auto* grid=info->findChild<QTableWidget*>("InformationGrid")){
+                    for(int row=0;row<grid->rowCount();++row){
+                        const auto* key=grid->item(row,0);const auto* value=grid->item(row,1);
+                        if(!key||!value)continue;
+                        if(key->text()==uiText("构建日期")){
+                            displayDate=value->text();
+                            dateOk=built.isValid()&&displayDate==expectedDate;
+                        }
+                        if(key->text()==uiText("程序版本"))versionOk=!expectedVersion.isEmpty()&&value->text()==expectedVersion;
+                    }
+                }
+                info->grab().save(out+"/version-information.png");
+                info->accept();
+            });
+            QTimer::singleShot(1500,dialog,[dialog]{
+                if(auto* info=dialog->findChild<QDialog*>("AboutInformationWindow"))info->reject();
+            });
+            version->click();
+        }
+        auto* button=dialog->findChild<QPushButton*>("AboutUpdateLatest");
+        visible=button&&button->isVisible()&&button->text()==uiText("检查更新");
+        if(visible)button->click();else dialog->reject();
+    });
+    QTimer::singleShot(2500,&owner,[&]{if(auto* dialog=owner.findChild<QDialog*>("FreeShipAbout"))dialog->reject();});
+    showFreeShipAbout(&owner);
+    QElapsedTimer wait;wait.start();
+    while(visible&&(controller.state().isEmpty()||controller.lastRequestedMode().isEmpty())&&wait.elapsed()<12000)
+        QCoreApplication::processEvents(QEventLoop::AllEvents,25);
+    const auto state=controller.state();
+    const bool pass=dateOk&&versionOk&&visible&&controller.lastRequestedMode()=="--check"&&
+        (state=="current"||state=="available")&&owner.findChild<QDialog*>("FreeShipUpdate")!=nullptr;
+    QFile report(out+"/report.json");
+    if(!report.open(QIODevice::WriteOnly))return 2;
+    report.write(QJsonDocument(QJsonObject{{"status",pass?"pass":"fail"},{"entry_visible",visible},
+        {"requested_mode",controller.lastRequestedMode()},{"state",state},{"version_matches",versionOk},
+        {"build_date_matches",dateOk},{"displayed_local_build_date",displayDate}}).toJson());
+    return pass?0:1;
+}
+#endif
+
 int main(int argc,char** argv){
     QApplication app(argc,argv);app.setProperty("studio_motion_enabled",false);applyStudioTheme();
     const QString out=QString::fromLocal8Bit(argv[argc-1]);QDir().mkpath(out);QJsonArray cases;
+#ifdef Q_OS_MACOS
+    if(app.arguments().contains("--live-macos-check"))return verifyMacosCheck(out);
+#endif
     if(app.arguments().contains("--live-download")||app.arguments().contains("--live-reopen"))
         return verifyLiveDownload(app,out,app.arguments().contains("--live-reopen"));
     if(app.arguments().contains("--english")&&!setUiLanguage("en").isEmpty())return 3;

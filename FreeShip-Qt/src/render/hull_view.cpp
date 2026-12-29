@@ -4624,7 +4624,7 @@ QImage HullView::softwareImage(qreal dpr)const{
 }
 QPicture HullView::printPicture(qreal rasterRatio)const{
     const_cast<HullView*>(this)->finishInteractionCamera();
-    if(!std::isfinite(rasterRatio)||rasterRatio<=0)return {};
+    if(!std::isfinite(rasterRatio)||rasterRatio<=0)return QPicture{};
     // Bound only raster layers, never the vector line/text resolution.
     const qreal ratio=std::min({rasterRatio,16384./qMax(1,width()),16384./qMax(1,height()),
         std::sqrt(16e6/(qreal(qMax(1,width()))*qMax(1,height())))});

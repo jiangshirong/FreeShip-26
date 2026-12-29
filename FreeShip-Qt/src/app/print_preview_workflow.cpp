@@ -9,11 +9,17 @@
 #include <QFileInfo>
 #include <QEventLoop>
 #include <QMenu>
+#include <QScopeGuard>
 #include <QTimer>
 
 void MainWindow::auditViewportPdf(){
     if(!startupProbe_||session_.busy()||!session_.ready()){finishWorkflow("View export needs a private idle document");return;}
     const bool oldWorkflow=workflow_;workflow_=true;
+    const bool hideIcons=QCoreApplication::testAttribute(Qt::AA_DontShowIconsInMenus);
+    const auto restoreIcons=qScopeGuard([hideIcons]{
+        QCoreApplication::setAttribute(Qt::AA_DontShowIconsInMenus,hideIcons);
+    });
+    QCoreApplication::setAttribute(Qt::AA_DontShowIconsInMenus);
     const auto model=session_.model();const bool modified=session_.modified(),undo=session_.canUndo();
     QJsonArray rows;
     for(int sample=0;sample<5;++sample){
@@ -39,11 +45,31 @@ void MainWindow::auditViewportPdf(){
                 entry->property("studio_opens_dialog").toBool()&&entry->property("studio_menu_icon_only").toBool()&&
                 !entry->text().isEmpty();
             if(!ready){if(menu)menu->close();return false;}
-            if(sample==0&&!image&&!pan&&!cancel){
+            if((sample==0||filled)&&!image&&!pan&&!cancel){
                 QEventLoop settle;QTimer::singleShot(180,&settle,&QEventLoop::quit);settle.exec();
-                const auto screenshot=workflowOutput_+"/view-export-icons.png";
-                workflowCase("viewport-export-icons-picture",menu->grab().save(screenshot));
-                workflowArtifacts_["viewport_export_icons_picture"]=screenshot;
+                const auto suffix=filled?QStringLiteral("-filled"):QString{};
+                const auto screenshot=workflowOutput_+"/view-export-icons"+suffix+".png";
+                workflowCase("viewport-export-icons-picture"+suffix,menu->grab().save(screenshot));
+                if(!filled)workflowArtifacts_["viewport_export_icons_picture"]=screenshot;
+                for(auto* action:menu->actions()){
+                    const auto operation=action->property("view_operation").toString();
+                    if(operation!="export_pdf"&&operation!="save_image")continue;
+                    const auto format=operation=="export_pdf"?QStringLiteral("PDF"):QStringLiteral("PNG");
+                    // Inspect the centre of the painted row, excluding the trailing dialog dots.
+                    const auto row=menu->actionGeometry(action);
+                    QRect centre(0,0,40,20);
+                    centre.moveCenter(row.center());
+                    const auto pixels=menu->grab(centre).toImage();
+                    int darkest=255,lightest=0;
+                    for(int y=0;y<pixels.height();++y)for(int x=0;x<pixels.width();++x){
+                        const int value=qGray(pixels.pixel(x,y));
+                        darkest=qMin(darkest,value);
+                        lightest=qMax(lightest,value);
+                    }
+                    workflowCase("viewport-export-visible-"+format+suffix,
+                        action->isIconVisibleInMenu()&&action->icon().name()=="studio-format:"+format&&
+                        row.contains(centre)&&lightest-darkest>40);
+                }
             }
             bool handled=false;
             QTimer picker;picker.setInterval(10);
