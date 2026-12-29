@@ -262,6 +262,8 @@ def init_bundle(app, build, qt, temp, arch, commit, record, build_proof):
     # Non-app updater helper must also discover the native Qt TLS backend.
     require((contents / "PlugIns/tls/libqsecuretransportbackend.dylib").is_file(), "Missing bundled macOS TLS plugin")
     (programs / "tls").symlink_to("../PlugIns/tls")
+    from macos_foam import install_runtime
+    install_runtime(resources, Path(os.environ["RUNNER_TEMP"]) / "foam-input", arch)
     return contents
 
 
@@ -455,6 +457,8 @@ def run_checks(build, contents, sample, evidence, temp):
     verify("packaged_native_worker_boot", native_worker_boot)
     verify("packaged_native_model_load", native_model_load)
     verify("automated_cocoa_window_startup", cocoa_startup)
+    from macos_foam import solve_from_app
+    verify("native_openfoam", lambda: solve_from_app(contents, sample, evidence, temp, env))
     return results
 
 
@@ -464,9 +468,12 @@ def image_instructions(path, arch, commit):
         f"FreeShip 26 {VERSION} — macOS 测试版 / test build\n"
         f"{chip} · {arch} · macOS {MIN_MACOS}+\n\n"
         "打开 DMG，将 FreeShip 26 拖入「应用程序」，再从那里打开。不要直接在磁盘映像里运行。\n"
+        "已包含 OpenFOAM 14。打开船模，选择「计算 → OpenFOAM」。\n"
         "「关于 → 检查更新」访问 updates.freeship26.work；有新版可下载，确认后重启安装。\n"
         "仅临时签名，未经 Apple 公证。只在确认来源可信时打开。可复制附带的 FBM 示例测试。\n\n"
         "Open the DMG, drag FreeShip 26 to Applications and launch the installed app.\n"
+        "OpenFOAM 14 is included. Open a model and choose Calculate → OpenFOAM.\n"
+        "The solver source and license are in Contents/Resources/licenses/OpenFOAM-14.\n"
         "About → Check for Updates uses the official update server for this Mac architecture.\n"
         "Downloads and installs require confirmation.\n"
         "Ad hoc signed, not Apple notarized. Only open if you trust the source. Test with a copy of the sample.\n"
@@ -551,6 +558,7 @@ def package():
         (evidence / "SHA256SUMS.txt").write_text(f"{checksum}  {bundle_dmg.name}\n", encoding="ascii")
         checks = run_checks(build, exported / "Contents", sample_copy, evidence, folder)
         receipts = {"status": "fail", "version": VERSION, "architecture": arch, "deployment_target": MIN_MACOS,
+            "solver_input": json.loads((exported / "Contents/Resources/OpenFOAM-14/build.json").read_bytes()),
             "qt_version": QT_VERSION, "runner_macos": run("sw_vers", "-productVersion", capture=True),
             "runner_os_build": run("sw_vers", "-buildVersion", capture=True),
             "xcode": run("xcodebuild", "-version", capture=True), "git_commit": commit,

@@ -17,17 +17,16 @@ concurrency:
 jobs:
   macos:
     if: github.ref == 'refs/heads/build/macos-v0.1.32-20261228'
-    name: macOS 15 / ${{ matrix.arch }}
+    name: Native macOS / ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
+            runner: macos-latest
+            solver_run: "52450148727"
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       FS26_ARCH: ${{ matrix.arch }}
       MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -101,11 +100,17 @@ jobs:
         with:
           path: ~/.cache/fs26-macos-032-ccache
           key: fs26-macos-032-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_attempt }}
+      - name: Fetch the pinned serial runtime and source for this CPU
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.solver_run }}
+          name: foam14-${{ matrix.arch }}
+          path: ${{ runner.temp }}/foam-input
       - name: Create DMG and verify the shipped update flow
         id: candidate
         run: python .github/scripts/macos_candidate.py package
       - name: Upload downloadable macOS DMG
-        if: false
         id: dmg
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
