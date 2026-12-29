@@ -510,8 +510,8 @@ def image_instructions(path, arch, commit):
 def export_image(stage, dmg, folder, arch):
     stage.joinpath("Applications").symlink_to("/Applications", target_is_directory=True)
     chip = "Apple Silicon" if arch == "arm64" else "Intel"
-    run("hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-srcfolder", stage,
-        "-volname", f"FreeShip 26 {VERSION} ({chip})", dmg, timeout=240)
+    run("hdiutil", "create", "-fs", "HFS+", "-format", "ULFO", "-puppetstrings", "-srcfolder", stage,
+        "-volname", f"FreeShip 26 {VERSION} ({chip})", dmg, timeout=900)
     run("hdiutil", "verify", dmg, timeout=180)
     mount = folder / "mounted-image"
     mount.mkdir()
