@@ -371,16 +371,40 @@ def run_checks(build, contents, sample, evidence, temp):
     def native_worker_boot():
         # With no workload, this worker returns 3 after QGuiApplication has
         # started. An abort/missing platform plugin is not that expected code.
-        with (evidence / "native-worker-startup.txt").open("w", encoding="utf-8") as log:
-            result = subprocess.run([programs / "FreeShipNativeLinesplan"],
-                                    env={**env, "QT_DEBUG_PLUGINS": "1"}, cwd=temp,
-                                    stdout=log, stderr=subprocess.STDOUT, timeout=45)
-        require(result.returncode == 3, f"Worker failed before entering its command handler: {result.returncode}")
-        text = (evidence / "native-worker-startup.txt").read_text(encoding="utf-8", errors="replace")
-        require(any(str(contents / "PlugIns/platforms/libqoffscreen.dylib") in line and "loaded library" in line
-                    or str(contents / "MacOS/platforms/libqoffscreen.dylib") in line and "loaded library" in line
-                    for line in text.splitlines()), "Worker did not load the packaged offscreen platform plugin")
-        return {"platform": "offscreen"}
+        worker = programs / "FreeShipNativeLinesplan"
+        codes = []
+        for trial in range(5):
+            name = f"native-worker-{trial}.txt" if trial else "native-worker-startup.txt"
+            path = evidence / name
+            with path.open("w", encoding="utf-8") as log:
+                result = subprocess.run([worker], env={**env, "QT_DEBUG_PLUGINS": "1"}, cwd=temp,
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=45)
+            codes.append(result.returncode)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            require(any(str(contents / "PlugIns/platforms/libqoffscreen.dylib") in line and "loaded library" in line
+                        or str(contents / "MacOS/platforms/libqoffscreen.dylib") in line and "loaded library" in line
+                        for line in text.splitlines()), "Worker did not load the packaged offscreen platform plugin")
+        if any(code != 3 for code in codes):
+            with (evidence / "worker-backtrace.txt").open("w") as log:
+                subprocess.run(["xcrun", "lldb", "--batch", "-o", "run", "-k", "thread backtrace all",
+                                "--", worker], cwd=temp, env={**env, "QT_DEBUG_PLUGINS": "1"},
+                               stdout=log, stderr=subprocess.STDOUT, timeout=80)
+            # Retain the crashing thread and fault reason only, excluding host details.
+            reports = Path.home() / "Library/Logs/DiagnosticReports"
+            crashes = []
+            for crash in reports.glob("FreeShipNativeLinesplan*.ips"):
+                try:
+                    data = json.loads(crash.read_text().split("\n", 1)[1])
+                    frames = data["threads"][data["faultingThread"]]["frames"]
+                    crashes.append({"exception": data.get("exception"), "termination": data.get("termination"),
+                                    "asi": data.get("asi"), "frames": [
+                                        [data["usedImages"][f["imageIndex"]].get("name"), f.get("symbol"),
+                                         f.get("symbolLocation")] for f in frames[:24]]})
+                except (ValueError, KeyError, IndexError):
+                    continue
+            dump(evidence / "worker-faults.json", crashes)
+            raise RuntimeError(f"Unexpected native worker exit codes: {codes}")
+        return {"platform": "offscreen", "launches": len(codes)}
 
     def native_model_load():
         out = temp / "rpc-output"
