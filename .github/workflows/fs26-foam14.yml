@@ -32,22 +32,26 @@ jobs:
           git -C source.git archive --prefix=OpenFOAM-14/ --format=tar.gz "$revision" > dist/source.tar.gz
           root=mount/OpenFOAM-14
           platform=platforms/darwin64ClangDPInt32Opt
-          mkdir -p "stage/$platform/bin" "stage/$platform/lib"
-          cp -R "$root/etc" "$root/COPYING" stage/
-          cp -R "$root/$platform/lib/dummy" "stage/$platform/lib/"
-          for file in "$root/$platform/lib/"*.dylib; do
-            # Do not bundle the MPI or external Scotch variants for serial execution.
-            test -f "stage/$platform/lib/dummy/${file##*/}" || cp "$file" "stage/$platform/lib/"
-          done
-          for tool in blockMesh snappyHexMesh surfaceCheck checkMesh setWaves foamRun foamPostProcess foamToVTK; do
-            cp "$root/$platform/bin/$tool" "stage/$platform/bin/"
-          done
-          for file in "stage/$platform/bin/"* "stage/$platform/lib/"*.dylib "stage/$platform/lib/dummy/"*.dylib; do
-            xcrun lipo "$file" -verify_arch arm64
-            otool -L "$file" >> dist/arm64-imports.txt
-          done
-          strings "stage/$platform/lib/libOpenFOAM.dylib" | grep -E '^14-[a-f0-9]+' || true
-          tar -czf dist/runtime.tar.gz -C stage etc COPYING "$platform/bin" "$platform/lib"
+          python3 - <<'PY'
+          import subprocess, tarfile
+          from pathlib import Path
+          root = Path("mount/OpenFOAM-14")
+          platform = root / "platforms/darwin64ClangDPInt32Opt"
+          tools = "blockMesh snappyHexMesh surfaceCheck checkMesh setWaves foamRun foamPostProcess foamToVTK"
+          binaries = [platform / "bin" / name for name in tools.split()]
+          lib = platform / "lib"
+          binaries.extend((lib / "dummy").glob("*.dylib"))
+          binaries.extend(p for p in lib.glob("*.dylib") if not (lib / "dummy" / p.name).exists())
+          # Preserve case-distinct libraries from the original case-sensitive volume.
+          with tarfile.open("dist/runtime.tar.gz", "w:gz") as archive, open("dist/arm64-imports.txt", "w") as log:
+              archive.add(root / "etc", "etc")
+              archive.add(root / "COPYING", "COPYING")
+              for path in sorted(binaries):
+                  subprocess.run(["xcrun", "lipo", path, "-verify_arch", "arm64"], check=True)
+                  subprocess.run(["otool", "-L", path], check=True, stdout=log)
+                  archive.add(path, path.relative_to(root).as_posix())
+          PY
+          strings "$root/$platform/lib/libOpenFOAM.dylib" | grep -E '^14-[a-f0-9]+' || true
           shasum -a 256 dist/*.tar.gz
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
