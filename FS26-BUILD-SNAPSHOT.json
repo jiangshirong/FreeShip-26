@@ -5,7 +5,7 @@
   "sha256": {
     "FreeShip-Qt/.github/PULL_REQUEST_TEMPLATE.md": "5ebae774360359224e746dc179dc71a274afdbe15758d985eb76ab1a8fda0e14",
     "FreeShip-Qt/.gitignore": "80a5fb2c9e38cff3e81dcb2cb3a06f88a58149ae64002b6c73e4fcbd3b4359f2",
-    "FreeShip-Qt/CMakeLists.txt": "d6a7158c1e69a1d5f6c5f190c00b9014b022730d80db2771d0e2a4b11da0f5cb",
+    "FreeShip-Qt/CMakeLists.txt": "b880acdef0a93ca5ed9657594edaec5e64ab07b697c9c6584c65c40b310456ee",
     "FreeShip-Qt/CONTRIBUTING.md": "20eb532d5facc88744c779e155cc6c874ed4d15a9800a1e0f4969ae325caf43e",
     "FreeShip-Qt/COPYING": "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
     "FreeShip-Qt/NOTICE.md": "82ba94b3051d2825bf085c2c52797a27e3c83303b51edd9e550af761812615e8",
@@ -2860,7 +2860,7 @@
     "FreeShip-Qt/src/app/openfoam_results.cpp": "d2a87932a0d1ac304394a5b5308cf9b4352610a0d5d8b8149c5614f803ad3a6b",
     "FreeShip-Qt/src/app/openfoam_view.cpp": "fb6c335605fa45eab06472cd5779dbd172b37dfa50e20cd9fbb744f0c808ad76",
     "FreeShip-Qt/src/app/openfoam_view.h": "8a42787a9183d66507b46141f748fb11ddbd9a5d076131f2f839b17281c0f627",
-    "FreeShip-Qt/src/app/openfoam_workflow.cpp": "8dfc33cc5c7dfd648754edd5fbefd04cbc5d5a4d949e2921e9641e817b466fd9",
+    "FreeShip-Qt/src/app/openfoam_workflow.cpp": "9c83dd961c7456bb90f4ea54c47e96f54276542b6a818370906fcbe21acce451",
     "FreeShip-Qt/src/app/overlay_workflow.cpp": "93738b052af2ea1cc6a8b9e67de64a21811a2b967d075348293543f3cf705943",
     "FreeShip-Qt/src/app/paper_model_pdf.cpp": "2e5c0cc15a1fbddac47e80c3feb71d7863c1886db733727882fd0bfb2e96c302",
     "FreeShip-Qt/src/app/paper_model_pdf.h": "4bb9373a08b2b294d59d55dc4a273d12ce55a8f78fb1dae1fdf99b83325240a5",
