@@ -1,4 +1,4 @@
-"""Build-branch tooling for the frozen FreeShip 26 0.1.21 macOS test candidates."""
+"""Build-branch tooling for the frozen FreeShip 26 macOS candidates."""
 
 import hashlib
 import json
@@ -11,20 +11,21 @@ import sys
 import tempfile
 import urllib.request
 import uuid
+import time
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "FreeShip-Qt"
-VERSION = "0.1.21"
+VERSION = "0.1.32"
 CHANNEL = json.loads((SOURCE / "tools/updates/channel.json").read_bytes())
 FEED_BASE = CHANNEL["endpoint"].removesuffix("/latest.json") + "/macos"
 UPDATE_PATCH = ROOT / ".github/patches/fs26-macos-updater.patch"
-UPDATE_FILES = ("CMakeLists.txt", "src/app/update_controller.cpp", "src/app/document_workspace.cpp",
-                *(f"src/app/languages/{lang}.json" for lang in ("de", "en", "es", "fr", "ja", "ru", "zh")))
+UPDATE_CORE_FILES = ("CMakeLists.txt", "src/app/update_controller.cpp", "src/app/document_workspace.cpp")
 QT_VERSION = "6.8.3"
 MIN_MACOS = "15.0"
-SOURCE_ZIP_SHA256 = "de34d43f300b274d8f5825a0ce1994ec63cf24c3180b778c4813af4907e80993"
-MANIFEST_SHA256 = "d6ab6b5e9679ec825398f5196bf6a389ea325fa1622693b4fc33179c010cbaa7"
+MANIFEST_SHA256 = "cc67b9e46bc373596b7073efac31fa88230825b9b01ad697aa907bbf8727b52e"
+PATCH_SHA256 = "9856946b4d19685c9e54684d80d1034c2ffd4ecec033f0cdca294e0435fca4f0"
 # Only in a CI copy after the original bytes have been checked. Apple Clang
 # rejects copy-list-init of QPicture's explicit default-argument constructor.
 COMPATIBILITY = (
@@ -40,10 +41,15 @@ COMPATIBILITY = (
      b'"paths",QJsonArray{QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}}}',
      b'"paths",QJsonArray{QJsonValue(QJsonArray{QJsonArray{0.1,2,3},QJsonArray{4,5,6}})}',
      "Apple Clang: use one JSON value to represent the inner path, not QJsonArray's copy constructor"),
+    ("FreeShip-Tests/qt/spreadsheet_transfer_tests.cpp",
+     b'QJsonArray{QJsonArray{"Departure",QJsonArray{}}}',
+     b'QJsonArray{QJsonValue(QJsonArray{"Departure",QJsonArray{}})}',
+     "Apple Clang: keep the loading case as one nested row instead of invoking QJsonArray's copy constructor"),
 )
 PROGRAMS = ("FreeShipQt", "FreeShipDocumentService", "FreeShipNativeLinesplan", "FreeShipGeometryExport",
             "FreeShipUpdater")
-LANGUAGES = ("de", "en", "es", "fr", "ja", "ru", "zh")
+LANGUAGES = tuple(json.loads((SOURCE / "src/app/supported_languages.json").read_bytes()))
+UPDATE_FILES = (*UPDATE_CORE_FILES, *(f"src/app/languages/{lang}.json" for lang in LANGUAGES))
 MACHO_MAGICS = {bytes.fromhex(x) for x in ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
 
 
@@ -73,8 +79,11 @@ def verify_source():
     require(digest(manifest) == MANIFEST_SHA256, "Frozen manifest hash mismatch")
     record = json.loads(manifest.read_bytes())
     files = record["sha256"]
-    require(record["version"] == VERSION and len(files) == record["source_entries"] == 3373,
+    require(record["version"] == VERSION and len(files) == record["source_entries"] and files,
             "Unexpected snapshot version or inventory")
+    actual = {path.relative_to(ROOT).as_posix() for name in ("FreeShip-Qt", "FreeShip-Tests")
+              for path in (ROOT / name).rglob("*") if path.is_file()}
+    require(actual == set(files), "Source inventory mismatch")
     for name, sha in files.items():
         parts = PurePosixPath(name)
         p = ROOT.joinpath(*parts.parts)
@@ -101,6 +110,7 @@ def compatibility_overlay(source_root):
 
 def stage_source():
     verify_source()
+    require(digest(UPDATE_PATCH) == PATCH_SHA256, "Mac compatibility patch differs from reviewed input")
     temp = Path(os.environ["RUNNER_TEMP"])
     workspace = temp / "fs26-source"
     workspace.mkdir()
@@ -121,7 +131,21 @@ def stage_source():
     dump(temp / "fs26-macos-update-overlay.json", {"patch_sha256": digest(UPDATE_PATCH), "files": overlay})
 
 
-def put_resources(resources, commit, arch):
+def record_build():
+    temp = Path(os.environ["RUNNER_TEMP"])
+    binary = temp / "fs26-build/FreeShipQt"
+    started = int((temp / "fs26-native-build-start").read_text().strip())
+    linked = binary.stat().st_mtime_ns
+    require(started <= linked <= time.time_ns(), "FreeShipQt was not freshly linked in this build")
+    built = datetime.fromtimestamp(linked // 1_000_000 / 1000, timezone.utc)
+    dump(temp / "fs26-native-build.json", {
+        "created_utc": built.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "pre_bundle_sha256": digest(binary),
+        "definition": "linked FreeShipQt binary modification time, before bundle deployment",
+    })
+
+
+def put_resources(resources, commit, arch, record, build_proof):
     bridge = SOURCE / "runtime-data/bridge"
     target = resources / "bridge"
     target.mkdir()
@@ -144,8 +168,9 @@ def put_resources(resources, commit, arch):
         "platform": "macos",
         "architecture": arch,
         "deployment_target": MIN_MACOS,
-        "local_installation_role": "macos-test-candidate",
-        "frozen_source_zip_sha256": SOURCE_ZIP_SHA256,
+        "local_installation_role": "macos-distribution-candidate",
+        "created_utc": build_proof["created_utc"],
+        "release_baseline_commit": record["release_baseline_commit"],
         "snapshot_manifest_sha256": MANIFEST_SHA256,
         "source_commit": commit,
         "apple_notarized": False,
@@ -189,7 +214,7 @@ def create_icon(resources, temp):
     run("iconutil", "-c", "icns", iconset, "-o", resources / "FreeShip26.icns")
 
 
-def init_bundle(app, build, qt, temp, arch, commit):
+def init_bundle(app, build, qt, temp, arch, commit, record, build_proof):
     contents = app / "Contents"
     programs = contents / "MacOS"
     resources = contents / "Resources"
@@ -213,10 +238,11 @@ def init_bundle(app, build, qt, temp, arch, commit):
         }],
     }
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    put_resources(resources, commit, arch)
+    put_resources(resources, commit, arch, record, build_proof)
     create_icon(resources, temp)
     for name in PROGRAMS:
         shutil.copy2(build / name, programs / name)
+    require(digest(programs / "FreeShipQt") == build_proof["pre_bundle_sha256"], "Linked input changed before deployment")
     # The frozen product resolves its own data next to the executables. Keep
     # the actual data in Resources and provide local, bundle-contained aliases.
     for name in ("bridge", "languages", "build-manifest.json"):
@@ -382,8 +408,50 @@ def run_checks(build, contents, sample, evidence, temp):
                 "Packaged Cocoa startup probe did not reach its event loop")
         return {"frames": len(window["frames"])}
 
+    def viewport_exports():
+        request = temp / "viewport.json"
+        out = evidence / "viewport"
+        dump(request, {"history_file": str(temp / "history.json"), "language": "en",
+                       "commands": [{"kind": "open", "path": str(sample)}, {"kind": "viewport_pdf_check"}]})
+        with (evidence / "viewport.log").open("w") as log:
+            run(programs / "FreeShipQt", "--verify-startup", request, out,
+                env={**env, "QT_QPA_PLATFORM": "cocoa"}, cwd=temp, stdout=log, stderr=subprocess.STDOUT, timeout=140)
+        data = json.loads((out / "report.json").read_bytes())
+        passed = {item["name"] for item in data["cases"] if item["status"] == "pass"}
+        required = {f"viewport-export-visible-{fmt}{suffix}" for fmt in ("PDF", "PNG") for suffix in ("", "-filled")}
+        required.update(f"viewport-pdf-menu-{i}" for i in range(5))
+        required.add("viewport-png-icon-saves-current-view")
+        require(required <= passed, f"Missing viewport export checks: {required - passed}")
+        require(len(data["artifacts"]["viewport_pdfs"]) == 5, "Missing viewport export")
+        for row in data["artifacts"]["viewport_pdfs"]:
+            require(Path(row["pdf"]).read_bytes().startswith(b"%PDF-"), "Invalid viewport PDF")
+        return {"checked": sorted(required)}
+
+    verify("cocoa_viewport_exports", viewport_exports)
     verify("fbm_codec", fbm_codec)
     verify("ui_language", languages)
+
+    def spreadsheets():
+        out = evidence / "spreadsheet"
+        out.mkdir()
+        test_env = {**env, "QT_QPA_PLATFORM": "offscreen"}
+        binary = build / "qt_spreadsheet_transfer_tests"
+        try:
+            run(binary, out, env=test_env, timeout=75)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                retry = out / "debug-retry"
+                retry.mkdir()
+                with (out / "crash-backtrace.txt").open("w", encoding="utf-8") as log:
+                    try:
+                        run("xcrun", "lldb", "--batch", "-k", "thread backtrace all", "-o", "run",
+                            "--", binary, retry, env=test_env, stdout=log, stderr=subprocess.STDOUT, timeout=65)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        log.write(f"Debugger exited: {exc}\n")
+            raise
+        return checked_report(out / "report.json")
+
+    verify("spreadsheet_transfer", spreadsheets)
     verify("packaged_native_worker_boot", native_worker_boot)
     verify("packaged_native_model_load", native_model_load)
     verify("automated_cocoa_window_startup", cocoa_startup)
@@ -396,7 +464,7 @@ def image_instructions(path, arch, commit):
         f"FreeShip 26 {VERSION} — macOS 测试版 / test build\n"
         f"{chip} · {arch} · macOS {MIN_MACOS}+\n\n"
         "打开 DMG，将 FreeShip 26 拖入「应用程序」，再从那里打开。不要直接在磁盘映像里运行。\n"
-        "「关于 → 检查更新」使用独立 macOS 测试通道；有新版时手动下载，确认后重启安装。\n"
+        "「关于 → 检查更新」访问 updates.freeship26.work；有新版可下载，确认后重启安装。\n"
         "仅临时签名，未经 Apple 公证。只在确认来源可信时打开。可复制附带的 FBM 示例测试。\n\n"
         "Open the DMG, drag FreeShip 26 to Applications and launch the installed app.\n"
         "About → Check for Updates uses the official update server for this Mac architecture.\n"
@@ -443,6 +511,7 @@ def package():
     qt = Path(os.environ["FS26_QT"])
     tmp = Path(os.environ["RUNNER_TEMP"])
     build = tmp / "fs26-build"
+    build_proof = json.loads((tmp / "fs26-native-build.json").read_bytes())
     delivery = tmp / "fs26-delivery"
     evidence = delivery / "evidence"
     evidence.mkdir(parents=True)
@@ -453,7 +522,7 @@ def package():
         payload = folder / name
         payload.mkdir()
         app = payload / "FreeShip 26.app"
-        contents = init_bundle(app, build, qt, folder, arch, commit)
+        contents = init_bundle(app, build, qt, folder, arch, commit, record, build_proof)
         binaries = audit_and_sign(app, contents, arch)
         dump(evidence / "macho-inventory.json", binaries)
         sample = payload / "box-loading-conditions.fbm"
@@ -472,6 +541,12 @@ def package():
         require(FEED_BASE.encode("ascii") + b"\0" in updater_bytes
                 and b"raw.githubusercontent.com/jiangshirong/FreeShip-26" not in updater_bytes,
                 "Packaged updater does not use the official HTTPS feed")
+        packaged_manifest = json.loads((exported / "Contents/Resources/build-manifest.json").read_bytes())
+        require(packaged_manifest["created_utc"] == build_proof["created_utc"]
+                and packaged_manifest["release_version"] == VERSION
+                and packaged_manifest["architecture"] == arch, "Final DMG build metadata does not match linked binary")
+        dump(evidence / "packaged-build-manifest.json", packaged_manifest)
+        dump(evidence / "native-build.json", build_proof)
         checksum = digest(bundle_dmg)
         (evidence / "SHA256SUMS.txt").write_text(f"{checksum}  {bundle_dmg.name}\n", encoding="ascii")
         checks = run_checks(build, exported / "Contents", sample_copy, evidence, folder)
@@ -480,7 +555,10 @@ def package():
             "runner_os_build": run("sw_vers", "-buildVersion", capture=True),
             "xcode": run("xcodebuild", "-version", capture=True), "git_commit": commit,
             "snapshot_version": record["version"], "frozen_source_files_verified": record["source_entries"],
-            "frozen_zip_sha256": SOURCE_ZIP_SHA256, "frozen_manifest_sha256": MANIFEST_SHA256,
+            "frozen_manifest_sha256": MANIFEST_SHA256,
+            "release_baseline_commit": record["release_baseline_commit"],
+            "created_utc": build_proof["created_utc"],
+            "packaged_main_sha256": digest(exported / "Contents/MacOS/FreeShipQt"),
             "package": bundle_dmg.name, "package_bytes": bundle_dmg.stat().st_size, "sha256": checksum,
             "ci_compatibility_overlay": json.loads((tmp / "fs26-compatibility.json").read_bytes()),
             "macos_updater_overlay": json.loads((tmp / "fs26-macos-update-overlay.json").read_bytes()),
@@ -493,30 +571,29 @@ def package():
         }
         report = evidence / "verification.json"
         dump(report, receipts)
-        if all(result["status"] == "pass" for result in checks.values()):
-            failures = {}
-            for key, probe, args in (
-                ("live_update_checks", production_checks, (build, exported, evidence, folder)),
-                ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
-            ):
-                try:
-                    receipts[key] = probe(*args)
-                    print(f"{key}: {json.dumps(receipts[key])}", flush=True)
-                except Exception as error:
-                    import traceback
-                    failures[key] = str(error)
-                    traceback.print_exc()
-                dump(report, receipts)
-            if failures:
-                receipts["failures"] = failures
-            else:
-                receipts["status"] = "pass"
+        failures = {}
+        for key, probe, args in (
+            ("live_update_checks", production_checks, (build, exported, evidence, folder)),
+            ("update_install_checks", distribution_test, (build, exported, bundle_dmg, evidence, folder, arch)),
+        ):
+            try:
+                receipts[key] = probe(*args)
+                print(f"{key}: {json.dumps(receipts[key])}", flush=True)
+            except Exception as error:
+                import traceback
+                failures[key] = str(error)
+                traceback.print_exc()
             dump(report, receipts)
+        if failures:
+            receipts["failures"] = failures
+        elif all(result["status"] == "pass" for result in checks.values()):
+            receipts["status"] = "pass"
+        dump(report, receipts)
         require(receipts["status"] == "pass", "Package probes did not pass. See uploaded validation evidence.")
         print(f"Verified {bundle_dmg.name}: {checksum}", flush=True)
 
 
 if __name__ == "__main__":
-    actions = {"verify-source": verify_source, "stage-source": stage_source, "package": package}
-    require(len(sys.argv) == 2 and sys.argv[1] in actions, "Use verify-source, stage-source, or package")
+    actions = {"verify-source": verify_source, "stage-source": stage_source, "record-build": record_build, "package": package}
+    require(len(sys.argv) == 2 and sys.argv[1] in actions, "Use verify-source, stage-source, record-build, or package")
     actions[sys.argv[1]]()

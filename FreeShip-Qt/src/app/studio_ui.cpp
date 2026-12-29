@@ -1343,7 +1343,7 @@ public:
             painter->drawRoundedRect(row.adjusted(4, 1, -4, -1), 5, 5);
         }
 
-        const bool iconOnly=centeredFormatIcon(action);
+        const bool iconOnly=centeredFormatIcon(action)&&!item->icon.isNull();
         if (!item->icon.isNull()) {
             const QSize size = item->icon.name().startsWith("studio-format:") ? FormatIconSize : QSize(16,16);
             const int left=row.left()+(iconOnly?(row.width()-size.width())/2:9);
@@ -1934,6 +1934,9 @@ void setStudioFormatMenuAction(QMenu*, QAction* action, const QString& format,bo
     action->setProperty("studio_opens_dialog",true);
     const auto icon = studioFormatIcon(format,importing);
     if (icon.isNull()) return;
+    // Some platforms suppress menu icons by default. For icon-only exports
+    // the format artwork is the entire label.
+    action->setIconVisibleInMenu(true);
     action->setIcon(icon);
 }
 StudioMessage::StudioMessage(StudioMessageRole role, const QString& text, QWidget* parent)

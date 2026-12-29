@@ -652,7 +652,7 @@ void MainWindow::buildStudioShell() {
     hydrodynamicsMenu->setIcon(studioIcon("Hydrostatics"));
     for(const auto& [key,source]:QVector<QPair<QString,QString>>{{"wind","空气动力特性"},{"maneuver","操纵性预估"},{"acceleration","加速与制动"},{"addmass","附加质量计算"}})
         addPerformanceAction(hydrodynamicsMenu,key,source,"Calculate");
-#if defined(Q_OS_WIN) || (defined(Q_OS_LINUX) && defined(Q_PROCESSOR_X86_64))
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS) || (defined(Q_OS_LINUX) && defined(Q_PROCESSOR_X86_64))
     openFoamAction_=action("OpenFOAM", "Resistance", "openfoam_resistance");
     openFoamAction_->setProperty("studio_opens_dialog",true);
     calculationsMenu->addAction(openFoamAction_);

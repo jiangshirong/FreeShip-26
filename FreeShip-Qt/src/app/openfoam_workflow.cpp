@@ -293,9 +293,9 @@ void MainWindow::verifyOpenFoam(const QString& request, const QString& output) {
             }
             throw std::runtime_error("The OpenFOAM case did not open in a standalone tab.");
         };
-        const auto runtimePath = input["runtime"].toString();
+        const auto runtimePath = input["runtime"].toString(runtime->text());
         const auto outputPath = workflowOutput_+"/工况 输出";
-        runtime->setText(runtimePath);
+        if(input.contains("runtime"))runtime->setText(runtimePath);
         outputField->setText(outputPath);
         workspace_->activate(otherDocument);
         const int documentsWithTool=workspaceTabs->count();

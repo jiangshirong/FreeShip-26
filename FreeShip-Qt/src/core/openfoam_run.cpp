@@ -485,9 +485,9 @@ OpenFoamRun::OpenFoamRun(OpenFoamRequest request, std::shared_ptr<const ModelSna
             std::abs(wave.directionDegrees) > openFoamMaxWaveDirectionDegrees)
             fail("Regular waves require hull motion, a positive height at most one seventh of the wavelength, and a direction within 45 degrees of head seas.");
     }
-#ifdef Q_OS_LINUX
+#if defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
     if (request_.propellerDisk && request_.hullMotion && !request_.meshOnly)
-        fail("Moving propeller disks require the FS26 reaction extension, unavailable on Linux.");
+        fail("Moving propeller disks require the FS26 reaction extension, unavailable on this platform.");
 #endif
     if (request_.propellerDisk) {
         const auto& disk = *request_.propellerDisk;
@@ -681,12 +681,12 @@ QString OpenFoamRun::runTool(const QString& command, const QString& stage, const
                              const QString& runtimePath, const QString& casePath, const QString& logName,
                              const std::function<void()>& poll) {
     checkCancelled();
-#if defined(Q_OS_WIN) || defined(Q_OS_LINUX)
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
     auto runtimeRoot = runtimePath;
     auto caseRoot = casePath;
     auto workingDirectory = casePath;
     auto toolArguments = arguments;
-#ifdef Q_OS_LINUX
+#if defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
     // OpenFOAM filters whitespace and non-ASCII characters out of fileName.
     // chdir resolves symlinks, so use a safe working directory and an explicit
     // -case alias. surfaceCheck accepts only the surface path, without -case.

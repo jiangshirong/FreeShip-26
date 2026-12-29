@@ -5,7 +5,12 @@
 #include <QProcessEnvironment>
 
 namespace fs::foam14 {
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_MACOS
+inline constexpr auto options = "darwin64ClangDPInt32Opt";
+inline constexpr auto suffix = "";
+inline constexpr auto distribution = "OpenFOAM Foundation 14 (macfoam)";
+inline constexpr auto library = "libfs26PropellerReaction.dylib";
+#elif defined(Q_OS_LINUX)
 inline constexpr auto options = "linux64GccDPInt32Opt";
 inline constexpr auto suffix = "";
 inline constexpr auto distribution = "OpenFOAM Foundation 14";
@@ -50,7 +55,12 @@ inline QProcessEnvironment environment(const QString& root, const QString& path)
     env.insert("FOAM_MPI", "dummy");
     env.insert("FOAM_RUN", path);
     env.remove("FOAM_MPIEXEC");
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_MACOS
+    env.insert("PATH", bin + ':' + env.value("PATH"));
+    // macfoam resolves dynamically selected solvers and function objects here.
+    env.insert("FOAM_DYLD_LIBRARY_PATH", lib + ':' + lib + "/dummy");
+    env.remove("DYLD_LIBRARY_PATH");
+#elif defined(Q_OS_LINUX)
     env.insert("PATH", bin + ':' + env.value("PATH"));
     const auto previous = env.value("LD_LIBRARY_PATH");
     env.insert("LD_LIBRARY_PATH", lib + "/dummy:" + lib + (previous.isEmpty() ? QString() : ':' + previous));
